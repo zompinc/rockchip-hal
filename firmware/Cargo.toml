@@ -1,0 +1,22 @@
+[package]
+name = "rockchip-hal-firmware"
+# The programs take their version from git (build.rs), not from here.
+version = "0.0.0"
+edition = "2024"
+# nerdbank-gitversioning, in build.rs, needs 1.95.
+rust-version = "1.95"
+description = "Programs that run on the Radxa ZERO 3W with rockchip-hal"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/zompinc/rockchip-hal"
+publish = false
+
+[dependencies]
+rockchip-hal = { path = ".." }
+
+[build-dependencies]
+# Version from git, as Nerdbank.GitVersioning does for .NET. In beta, so
+# pinned exactly.
+nerdbank-gitversioning = "=3.11.206-beta.g71caefc180"
+
+[lints]
+workspace = true

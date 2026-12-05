@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+env:
+  ACT:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    # Public repo: GitHub-hosted only; fork PRs must never reach a self-hosted runner.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The version comes from git height, which needs the history.
+          fetch-depth: 0
+
+      # The version, components and target come from rust-toolchain.toml,
+      # the same file local builds use.
+      - name: Rust toolchain
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ !env.ACT }}
+        with:
+          workspaces: |
+            . -> target
+            tools/rockchip-run -> target
+
+      # nusb needs libudev on Linux.
+      - name: Host tool dependencies
+        run: |
+          if ! dpkg -s libudev-dev > /dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
+          fi
+
+      - name: Format
+        run: |
+          cargo fmt --check
+          (cd tools/rockchip-run && cargo fmt --check)
+
+      # On the board's target (the default in .cargo/config.toml). Only the
+      # library and the programs: nothing here runs on the host, and the
+      # bare-metal target has no test harness.
+      - name: Clippy
+        run: |
+          cargo clippy --release -p rockchip-hal --lib -- -D warnings
+          cargo clippy --release -p rockchip-hal --lib --no-default-features -- -D warnings
+          cargo clippy --release -p rockchip-hal-firmware --bins -- -D warnings
+          (cd tools/rockchip-run && cargo clippy --all-targets -- -D warnings)
+
+      # The host tool's tests; the bare-metal crate has no test harness.
+      - name: Test
+        run: (cd tools/rockchip-run && cargo test)
+
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc --no-deps -p rockchip-hal
+          (cd tools/rockchip-run && cargo doc --no-deps)
+
+      - name: Build programs
+        run: cargo build --release -p rockchip-hal-firmware --bins

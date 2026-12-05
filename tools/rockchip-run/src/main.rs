@@ -1,0 +1,267 @@
+//! Cargo runner for rockchip-hal programs: loads the ELF cargo built into the
+//! RK3566's system SRAM over USB through the boot ROM's MaskROM mode, which
+//! calls it, then shows the console with timestamps.
+//!
+//! ```text
+//! rockchip-run <elf> [--port PORT] [--until TEXT[|TEXT...]] [--timeout SECONDS]
+//! rockchip-run --version
+//! ```
+//!
+//! The board must be in MaskROM mode: with no SD card in the Radxa ZERO 3W
+//! (which has no eMMC) the boot ROM finds nothing to boot and goes there. If
+//! no MaskROM device is on USB, the runner asks a running program to reset the
+//! chip (programs that call `Uart2::poll_reset_request` do), and failing that
+//! runs the command in `ROCKCHIP_POWER_CYCLE`, if set, to power-cycle it.
+//!
+//! The console port comes from `--port`, else `ROCKCHIP_PORT`, else the only
+//! USB serial port present. Without `--until` the console runs until Ctrl-C;
+//! with it, the runner exits 0 on the first line containing one of the texts
+//! and 1 if `--timeout` (default 30 s) passes first.
+
+mod maskrom;
+
+use object::{Object, ObjectSegment};
+use std::{
+    env,
+    process::{Command, ExitCode},
+    time::{Duration, Instant},
+};
+
+/// The console rate.
+const BAUD: u32 = 1_500_000;
+/// What a program's `Uart2::poll_reset_request` waits for.
+const RESET_REQUEST: &[u8] = &[0x04; 3];
+/// How long the board takes from a reset to MaskROM showing up on USB.
+const MASKROM_WAIT: Duration = Duration::from_secs(5);
+/// The same after a power cycle, which also waits for the supply.
+const POWER_CYCLE_WAIT: Duration = Duration::from_secs(20);
+/// Where the boot ROM loads first-stage code: the system SRAM above its own
+/// stack. Programs must start there; the top 8 KiB is left for their stack
+/// (see link.x).
+const SRAM_LOAD: u64 = 0xFDCC_1000;
+const SRAM_END: u64 = 0xFDCD_0000 - 0x2000;
+
+type Result<T> = std::result::Result<T, String>;
+
+struct Args {
+    elf: String,
+    port: Option<String>,
+    until: Vec<String>,
+    timeout: Duration,
+}
+
+fn parse_args() -> Result<Args> {
+    let mut args = env::args().skip(1);
+    let mut elf = None;
+    let mut port = None;
+    let mut until = Vec::new();
+    let mut timeout = Duration::from_secs(30);
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
+        match arg.as_str() {
+            "--version" => {
+                println!("rockchip-run {}", env!("ROCKCHIP_RUN_VERSION"));
+                std::process::exit(0);
+            }
+            "--port" => port = Some(value("--port")?),
+            "--until" => until = value("--until")?.split('|').map(String::from).collect(),
+            "--timeout" => {
+                let s = value("--timeout")?;
+                let secs: f64 = s.parse().map_err(|_| format!("bad --timeout {s}"))?;
+                timeout = Duration::from_secs_f64(secs);
+            }
+            _ if arg.starts_with("--") => return Err(format!("unknown option {arg}")),
+            _ if elf.is_none() => elf = Some(arg),
+            _ => return Err(format!("unexpected argument {arg}")),
+        }
+    }
+    Ok(Args {
+        elf: elf.ok_or("usage: rockchip-run <elf> [--port PORT] [--until TEXT] [--timeout S]")?,
+        port,
+        until,
+        timeout,
+    })
+}
+
+/// A program's loadable segments laid out from [`SRAM_LOAD`], as
+/// `objcopy -O binary` makes them.
+fn load_elf(path: &str) -> Result<Vec<u8>> {
+    let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let file = object::File::parse(&*data).map_err(|e| format!("{path}: {e}"))?;
+    let segments: Vec<_> = file
+        .segments()
+        .filter_map(|s| {
+            let bytes = s.data().ok()?;
+            (!bytes.is_empty()).then_some((s.address(), bytes))
+        })
+        .collect();
+    let base = segments
+        .iter()
+        .map(|s| s.0)
+        .min()
+        .ok_or("no loadable segments")?;
+    let end = segments
+        .iter()
+        .map(|(a, b)| a + b.len() as u64)
+        .max()
+        .unwrap_or(base);
+    // The boot ROM picks the address and jumps to the first byte, so the
+    // program must start exactly there.
+    if base != SRAM_LOAD || file.entry() != SRAM_LOAD || end > SRAM_END {
+        return Err(format!(
+            "{path}: occupies {base:#x}..{end:#x} with entry {:#x}; it must start and \
+             be entered at {SRAM_LOAD:#x} and end by {SRAM_END:#x}",
+            file.entry()
+        ));
+    }
+    let too_big = |_| format!("{path}: image too large");
+    let mut image = vec![0u8; usize::try_from(end - base).map_err(too_big)?];
+    for (addr, bytes) in segments {
+        let off = usize::try_from(addr - base).map_err(too_big)?;
+        image[off..off + bytes.len()].copy_from_slice(bytes);
+    }
+    Ok(image)
+}
+
+fn pick_port(explicit: Option<String>) -> Result<String> {
+    if let Some(p) = explicit.or_else(|| env::var("ROCKCHIP_PORT").ok()) {
+        return Ok(p);
+    }
+    let ports = serialport::available_ports().map_err(|e| e.to_string())?;
+    let usb: Vec<_> = ports
+        .into_iter()
+        .filter(|p| matches!(p.port_type, serialport::SerialPortType::UsbPort(_)))
+        .map(|p| p.port_name)
+        .collect();
+    match usb.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err("no USB serial port found; set ROCKCHIP_PORT or pass --port".into()),
+        many => Err(format!(
+            "several USB serial ports ({}); set ROCKCHIP_PORT",
+            many.join(", ")
+        )),
+    }
+}
+
+fn wait_for_maskrom(limit: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        if maskrom::present() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    false
+}
+
+/// Gets the board into MaskROM mode: it may be there already, running a
+/// program that resets on request, or in need of a power cycle.
+fn reach_maskrom(port: &mut dyn serialport::SerialPort) -> Result<()> {
+    if maskrom::present() {
+        return Ok(());
+    }
+    eprintln!("rockchip-run: no MaskROM device; asking the running program to reset");
+    port.write_all(RESET_REQUEST).map_err(|e| e.to_string())?;
+    if wait_for_maskrom(MASKROM_WAIT) {
+        return Ok(());
+    }
+    let Ok(cycle) = env::var("ROCKCHIP_POWER_CYCLE") else {
+        return Err(
+            "no MaskROM device: take out the SD card and power-cycle the board, \
+                    or set ROCKCHIP_POWER_CYCLE to a command that does"
+                .into(),
+        );
+    };
+    eprintln!("rockchip-run: power-cycling with `{cycle}`");
+    let status = shell(&cycle)
+        .status()
+        .map_err(|e| format!("running `{cycle}`: {e}"))?;
+    if !status.success() {
+        return Err(format!("`{cycle}` failed: {status}"));
+    }
+    if wait_for_maskrom(POWER_CYCLE_WAIT) {
+        Ok(())
+    } else {
+        Err("still no MaskROM device after the power cycle; is the SD card out?".into())
+    }
+}
+
+fn shell(command: &str) -> Command {
+    if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", command]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", command]);
+        c
+    }
+}
+
+fn load(image: &[u8]) -> Result<()> {
+    let mut rom = maskrom::MaskRom::open()?;
+    let start = Instant::now();
+    rom.upload(maskrom::CODE_SRAM, image)?;
+    eprintln!(
+        "rockchip-run: sent {} bytes in {:.2} s; the boot ROM runs it at {SRAM_LOAD:#x}",
+        image.len(),
+        start.elapsed().as_secs_f64(),
+    );
+    Ok(())
+}
+
+/// Prints console lines; returns whether a line matched `until`.
+fn console(port: &mut dyn serialport::SerialPort, until: &[String], timeout: Duration) -> bool {
+    let start = Instant::now();
+    let mut line = Vec::new();
+    let mut buf = [0u8; 256];
+    while until.is_empty() || start.elapsed() < timeout {
+        let Ok(n) = port.read(&mut buf) else { continue };
+        for &b in &buf[..n] {
+            match b {
+                b'\n' => {
+                    let text = String::from_utf8_lossy(&line);
+                    println!("[{:8.3}] {text}", start.elapsed().as_secs_f64());
+                    if until.iter().any(|u| text.contains(u.as_str())) {
+                        return true;
+                    }
+                    line.clear();
+                }
+                b'\r' => {}
+                _ => line.push(b),
+            }
+        }
+    }
+    false
+}
+
+fn run() -> Result<bool> {
+    let args = parse_args()?;
+    let image = load_elf(&args.elf)?;
+    let name = pick_port(args.port)?;
+    // Open the console first, so nothing the program prints is lost.
+    let mut port = serialport::new(&name, BAUD)
+        .timeout(Duration::from_millis(50))
+        .open()
+        .map_err(|e| format!("{name}: {e}"))?;
+    eprintln!("rockchip-run: {} on {name}", args.elf);
+    reach_maskrom(&mut *port)?;
+    port.clear(serialport::ClearBuffer::Input)
+        .map_err(|e| e.to_string())?;
+    load(&image)?;
+    Ok(console(&mut *port, &args.until, args.timeout))
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => {
+            eprintln!("rockchip-run: timed out");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("rockchip-run: {e}");
+            ExitCode::from(2)
+        }
+    }
+}

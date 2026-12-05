@@ -1,0 +1,49 @@
+[package]
+name = "rockchip-hal"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Bare-metal drivers for the Rockchip RK3566 (Radxa ZERO 3W)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/zompinc/rockchip-hal"
+keywords = ["rockchip", "rk3566", "bare-metal", "no-std", "embedded"]
+categories = ["embedded", "no-std", "hardware-support"]
+# Not on crates.io until the API settles.
+publish = false
+
+[dependencies]
+
+[features]
+default = ["rt"]
+# Boot code (`_start`), the linker script and the `entry!` macro.
+rt = []
+
+[lints]
+workspace = true
+
+# The library at the root, and the programs that run on the board in
+# firmware/. The host tool in tools/rockchip-run builds for the PC, so it is a
+# workspace of its own.
+[workspace]
+members = ["firmware"]
+# So `cargo run --bin hello` and plain `cargo build` cover both packages.
+default-members = [".", "firmware"]
+
+[workspace.lints.rust]
+# A driver crate: each unsafe block opts in locally with its SAFETY comment.
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+[profile.release]
+debug = true
+lto = true
+codegen-units = 1
+opt-level = "s"
+
+[profile.dev]
+# Unoptimized code is large and slow enough to skew delays noticeably.
+opt-level = 1

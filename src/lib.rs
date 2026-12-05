@@ -1,0 +1,19 @@
+//! Bare-metal drivers for the Rockchip RK3566 (4 x Cortex-A55), as found on
+//! the Radxa ZERO 3W.
+//!
+//! The RK3566 is a cut-down RK3568. Rockchip's documentation, U-Boot and
+//! Linux share most of their code and register maps between the two, and so
+//! does this crate.
+//!
+//! Programs start in `AArch64` on core 0, called by the boot ROM after it
+//! loads them over USB in MaskROM mode (see [`rt`]).
+
+#![no_std]
+
+pub mod cru;
+pub mod grf;
+mod mmio;
+#[cfg(feature = "rt")]
+pub mod rt;
+pub mod timer;
+pub mod uart;

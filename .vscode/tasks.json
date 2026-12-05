@@ -1,0 +1,59 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "build",
+      "detail": "Builds the library and the programs in firmware/",
+      "type": "process",
+      "command": "cargo",
+      "args": ["build", "--release"],
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "test",
+      "detail": "Runs the host tool's tests (the bare-metal crate has no test harness)",
+      "type": "process",
+      "command": "cargo",
+      "args": ["test"],
+      "options": { "cwd": "${workspaceFolder}/tools/rockchip-run" },
+      "group": { "kind": "test", "isDefault": true },
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      // Needs rockchip-run installed (tools/rockchip-run) and the board in
+      // MaskROM mode: see the README.
+      "label": "board: run program",
+      "detail": "Loads a program over USB in MaskROM mode and shows its console",
+      "type": "process",
+      "command": "cargo",
+      "args": ["run", "--release", "--bin", "${input:program}"],
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "lint: clippy",
+      "type": "process",
+      "command": "cargo",
+      "args": [
+        "clippy",
+        "--release",
+        "--workspace",
+        "--lib",
+        "--bins",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "problemMatcher": ["$rustc"]
+    }
+  ],
+  "inputs": [
+    {
+      "id": "program",
+      "type": "pickString",
+      "description": "Program to run",
+      "options": ["hello"],
+      "default": "hello"
+    }
+  ]
+}

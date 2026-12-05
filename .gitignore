@@ -1,0 +1,15 @@
+# Cargo build output
+/target/
+/tools/rockchip-run/target/
+
+# Rockchip's DDR blob and other downloaded firmware
+/artifacts/
+
+# Node tooling for the pre-commit hook
+node_modules/
+
+# Shared run and build configurations; personal editor settings stay local.
+/.vscode/*
+!/.vscode/settings.json
+!/.vscode/tasks.json
+!/.vscode/extensions.json

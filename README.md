@@ -1,0 +1,58 @@
+# rockchip-hal
+
+Bare-metal Rust drivers for the Rockchip RK3566 (4 x Cortex-A55) on the Radxa ZERO 3W, no Linux. It is the Rockchip counterpart to [rpi-hal](https://github.com/zompinc/rpi-hal) and [sunxi-hal](https://github.com/zompinc/sunxi-hal): the goal is a board that boots in well under a second and runs the Wi-Fi, Bluetooth Classic and USB device sides of a wireless Android Auto dongle.
+
+[docs/feasibility.md](docs/feasibility.md) weighs the hard parts (the AIC8800D80 radio and the DWC3 USB controller) and sets the first checkpoint.
+
+## Status
+
+| Piece                                 | State                            |
+| ------------------------------------- | -------------------------------- |
+| Boot (`_start`, linker script)        | Written, not yet run on hardware |
+| Pin mux, UART2 console, generic timer | Written, not yet run on hardware |
+| Chip reset (CRU)                      | Written, not yet run on hardware |
+| MaskROM loader (`rockchip-run`)       | Written, not yet run on hardware |
+| DRAM (Rockchip DDR blob), MMU, GICv3  | Not started                      |
+| SD/MMC host (SD card and SDIO)        | Not started                      |
+| Wi-Fi and Bluetooth (AIC8800D80)      | Not started                      |
+| USB device (DWC3)                     | Not started                      |
+
+Programs run in the 64 KiB system SRAM for now (up to 52 KiB of program), loaded by the boot ROM in place of Rockchip's DDR init blob and started in AArch64 on core 0 with the MMU off. DRAM comes next, through the DDR blob.
+
+## Hardware notes
+
+- The RK3566 is a cut-down RK3568; U-Boot and Linux share their code between the two, and its MaskROM device is `2207:350a`, as the RK3568's.
+- Console: UART2 (m0 pins) on GPIO0_D1 (TX) and GPIO0_D0 (RX), pins 8 and 10 of the 40-pin header; GND on pin 6. 1,500,000 baud, 8N1.
+- The ZERO 3W has no eMMC: with no SD card the boot ROM finds nothing to boot and enters MaskROM mode, a USB device on the OTG USB-C port.
+- Wi-Fi and Bluetooth: a Radxa Wireless Module D8 (Aicsemi AIC8800D80). Wi-Fi on SDIO (sdmmc1), Bluetooth HCI on UART1 with RTS/CTS.
+
+## Setup
+
+Needs Rust with the bare-metal target and `cargo-binutils`, plus the `rockchip-run` host tool:
+
+```sh
+rustup target add aarch64-unknown-none-softfloat
+rustup component add llvm-tools
+cargo install cargo-binutils
+(cd tools/rockchip-run && cargo install --path .)
+pnpm install   # pre-commit hook
+```
+
+Wire a 3.3 V USB-UART adapter to the header: its RX to pin 8, TX to pin 10, GND to pin 6. It must manage 1.5 Mbaud (FTDI and CP2102N adapters do). Connect the board's OTG USB-C port to the PC.
+
+### WinUSB for MaskROM (Windows, once)
+
+With the SD card out, the board powers up in MaskROM mode and the PC sees a USB device `2207:350a` with no driver. Bind WinUSB to it once with [Zadig](https://zadig.akeo.ie/) (Options, List All Devices). `rockchip-run` talks to it through `nusb`, with no libusb, rkdeveloptool or Rockchip driver needed.
+
+## Run programs over MaskROM
+
+`cargo run` builds a program in `firmware/`, has the boot ROM load and run it, and shows the console:
+
+```sh
+cargo run --release --bin hello
+cargo run --release --bin hello -- --until "tick 3"
+```
+
+`rockchip-run` (cargo's runner for the board's target) needs the board in MaskROM mode. If it is not, the runner sends a reset request over the console, which programs that call `Uart2::poll_reset_request()` answer with a chip reset, and the empty SD slot brings the board back into MaskROM. Failing that, it runs the command in `ROCKCHIP_POWER_CYCLE`, for example a smart plug's command line. The console port comes from `--port`, `ROCKCHIP_PORT`, or the only USB serial port present. With `--until`, it exits 0 on the first line containing one of the `|`-separated texts and 1 after `--timeout` seconds (default 30).
+
+The library is the crate at the root; the programs are the `rockchip-hal-firmware` package in `firmware/`, which stamps their version from git (`version.json`) and prints it at boot.

@@ -28,7 +28,7 @@ use std::{
 };
 
 /// The console rate.
-const BAUD: u32 = 1_500_000;
+const BAUD: u32 = 115_200;
 /// What a program's `Uart2::poll_reset_request` waits for.
 const RESET_REQUEST: &[u8] = &[0x04; 3];
 /// How long the board takes from a reset to MaskROM showing up on USB.

@@ -22,7 +22,7 @@ Programs run in the 64 KiB system SRAM for now (up to 52 KiB of program), loaded
 ## Hardware notes
 
 - The RK3566 is a cut-down RK3568; U-Boot and Linux share their code between the two, and its MaskROM device is `2207:350a`, as the RK3568's.
-- Console: UART2 (m0 pins) on GPIO0_D1 (TX) and GPIO0_D0 (RX), pins 8 and 10 of the 40-pin header; GND on pin 6. 1,500,000 baud, 8N1.
+- Console: UART2 (m0 pins) on GPIO0_D1 (TX) and GPIO0_D0 (RX), pins 8 and 10 of the 40-pin header; GND on pin 6. 115,200 baud, 8N1 (Rockchip's own blobs print at 1,500,000).
 - The ZERO 3W has no eMMC: with no SD card the boot ROM finds nothing to boot and enters MaskROM mode, a USB device on the OTG USB-C port.
 - Wi-Fi and Bluetooth: a Radxa Wireless Module D8 (Aicsemi AIC8800D80). Wi-Fi on SDIO (sdmmc1), Bluetooth HCI on UART1 with RTS/CTS.
 
@@ -38,7 +38,7 @@ cargo install cargo-binutils
 pnpm install   # pre-commit hook
 ```
 
-Wire a 3.3 V USB-UART adapter to the header: its RX to pin 8, TX to pin 10, GND to pin 6. It must manage 1.5 Mbaud (FTDI and CP2102N adapters do). Connect the board's OTG USB-C port to the PC.
+Wire a 3.3 V USB-UART adapter to the header: its RX to pin 8, TX to pin 10, GND to pin 6. Any adapter that manages 115,200 baud will do. Connect the board's OTG USB-C port to the PC.
 
 ### WinUSB for MaskROM (Windows, once)
 

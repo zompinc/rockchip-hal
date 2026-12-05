@@ -1,5 +1,5 @@
 //! Milestone 1: proves the toolchain, MaskROM loading and the console. Prints
-//! on UART2 (header pins 8 and 10, 1,500,000 8N1) the version, the exception
+//! on UART2 (header pins 8 and 10, 115,200 8N1) the version, the exception
 //! level and the counter's reading on arrival, then ticks once a second.
 
 #![no_std]

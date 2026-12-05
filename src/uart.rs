@@ -1,7 +1,7 @@
 //! The Synopsys `DesignWare` 16550-compatible UARTs, polled.
 //!
 //! UART2 on its m0 pins is the console: pins 8 (TX) and 10 (RX) of the Radxa
-//! ZERO 3W's 40-pin header, at Rockchip's usual 1,500,000 baud.
+//! ZERO 3W's 40-pin header, at 115,200 baud.
 
 use core::fmt;
 
@@ -10,8 +10,9 @@ use crate::{grf, mmio};
 /// Base address of UART2, the console.
 pub const UART2_BASE: usize = 0xFE66_0000;
 
-/// The console rate Rockchip's boot blobs, U-Boot and Linux all use.
-pub const CONSOLE_BAUD: u32 = 1_500_000;
+/// The console rate. Rockchip's blobs, U-Boot and Linux use 1,500,000, which
+/// common adapters such as the original CP2102 cannot reach; 115,200 any can.
+pub const CONSOLE_BAUD: u32 = 115_200;
 
 /// UART2's clock. Nothing here sets it: this is the 24 MHz oscillator the
 /// boot ROM leaves it on, which U-Boot's RK3568 debug UART also assumes
@@ -50,7 +51,8 @@ impl Uart2 {
         grf::uart2_m0();
 
         let base = UART2_BASE;
-        // The divisor rounds to nearest: 1 at 1.5 Mbaud from 24 MHz, exact.
+        // The divisor rounds to nearest: 13 at 115,200 from 24 MHz, 0.2% fast;
+        // 1 at 1.5 Mbaud, exact.
         let divisor = (UART_CLOCK_HZ + 8 * baud) / (16 * baud);
         while mmio::read(base + USR) & USR_BUSY != 0 {}
         mmio::write(base + LCR, LCR_DLAB);

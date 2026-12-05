@@ -5,7 +5,7 @@
 
 use core::fmt;
 
-use crate::{grf, mmio};
+use crate::{cru, grf, mmio};
 
 /// Base address of UART2, the console.
 pub const UART2_BASE: usize = 0xFE66_0000;
@@ -14,9 +14,7 @@ pub const UART2_BASE: usize = 0xFE66_0000;
 /// common adapters such as the original CP2102 cannot reach; 115,200 any can.
 pub const CONSOLE_BAUD: u32 = 115_200;
 
-/// UART2's clock. Nothing here sets it: this is the 24 MHz oscillator the
-/// boot ROM leaves it on, which U-Boot's RK3568 debug UART also assumes
-/// (`CONFIG_DEBUG_UART_CLOCK`). To be checked on the board.
+/// UART2's clock: the 24 MHz oscillator, which [`Uart2::new`] selects.
 const UART_CLOCK_HZ: u32 = 24_000_000;
 
 // 16550 registers, 4 bytes apart.
@@ -48,6 +46,7 @@ impl Uart2 {
     /// on.
     #[must_use]
     pub fn new(baud: u32) -> Self {
+        cru::uart2_clock_24m();
         grf::uart2_m0();
 
         let base = UART2_BASE;

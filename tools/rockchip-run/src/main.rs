@@ -201,11 +201,16 @@ fn shell(command: &str) -> Command {
 fn load(image: &[u8]) -> Result<()> {
     let mut rom = maskrom::MaskRom::open()?;
     let start = Instant::now();
-    rom.upload(maskrom::CODE_SRAM, image)?;
+    let returned = rom.upload(maskrom::CODE_SRAM, image)?;
     eprintln!(
-        "rockchip-run: sent {} bytes in {:.2} s; the boot ROM runs it at {SRAM_LOAD:#x}",
+        "rockchip-run: sent {} bytes in {:.2} s; the boot ROM runs it at {SRAM_LOAD:#x}{}",
         image.len(),
         start.elapsed().as_secs_f64(),
+        if returned {
+            " (it returned to the boot ROM)"
+        } else {
+            ""
+        },
     );
     Ok(())
 }

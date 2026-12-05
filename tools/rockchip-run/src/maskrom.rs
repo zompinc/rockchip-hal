@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use nusb::{
     MaybeFuture,
-    transfer::{ControlOut, ControlType, Recipient},
+    transfer::{ControlOut, ControlType, Recipient, TransferError},
 };
 
 /// Rockchip's USB vendor id.
@@ -28,6 +28,8 @@ pub const CODE_SRAM: u16 = 0x471;
 const REQUEST: u8 = 0x0C;
 const CHUNK: usize = 4096;
 const USB_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the last transfer may wait for the code to return.
+const RETURN_TIMEOUT: Duration = Duration::from_secs(2);
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -111,18 +113,35 @@ impl MaskRom {
 
     /// Uploads `code` for the boot ROM to load and run; `kind` is the
     /// `wIndex` code, [`CODE_SRAM`] so far.
-    pub fn upload(&mut self, kind: u16, code: &[u8]) -> Result<()> {
-        let (data, trailer) = frame(code);
+    ///
+    /// The boot ROM calls the code before it ends the last transfer, so the
+    /// transfer only completes once the code returns, as Rockchip's DDR blob
+    /// does. Returns whether it did: `false` means the program is still
+    /// running, which is normal for one that never returns.
+    pub fn upload(&mut self, kind: u16, code: &[u8]) -> Result<bool> {
+        let (mut data, trailer) = frame(code);
+        let last = if trailer {
+            vec![0]
+        } else {
+            let start = (data.len() - 1) / CHUNK * CHUNK;
+            data.split_off(start)
+        };
         for chunk in data.chunks(CHUNK) {
-            self.send(kind, chunk)?;
+            self.send(kind, chunk, USB_TIMEOUT).map_err(describe)?;
         }
-        if trailer {
-            self.send(kind, &[0])?;
+        match self.send(kind, &last, RETURN_TIMEOUT) {
+            Ok(()) => Ok(true),
+            Err(TransferError::Cancelled) => Ok(false),
+            Err(e) => Err(describe(e)),
         }
-        Ok(())
     }
 
-    fn send(&mut self, kind: u16, data: &[u8]) -> Result<()> {
+    fn send(
+        &mut self,
+        kind: u16,
+        data: &[u8],
+        timeout: Duration,
+    ) -> std::result::Result<(), TransferError> {
         self.interface
             .control_out(
                 ControlOut {
@@ -133,11 +152,14 @@ impl MaskRom {
                     index: kind,
                     data,
                 },
-                USB_TIMEOUT,
+                timeout,
             )
             .wait()
-            .map_err(|e| format!("USB control transfer to the boot ROM: {e}"))
     }
+}
+
+fn describe(e: TransferError) -> String {
+    format!("USB control transfer to the boot ROM: {e}")
 }
 
 #[cfg(test)]

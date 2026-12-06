@@ -33,6 +33,7 @@ const PMU_GRF_IO_VSEL1: usize = PMU_GRF_BASE + 0x144;
 const GRF_GPIO2A_IOMUX_L: usize = GRF_BASE + 0x20;
 const GRF_GPIO2A_IOMUX_H: usize = GRF_BASE + 0x24;
 const GRF_GPIO2B_IOMUX_L: usize = GRF_BASE + 0x28;
+const GRF_GPIO2B_IOMUX_H: usize = GRF_BASE + 0x2C;
 /// `GRF_GPIO2A_P` and `GRF_GPIO2B_P`: pulls, 2 bits a pin, 1 being pull-up.
 /// Bank n's start at `0x80 + 0x10 * (n - 1)`.
 const GRF_GPIO2A_P: usize = GRF_BASE + 0x90;
@@ -69,6 +70,26 @@ pub fn sdmmc1() {
 /// power enable.
 pub fn wifi_reg_on() {
     mmio::write_masked(PMU_GRF_GPIO0C_IOMUX_L, 0x0007, 0);
+}
+
+/// Makes `GPIO0_C1` a GPIO: `BT_REG_ON` on the ZERO 3W (Linux's
+/// `bt_reg_on_h`), the module's Bluetooth enable.
+pub fn bt_reg_on() {
+    mmio::write_masked(PMU_GRF_GPIO0C_IOMUX_L, 0x0070, 0);
+}
+
+/// Routes UART1 to its m0 pins, as Linux's `uart1m0_xfer`, `_ctsn` and
+/// `_rtsn`: `GPIO2_B3` (RX) and `B4` (TX), pulled up, and `B6` (CTS) and
+/// `B5` (RTS), all function 2. On the ZERO 3W they carry the Wi-Fi module's
+/// Bluetooth HCI.
+pub fn uart1_m0() {
+    // Bit 8 selects UART1's pin set; 0 is m0.
+    mmio::write_masked(GRF_IOFUNC_SEL3, 1 << 8, 0);
+    // B3 in bits 14:12 of the low register; B4-B6 bits 10:0 of the high one.
+    mmio::write_masked(GRF_GPIO2B_IOMUX_L, 0x7000, 0x2000);
+    mmio::write_masked(GRF_GPIO2B_IOMUX_H, 0x0777, 0x0222);
+    // Pull-ups on B3 (bits 7:6) and B4 (bits 9:8); none on B5 and B6.
+    mmio::write_masked(GRF_GPIO2B_P, 0x3FC0, 0x0140);
 }
 
 /// Routes I2C0 to `GPIO0_B1` (SCL) and `GPIO0_B2` (SDA), function 1, as

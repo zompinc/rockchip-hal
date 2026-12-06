@@ -16,8 +16,8 @@ const GLB_SRST_FST_VALUE: u32 = 0xFDB9;
 /// oscillator. The reset value, 0, is a divided GPLL. Register and fields
 /// from Linux's `clk-rk3568.c`.
 const CLKSEL_CON54: usize = BASE + 0x100 + 54 * 4;
-const UART2_SEL_MASK: u16 = 0b11 << 12;
-const UART2_SEL_XIN24M: u16 = 2 << 12;
+const UART_SEL_MASK: u16 = 0b11 << 12;
+const UART_SEL_XIN24M: u16 = 2 << 12;
 /// `CRU_CLKGATE_CON28`: a set bit stops the clock. Bit 0 gates UART2's bus
 /// clock (`pclk_uart2`), bit 3 its baud clock (`sclk_uart2`).
 const CLKGATE_CON28: usize = BASE + 0x300 + 28 * 4;
@@ -27,7 +27,21 @@ const UART2_GATES: u16 = 1 << 0 | 1 << 3;
 /// boot ROM left.
 pub fn uart2_clock_24m() {
     mmio::write_masked(CLKGATE_CON28, UART2_GATES, 0);
-    mmio::write_masked(CLKSEL_CON54, UART2_SEL_MASK, UART2_SEL_XIN24M);
+    mmio::write_masked(CLKSEL_CON54, UART_SEL_MASK, UART_SEL_XIN24M);
+}
+
+/// `CRU_CLKSEL_CON52`: bits 13:12 pick UART1's clock, 2 being the 24 MHz
+/// oscillator, as for UART2.
+const CLKSEL_CON52: usize = BASE + 0x100 + 52 * 4;
+/// `CRU_CLKGATE_CON27`: bit 12 gates UART1's bus clock (`pclk_uart1`), bit
+/// 15 its baud clock (`sclk_uart1`).
+const CLKGATE_CON27: usize = BASE + 0x300 + 27 * 4;
+const UART1_GATES: u16 = 1 << 12 | 1 << 15;
+
+/// Runs UART1 from the 24 MHz oscillator, with its clocks on.
+pub fn uart1_clock_24m() {
+    mmio::write_masked(CLKGATE_CON27, UART1_GATES, 0);
+    mmio::write_masked(CLKSEL_CON52, UART_SEL_MASK, UART_SEL_XIN24M);
 }
 
 /// `CRU_CLKSEL_CON30`: bits 14:12 pick SDMMC1's controller clock

@@ -33,3 +33,7 @@ required-features = ["aic-firmware"]
 [[bin]]
 name = "dram-wifi-scan"
 required-features = ["aic-firmware"]
+
+[[bin]]
+name = "dram-bt-probe"
+required-features = ["aic-firmware"]

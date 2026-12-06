@@ -15,7 +15,7 @@ Bare-metal Rust drivers for the Rockchip RK3566 (4 x Cortex-A55) on the Radxa ZE
 | DRAM (Rockchip DDR blob)                                   | Runs on the board                                           |
 | MMU, GICv3                                                 | Not started                                                 |
 | SD/MMC host, SDIO (CMD52, CMD53 on 4 bits)                 | Runs on the board: reads the radio's id and CIS             |
-| Wi-Fi and Bluetooth (AIC8800D80, confirmed by its SDIO id) | Firmware downloads and runs (`dram-aic-boot`)               |
+| Wi-Fi and Bluetooth (AIC8800D80, confirmed by its SDIO id) | Firmware runs; Bluetooth HCI answers (`dram-bt-probe`)      |
 | USB device (DWC3)                                          | Not started                                                 |
 
 Programs run in the 64 KiB system SRAM (up to 52 KiB of program, `link.x`), loaded by the boot ROM in place of Rockchip's DDR init blob, or in DRAM (`link-dram.x`, programs named `dram-*`), loaded after the blob has set DRAM up. Either way they start in AArch64 on core 0 at EL3 with the MMU off.

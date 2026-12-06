@@ -13,7 +13,7 @@
 use core::fmt::Write;
 use rockchip_hal::{
     gpio::Pin,
-    grf, timer,
+    grf, mmu, timer,
     uart::{CONSOLE_BAUD, Uart1, Uart2},
 };
 
@@ -31,6 +31,8 @@ const COMMAND_TIMEOUT_US: u64 = 5_000_000;
 
 fn main() -> ! {
     timer::init();
+    // Caches on: DRAM works, since the blob set it up before this ran.
+    mmu::enable(true);
     let mut uart = Uart2::new(CONSOLE_BAUD);
     writeln!(uart, "\nrockchip-hal {} bt-probe", env!("FIRMWARE_VERSION")).ok();
 

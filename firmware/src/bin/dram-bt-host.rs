@@ -25,7 +25,7 @@ use bt_hci_serial::SerialTransport;
 use core::fmt::Write;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use rockchip_hal::{
-    timer,
+    mmu, timer,
     uart::{CONSOLE_BAUD, Uart1, Uart2},
 };
 
@@ -50,6 +50,8 @@ static RECORDS: [ServiceRecord<'static>; 1] = [AA_WIRELESS];
 
 fn main() -> ! {
     timer::init();
+    // Caches on: DRAM works, since the blob set it up before this ran.
+    mmu::enable(true);
     let mut uart = Uart2::new(CONSOLE_BAUD);
     writeln!(uart, "\nrockchip-hal {} bt-host", env!("FIRMWARE_VERSION")).ok();
 

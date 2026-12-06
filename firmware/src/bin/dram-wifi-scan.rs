@@ -16,7 +16,7 @@ use rockchip_hal::{
         wifi,
     },
     gpio::Pin,
-    grf,
+    grf, mmu,
     sdio::Card,
     sdmmc::Host,
     timer,
@@ -50,6 +50,8 @@ const FIRMWARE: Firmware<'static> = Firmware {
 
 fn main() -> ! {
     timer::init();
+    // Caches on: DRAM works, since the blob set it up before this ran.
+    mmu::enable(true);
     let mut uart = Uart2::new(CONSOLE_BAUD);
     writeln!(
         uart,

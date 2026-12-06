@@ -50,7 +50,8 @@ fn run(host: &mut Host, uart: &mut Uart2) -> Result<(), (&'static str, aic8800::
     host.init()
         .map_err(|e| ("host init", aic8800::Error::Sdio(e.into())))?;
     let card = Card::init(host).map_err(|e| ("card init", e.into()))?;
-    let mut chip = Aic8800::new(card).map_err(|e| ("function 1 setup", e))?;
+    let mut rx = [0; 2048];
+    let mut chip = Aic8800::new(card, &mut rx).map_err(|e| ("function 1 setup", e))?;
     let free = chip
         .card()
         .read_byte(1, aic8800::reg::FLOW_CTRL)

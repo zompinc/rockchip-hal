@@ -70,7 +70,13 @@ fn run(host: &mut Host, uart: &mut Uart2) -> Result<(), boot::BootError> {
     host.init()
         .map_err(|e| boot::BootError::Chip("host init", aic8800::Error::Sdio(e.into())))?;
     let card = Card::init(host).map_err(|e| chip("card init")(e.into()))?;
-    let mut aic = Aic8800::new(card).map_err(chip("function 1 setup"))?;
+    // Room for the largest read the chip offers, 0x70 blocks.
+    #[expect(
+        clippy::large_stack_arrays,
+        reason = "programs in DRAM have a 1 MiB stack (link-dram.x)"
+    )]
+    let mut rx = [0; 0x70 * 512];
+    let mut aic = Aic8800::new(card, &mut rx).map_err(chip("function 1 setup"))?;
     let word = aic
         .mem_read(aic8800::CHIP_REV_ADDR)
         .map_err(chip("revision read"))?;

@@ -233,7 +233,7 @@ pub fn table_writes<'a>(
 ///
 /// See [`BootError`].
 pub fn boot(
-    chip: &mut Aic8800<'_>,
+    chip: &mut Aic8800<'_, '_>,
     fw: &Firmware<'_>,
     mut progress: impl FnMut(&str, u32),
 ) -> Result<u32, BootError> {
@@ -279,7 +279,7 @@ pub fn boot(
 /// of a buffer for (address, value) pairs; fill the pairs in and describe
 /// them.
 fn configure_wifi(
-    chip: &mut Aic8800<'_>,
+    chip: &mut Aic8800<'_, '_>,
     progress: &mut impl FnMut(&str, u32),
 ) -> Result<(), Error> {
     let config_base = chip.mem_read(WIFI_ADDR + 0x198)?;

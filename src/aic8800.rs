@@ -95,8 +95,16 @@ const REPLY_TIMEOUT_US: u64 = 6_000_000;
 /// How long to wait for a free buffer in the chip.
 const FLOW_TIMEOUT_US: u64 = 100_000;
 
-/// The largest message this driver sends or takes, in bytes.
-pub const MAX_MESSAGE: usize = 2048;
+/// The largest message this driver sends, in bytes once framed (Linux's
+/// `CMD_BUF_MAX`).
+pub const MAX_SEND: usize = 1536;
+
+/// The largest reply parameters [`Aic8800::request`] keeps.
+pub const MAX_REPLY: usize = 512;
+
+/// Header before each received data packet's 802.11 frame (Linux's
+/// `RX_HWHRD_LEN`).
+pub const RX_HEADER: usize = 60;
 
 /// What can go wrong talking to the chip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,13 +115,11 @@ pub enum Error {
     NoBuffer,
     /// No reply came in time.
     Timeout,
-    /// The chip offered more than [`MAX_MESSAGE`] bytes, or an unknown
+    /// The chip offered more than the receive buffer holds, or an unknown
     /// status in [`reg::MISC_INT_STATUS`] (the value).
     Status(u8),
     /// A reply that does not parse.
     Malformed,
-    /// A reply other than the one awaited (its id).
-    Unexpected(u16),
 }
 
 impl From<sdio::Error> for Error {
@@ -123,22 +129,29 @@ impl From<sdio::Error> for Error {
 }
 
 /// The chip, on a card already set up by [`Card::init`].
-pub struct Aic8800<'h> {
+pub struct Aic8800<'h, 'b> {
     card: Card<'h>,
-    buf: [u8; MAX_MESSAGE],
+    tx: [u8; MAX_SEND],
+    rx: &'b mut [u8],
+    reply: [u8; MAX_REPLY],
+    /// Whether to wait for [`reg::FLOW_CTRL`] before a message: the boot
+    /// ROM needs it, the firmware's driver does not do it for commands.
+    flow_control: bool,
 }
 
-impl<'h> Aic8800<'h> {
+impl<'h, 'b> Aic8800<'h, 'b> {
     /// Moves the card to the 4-bit bus at 12 MHz (CMD53 fails on 1 bit),
     /// then sets function 1 up as Linux does for the D80: block size 512,
     /// enabled, CCCR vendor register `0xF2` = `0x7F` (meaning unknown),
     /// byte mode off, and interrupts enabled (CCCR `0x04` and function 1's
-    /// own), though this driver polls.
+    /// own), though this driver polls. What the chip sends is read into
+    /// `rx`, which must hold the largest read: 2 KiB is plenty for the boot
+    /// ROM, scan results want tens of KiB (up to `0x70` blocks).
     ///
     /// # Errors
     ///
     /// The SDIO layer's.
-    pub fn new(mut card: Card<'h>) -> Result<Self, Error> {
+    pub fn new(mut card: Card<'h>, rx: &'b mut [u8]) -> Result<Self, Error> {
         card.use_4bit_bus()?;
         card.set_clock(25_000_000)?;
         card.set_block_size(1, BLOCK)?;
@@ -149,13 +162,22 @@ impl<'h> Aic8800<'h> {
         card.write_byte(1, reg::INTR_ENABLE, 0x07)?;
         Ok(Self {
             card,
-            buf: [0; MAX_MESSAGE],
+            tx: [0; MAX_SEND],
+            rx,
+            reply: [0; MAX_REPLY],
+            flow_control: true,
         })
     }
 
     /// The card, for direct register access.
     pub fn card(&mut self) -> &mut Card<'h> {
         &mut self.card
+    }
+
+    /// Stops waiting for free chip buffers before each message, as Linux's
+    /// Wi-Fi driver does once the firmware runs.
+    pub fn firmware_started(&mut self) {
+        self.flow_control = false;
     }
 
     /// Reads the word at `addr` in the chip's memory.
@@ -243,17 +265,17 @@ impl<'h> Aic8800<'h> {
     }
 
     /// Sends message `id` to task `dest` and waits for the reply `reply_id`,
-    /// returning its parameters. Other messages in between are skipped.
+    /// returning its parameters (at most [`MAX_REPLY`] bytes of them).
+    /// Other messages in between are dropped.
     ///
     /// # Errors
     ///
     /// [`Error::NoBuffer`] and the SDIO layer's while sending;
-    /// [`Error::Timeout`], [`Error::Status`] and [`Error::Malformed`] while
-    /// waiting.
+    /// [`Error::Timeout`] and [`Error::Status`] while waiting.
     ///
     /// # Panics
     ///
-    /// If `params` does not fit in [`MAX_MESSAGE`].
+    /// If `params` does not fit in [`MAX_SEND`].
     pub fn request(
         &mut self,
         id: u16,
@@ -263,22 +285,33 @@ impl<'h> Aic8800<'h> {
     ) -> Result<&[u8], Error> {
         self.send(id, dest, params)?;
         let end = timer::now_us() + REPLY_TIMEOUT_US;
-        loop {
-            let len = self.receive(end)?;
-            if let Some((got, range)) = parse_message(&self.buf[..len]) {
-                if got == reply_id {
-                    return Ok(&self.buf[range]);
+        let mut got = None;
+        while got.is_none() {
+            let reply = &mut self.reply;
+            receive(&mut self.card, self.rx, end, |id, params| {
+                if got.is_none() && id == reply_id {
+                    let n = params.len().min(MAX_REPLY);
+                    reply[..n].copy_from_slice(&params[..n]);
+                    got = Some(n);
                 }
-            } else {
-                return Err(Error::Malformed);
-            }
+            })?;
         }
+        Ok(&self.reply[..got.unwrap_or(0)])
     }
 
-    fn send(&mut self, id: u16, dest: u16, params: &[u8]) -> Result<(), Error> {
-        let len = frame(&mut self.buf, id, dest, params);
+    /// Sends message `id` to task `dest` without waiting for a reply.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoBuffer`] and the SDIO layer's.
+    ///
+    /// # Panics
+    ///
+    /// If `params` does not fit in [`MAX_SEND`].
+    pub fn send(&mut self, id: u16, dest: u16, params: &[u8]) -> Result<(), Error> {
+        let len = frame(&mut self.tx, id, dest, params);
         let end = timer::now_us() + FLOW_TIMEOUT_US;
-        loop {
+        while self.flow_control {
             let free = usize::from(self.card.read_byte(1, reg::FLOW_CTRL)?);
             if len < free * CHIP_BUFFER {
                 break;
@@ -289,49 +322,77 @@ impl<'h> Aic8800<'h> {
             timer::delay_us(200);
         }
         self.card
-            .write_blocks(1, reg::WR_FIFO, false, &self.buf[..len])?;
+            .write_blocks(1, reg::WR_FIFO, false, &self.tx[..len])?;
         Ok(())
     }
 
-    /// Waits until `end` for the chip to offer data, reads it into the
-    /// buffer and returns its length.
-    fn receive(&mut self, end: u64) -> Result<usize, Error> {
-        let status = loop {
-            let s = self.card.read_byte(1, reg::MISC_INT_STATUS)?;
-            if s != 0 {
-                break s;
-            }
-            if timer::now_us() > end {
-                return Err(Error::Timeout);
-            }
-            timer::delay_us(100);
-        };
-        if status & 0x80 != 0 {
-            let pending = self.card.read_byte(1, reg::INTR_PENDING)?;
-            self.card.write_byte(1, reg::INTR_PENDING, pending & !1)?;
-        }
-        match status {
-            0x78 => {
-                let len = usize::from(self.card.read_byte(1, reg::BYTEMODE_LEN)?) * 4;
-                if len == 0 || len > sdio::MAX_BYTES {
-                    return Err(Error::Status(status));
-                }
-                self.card
-                    .read_bytes(1, reg::RD_FIFO, false, &mut self.buf[..len])?;
-                Ok(len)
-            }
-            1..=0x70 => {
-                let len = usize::from(status) * usize::from(BLOCK);
-                if len > MAX_MESSAGE {
-                    return Err(Error::Status(status));
-                }
-                self.card
-                    .read_blocks(1, reg::RD_FIFO, false, &mut self.buf[..len])?;
-                Ok(len)
-            }
-            _ => Err(Error::Status(status)),
-        }
+    /// Waits up to `timeout_us` for the chip to send something, reads it and
+    /// calls `on_message` with the id and parameters of each message in it.
+    /// Received 802.11 frames are skipped.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`] if nothing comes, [`Error::Status`] and the SDIO
+    /// layer's.
+    pub fn poll(
+        &mut self,
+        timeout_us: u64,
+        on_message: impl FnMut(u16, &[u8]),
+    ) -> Result<(), Error> {
+        receive(
+            &mut self.card,
+            self.rx,
+            timer::now_us() + timeout_us,
+            on_message,
+        )
     }
+}
+
+/// Waits until `end` for the chip to offer data, reads it into `buf` and
+/// calls `on_message` for each message in it.
+fn receive(
+    card: &mut Card<'_>,
+    buf: &mut [u8],
+    end: u64,
+    mut on_message: impl FnMut(u16, &[u8]),
+) -> Result<(), Error> {
+    let status = loop {
+        let s = card.read_byte(1, reg::MISC_INT_STATUS)?;
+        if s != 0 {
+            break s;
+        }
+        if timer::now_us() > end {
+            return Err(Error::Timeout);
+        }
+        timer::delay_us(100);
+    };
+    if status & 0x80 != 0 {
+        let pending = card.read_byte(1, reg::INTR_PENDING)?;
+        card.write_byte(1, reg::INTR_PENDING, pending & !1)?;
+    }
+    let len = match status {
+        0x78 => {
+            let len = usize::from(card.read_byte(1, reg::BYTEMODE_LEN)?) * 4;
+            if len == 0 || len > sdio::MAX_BYTES || len > buf.len() {
+                return Err(Error::Status(status));
+            }
+            card.read_bytes(1, reg::RD_FIFO, false, &mut buf[..len])?;
+            len
+        }
+        1..=0x70 => {
+            let len = usize::from(status) * usize::from(BLOCK);
+            if len > buf.len() {
+                return Err(Error::Status(status));
+            }
+            card.read_blocks(1, reg::RD_FIFO, false, &mut buf[..len])?;
+            len
+        }
+        _ => return Err(Error::Status(status)),
+    };
+    for (id, params) in messages(&buf[..len]) {
+        on_message(id, params);
+    }
+    Ok(())
 }
 
 /// Frames message `id` from the driver to task `dest` into `buf` and returns
@@ -366,8 +427,38 @@ pub fn frame(buf: &mut [u8], id: u16, dest: u16, params: &[u8]) -> usize {
     len
 }
 
-/// Parses the first message in `data`, as the chip sends it: SDIO header,
-/// then id, destination, source, parameter length, a pattern word and the
+/// The messages in one read from the chip, as Linux's
+/// `aicwf_process_rxframes` walks it: packets one after another, each
+/// starting with its length (0 ends the list) and type. A configuration
+/// packet (type bit 4) takes its length rounded up to 4 plus a 4-byte
+/// header; a data packet (a received 802.11 frame) its length plus a
+/// [`RX_HEADER`], rounded up to 4. Yields the id and parameters of each
+/// message (type `0x11`).
+pub fn messages(data: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    let mut rest = data;
+    core::iter::from_fn(move || {
+        loop {
+            let len = usize::from(u16::from_le_bytes([*rest.first()?, *rest.get(1)?]));
+            let kind = *rest.get(2)?;
+            if len == 0 {
+                return None;
+            }
+            let size = if kind & 0x10 != 0 {
+                len.next_multiple_of(4) + 4
+            } else {
+                (len + RX_HEADER).next_multiple_of(4)
+            };
+            let packet = rest.get(..size).unwrap_or(rest);
+            rest = rest.get(size..).unwrap_or(&[]);
+            if let Some((id, params)) = parse_message(packet) {
+                return Some((id, &packet[params]));
+            }
+        }
+    })
+}
+
+/// Parses one message as the chip sends it: SDIO header, then id,
+/// destination, source, parameter length, a pattern word and the
 /// parameters. Returns the id and where the parameters are.
 #[must_use]
 pub fn parse_message(data: &[u8]) -> Option<(u16, core::ops::Range<usize>)> {
@@ -433,7 +524,7 @@ mod tests {
             (0, [0x0C, 0x00, 0x11, 0x8D]),
             (1032, [0x14, 0x04, 0x11, 0x2A]),
         ] {
-            let mut buf = [0xAA; MAX_MESSAGE];
+            let mut buf = [0xAA; MAX_SEND];
             let len = frame(&mut buf, 0x400, 1, &[0x5A; 1032][..params]);
             assert_eq!(buf[..4], header, "{params} parameter bytes");
             assert_eq!(len % 512, 0);
@@ -442,7 +533,7 @@ mod tests {
 
     #[test]
     fn frames_a_memory_read() {
-        let mut buf = [0xAA; MAX_MESSAGE];
+        let mut buf = [0xAA; MAX_SEND];
         let len = frame(&mut buf, 0x400, 1, &0x4050_0000u32.to_le_bytes());
         assert_eq!(len, 512);
         assert_eq!(
@@ -457,7 +548,7 @@ mod tests {
 
     #[test]
     fn a_full_block_write_needs_two_blocks_and_a_tail() {
-        let mut buf = [0; MAX_MESSAGE];
+        let mut buf = [0; MAX_SEND];
         assert_eq!(frame(&mut buf, 0x40B, 1, &[0; 1032]), 1536);
         // Exactly one block already: no tail.
         assert_eq!(frame(&mut buf, 0x400, 1, &[0; 496]), 512);
@@ -475,6 +566,27 @@ mod tests {
         assert_eq!(parse_message(&data[..20]), None);
         data[2] = 0x01;
         assert_eq!(parse_message(&data), None);
+    }
+
+    #[test]
+    fn walks_messages_past_data_packets() {
+        let mut data = [0u8; 256];
+        // A message with 2 parameter bytes: 12 header bytes + 2 = 14, padded
+        // to 16, plus the 4-byte SDIO header.
+        data[..3].copy_from_slice(&[14, 0, 0x11]);
+        data[4..6].copy_from_slice(&0x1004u16.to_le_bytes());
+        data[10..12].copy_from_slice(&2u16.to_le_bytes());
+        data[16..18].copy_from_slice(&[0xAB, 0xCD]);
+        // A data packet: a 10-byte frame behind the 60-byte header.
+        data[20..23].copy_from_slice(&[10, 0, 0x00]);
+        // Another message, with none, then the end.
+        let at = 20 + 72;
+        data[at..at + 3].copy_from_slice(&[12, 0, 0x11]);
+        data[at + 4..at + 6].copy_from_slice(&0x1001u16.to_le_bytes());
+        let mut it = messages(&data);
+        assert_eq!(it.next(), Some((0x1004, &[0xAB, 0xCD][..])));
+        assert_eq!(it.next(), Some((0x1001, &[][..])));
+        assert_eq!(it.next(), None);
     }
 
     #[test]

@@ -4,7 +4,8 @@
  * The system SRAM runs from 0xfdcc0000 to 0xfdcd0000 (64 KiB). The boot ROM
  * keeps its stack in 0xfdcc0600-0xfdcc1000 and loads what it receives with
  * request code 0x471 (normally Rockchip's DDR init blob) at 0xfdcc1000, the
- * address U-Boot links its RK3568 TPL at, then calls it in AArch64. A program
+ * address U-Boot links its RK3568 TPL at, then calls the word after it in
+ * AArch64 (the first is the slot for a boot image's RK33 magic). A program
  * that never returns to the boot ROM can use the rest of the SRAM, so its
  * stack starts at the top. */
 

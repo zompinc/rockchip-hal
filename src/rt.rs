@@ -2,8 +2,9 @@
 //!
 //! `rockchip-run` sends the program to the boot ROM in MaskROM mode as the
 //! first-stage code (request 0x471). The boot ROM loads it into the system
-//! SRAM and calls `_start` in `AArch64`, as it would Rockchip's DDR init blob,
-//! with the MMU off. `_start` sets its own stack, zeroes `.bss` and calls the
+//! SRAM at 0xfdcc1000 and calls 0xfdcc1004 in `AArch64`, as it would Rockchip's
+//! DDR init blob, with the MMU off: the first word is the slot for the `RK33`
+//! magic of a boot image, so `_start` starts with a branch the boot ROM skips. `_start` sets its own stack, zeroes `.bss` and calls the
 //! function named in `entry!`; the program never returns to the boot ROM. Any
 //! other core that arrives here waits forever.
 
@@ -18,6 +19,10 @@ core::arch::global_asm!(
 .section .text._start, "ax"
 .global _start
 _start:
+    // The boot ROM enters at the next word; a jump there covers any caller
+    // that starts here.
+    b       0f
+0:
     // The Cortex-A55 numbers its cores in MPIDR's Aff1 (bits 15:8), not Aff0
     // as the A53 does.
     mrs     x0, mpidr_el1

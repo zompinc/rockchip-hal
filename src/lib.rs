@@ -11,6 +11,7 @@
 
 #![no_std]
 
+pub mod aic8800;
 pub mod cru;
 pub mod dram;
 pub mod gpio;

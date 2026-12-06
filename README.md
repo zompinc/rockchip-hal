@@ -15,7 +15,7 @@ Bare-metal Rust drivers for the Rockchip RK3566 (4 x Cortex-A55) on the Radxa ZE
 | DRAM (Rockchip DDR blob)                                   | Runs on the board                                              |
 | MMU, GICv3                                                 | Not started                                                    |
 | SD/MMC host, SDIO (CMD52, CMD53 on 4 bits)                 | Runs on the board: reads the radio's id and CIS                |
-| Wi-Fi and Bluetooth (AIC8800D80, confirmed by its SDIO id) | Not started                                                    |
+| Wi-Fi and Bluetooth (AIC8800D80, confirmed by its SDIO id) | Boot ROM messages written (`aic-rev`); not yet run             |
 | USB device (DWC3)                                          | Not started                                                    |
 
 Programs run in the 64 KiB system SRAM (up to 52 KiB of program, `link.x`), loaded by the boot ROM in place of Rockchip's DDR init blob, or in DRAM (`link-dram.x`, programs named `dram-*`), loaded after the blob has set DRAM up. Either way they start in AArch64 on core 0 at EL3 with the MMU off.
@@ -64,3 +64,9 @@ cargo run --release --bin dram-hello -- --until "dram:"
 `rockchip-run` (cargo's runner for the board's target) needs the board's boot ROM ready in MaskROM mode. It checks by having the boot ROM run a program that only returns, since the board stays on USB while a program runs. If the boot ROM is not ready, the runner runs the command in `ROCKCHIP_POWER_CYCLE`, which must cut the board's USB power (for example a switchable hub's command line); resetting the chip from software brings the boot ROM back unable to run code. The console port comes from `--port`, `ROCKCHIP_PORT`, or the only USB serial port present. Console lines are timed from the start of the program's upload. With `--until`, it exits 0 on the first line containing one of the `|`-separated texts, not followed by a letter or digit (so `tick 2` does not match `tick 20`), and 1 after `--timeout` seconds (default 30).
 
 The library is the crate at the root; the programs are the `rockchip-hal-firmware` package in `firmware/`, which stamps their version from git (`version.json`) and prints it at boot.
+
+The library's unit tests run on the PC, without the runtime and its assembly:
+
+```sh
+cargo test -p rockchip-hal --lib --no-default-features --target x86_64-pc-windows-msvc
+```

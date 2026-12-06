@@ -6,17 +6,17 @@ Bare-metal Rust drivers for the Rockchip RK3566 (4 x Cortex-A55) on the Radxa ZE
 
 ## Status
 
-| Piece                                                      | State                                                                |
-| ---------------------------------------------------------- | -------------------------------------------------------------------- |
-| Boot (`_start`, linker script)                             | Runs on the board                                                    |
-| Pin mux, UART2 console, generic timer                      | Runs on the board                                                    |
-| Chip reset (CRU), RK817 restart and power cycle            | All work, but MaskROM then hangs: unplugging or a PC hibernate helps |
-| MaskROM loader (`rockchip-run`)                            | Runs on the board                                                    |
-| DRAM (Rockchip DDR blob)                                   | Runs on the board                                                    |
-| MMU, GICv3                                                 | Not started                                                          |
-| SD/MMC host, SDIO (CMD52, CMD53 on 4 bits)                 | Runs on the board: reads the radio's id and CIS                      |
-| Wi-Fi and Bluetooth (AIC8800D80, confirmed by its SDIO id) | Firmware downloads and runs (`dram-aic-boot`)                        |
-| USB device (DWC3)                                          | Not started                                                          |
+| Piece                                                      | State                                                       |
+| ---------------------------------------------------------- | ----------------------------------------------------------- |
+| Boot (`_start`, linker script)                             | Runs on the board                                           |
+| Pin mux, UART2 console, generic timer                      | Runs on the board                                           |
+| Chip reset (CRU), RK817 restart and power cycle            | All work, but MaskROM then hangs: only a PC hibernate helps |
+| MaskROM loader (`rockchip-run`)                            | Runs on the board                                           |
+| DRAM (Rockchip DDR blob)                                   | Runs on the board                                           |
+| MMU, GICv3                                                 | Not started                                                 |
+| SD/MMC host, SDIO (CMD52, CMD53 on 4 bits)                 | Runs on the board: reads the radio's id and CIS             |
+| Wi-Fi and Bluetooth (AIC8800D80, confirmed by its SDIO id) | Firmware downloads and runs (`dram-aic-boot`)               |
+| USB device (DWC3)                                          | Not started                                                 |
 
 Programs run in the 64 KiB system SRAM (up to 52 KiB of program, `link.x`), loaded by the boot ROM in place of Rockchip's DDR init blob, or in DRAM (`link-dram.x`, programs named `dram-*`), loaded after the blob has set DRAM up. Either way they start in AArch64 on core 0 at EL3 with the MMU off.
 

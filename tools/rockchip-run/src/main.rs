@@ -1,11 +1,18 @@
-//! Cargo runner for rockchip-hal programs: loads the ELF cargo built into the
-//! RK3566's system SRAM over USB through the boot ROM's MaskROM mode, which
-//! calls it, then shows the console with timestamps.
+//! Cargo runner for rockchip-hal programs: loads the ELF cargo built over USB
+//! through the boot ROM's MaskROM mode, which calls it, then shows the console
+//! with timestamps.
 //!
 //! ```text
 //! rockchip-run <elf> [--port PORT] [--until TEXT[|TEXT...]] [--timeout SECONDS]
+//!                    [--ddr BLOB]
 //! rockchip-run --version
 //! ```
+//!
+//! A program linked at the system SRAM (`link.x`) goes there directly. One
+//! linked at the start of DRAM (`link-dram.x`) goes after Rockchip's DDR init
+//! blob, which the boot ROM runs first to set up DRAM: from `--ddr`, else
+//! `ROCKCHIP_DDR_BLOB`, else `rkbin/rk3566_ddr_1056MHz_v1.26.bin`, where
+//! `scripts/fetch-ddr-blob.sh` puts it.
 //!
 //! The board must be in MaskROM mode: with no SD card in the Radxa ZERO 3W
 //! (which has no eMMC) the boot ROM finds nothing to boot and goes there. If
@@ -40,6 +47,19 @@ const POWER_CYCLE_WAIT: Duration = Duration::from_secs(20);
 /// (see link.x).
 const SRAM_LOAD: u64 = 0xFDCC_1000;
 const SRAM_END: u64 = 0xFDCD_0000 - 0x2000;
+/// Where the boot ROM loads code for DRAM, and the end of what link-dram.x
+/// lets a program use below its 1 MiB stack.
+const DRAM_LOAD: u64 = 0;
+const DRAM_END: u64 = 0x0400_0000 - 0x10_0000;
+/// The DDR blob's default path, relative to the repository root.
+const DEFAULT_DDR_BLOB: &str = "rkbin/rk3566_ddr_1056MHz_v1.26.bin";
+
+/// Where a program runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Sram,
+    Dram,
+}
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -48,6 +68,7 @@ struct Args {
     port: Option<String>,
     until: Vec<String>,
     timeout: Duration,
+    ddr: Option<String>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -56,6 +77,7 @@ fn parse_args() -> Result<Args> {
     let mut port = None;
     let mut until = Vec::new();
     let mut timeout = Duration::from_secs(30);
+    let mut ddr = None;
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
@@ -64,6 +86,7 @@ fn parse_args() -> Result<Args> {
                 std::process::exit(0);
             }
             "--port" => port = Some(value("--port")?),
+            "--ddr" => ddr = Some(value("--ddr")?),
             "--until" => until = value("--until")?.split('|').map(String::from).collect(),
             "--timeout" => {
                 let s = value("--timeout")?;
@@ -80,12 +103,13 @@ fn parse_args() -> Result<Args> {
         port,
         until,
         timeout,
+        ddr,
     })
 }
 
-/// A program's loadable segments laid out from [`SRAM_LOAD`], as
-/// `objcopy -O binary` makes them.
-fn load_elf(path: &str) -> Result<Vec<u8>> {
+/// A program's loadable segments laid out from its first address, as
+/// `objcopy -O binary` makes them, and where it runs.
+fn load_elf(path: &str) -> Result<(Place, Vec<u8>)> {
     let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let file = object::File::parse(&*data).map_err(|e| format!("{path}: {e}"))?;
     let segments: Vec<_> = file
@@ -105,12 +129,22 @@ fn load_elf(path: &str) -> Result<Vec<u8>> {
         .map(|(a, b)| a + b.len() as u64)
         .max()
         .unwrap_or(base);
-    // The boot ROM picks the address and jumps to the first byte, so the
-    // program must start exactly there.
-    if base != SRAM_LOAD || file.entry() != SRAM_LOAD || end > SRAM_END {
+    // The boot ROM picks the address and jumps to the start, so the program
+    // must start exactly there.
+    let place = match base {
+        SRAM_LOAD if end <= SRAM_END => Place::Sram,
+        DRAM_LOAD if end <= DRAM_END => Place::Dram,
+        _ => {
+            return Err(format!(
+                "{path}: occupies {base:#x}..{end:#x}; it must start at {SRAM_LOAD:#x} and \
+                 end by {SRAM_END:#x} (link.x), or start at {DRAM_LOAD:#x} and end by \
+                 {DRAM_END:#x} (link-dram.x)"
+            ));
+        }
+    };
+    if file.entry() != base {
         return Err(format!(
-            "{path}: occupies {base:#x}..{end:#x} with entry {:#x}; it must start and \
-             be entered at {SRAM_LOAD:#x} and end by {SRAM_END:#x}",
+            "{path}: entry {:#x}, not its start {base:#x}",
             file.entry()
         ));
     }
@@ -120,7 +154,7 @@ fn load_elf(path: &str) -> Result<Vec<u8>> {
         let off = usize::try_from(addr - base).map_err(too_big)?;
         image[off..off + bytes.len()].copy_from_slice(bytes);
     }
-    Ok(image)
+    Ok((place, image))
 }
 
 fn pick_port(explicit: Option<String>) -> Result<String> {
@@ -198,19 +232,45 @@ fn shell(command: &str) -> Command {
     }
 }
 
-fn load(image: &[u8]) -> Result<()> {
+/// Sends the program, after the DDR blob for one that runs in DRAM.
+fn load(
+    place: Place,
+    image: &[u8],
+    ddr: Option<String>,
+    port: &mut dyn serialport::SerialPort,
+) -> Result<()> {
     let mut rom = maskrom::MaskRom::open()?;
+    let (code, at) = match place {
+        Place::Sram => (maskrom::CODE_SRAM, SRAM_LOAD),
+        Place::Dram => {
+            let path = ddr
+                .or_else(|| env::var("ROCKCHIP_DDR_BLOB").ok())
+                .unwrap_or_else(|| DEFAULT_DDR_BLOB.into());
+            let blob = std::fs::read(&path).map_err(|e| {
+                format!("DDR blob {path}: {e} (scripts/fetch-ddr-blob.sh downloads it)")
+            })?;
+            let start = Instant::now();
+            if !rom.upload(maskrom::CODE_SRAM, &blob)? {
+                return Err(format!(
+                    "the DDR blob {path} did not return to the boot ROM"
+                ));
+            }
+            eprintln!(
+                "rockchip-run: DRAM set up by {path} in {:.2} s",
+                start.elapsed().as_secs_f64()
+            );
+            // The blob prints at 1.5 Mbaud: noise at the console's rate.
+            port.clear(serialport::ClearBuffer::Input)
+                .map_err(|e| e.to_string())?;
+            (maskrom::CODE_DRAM, DRAM_LOAD)
+        }
+    };
     let start = Instant::now();
-    let returned = rom.upload(maskrom::CODE_SRAM, image)?;
+    rom.upload(code, image)?;
     eprintln!(
-        "rockchip-run: sent {} bytes in {:.2} s; the boot ROM runs it at {SRAM_LOAD:#x}{}",
+        "rockchip-run: sent {} bytes in {:.2} s; the boot ROM runs it at {at:#x}",
         image.len(),
         start.elapsed().as_secs_f64(),
-        if returned {
-            " (it returned to the boot ROM)"
-        } else {
-            ""
-        },
     );
     Ok(())
 }
@@ -242,7 +302,7 @@ fn console(port: &mut dyn serialport::SerialPort, until: &[String], timeout: Dur
 
 fn run() -> Result<bool> {
     let args = parse_args()?;
-    let image = load_elf(&args.elf)?;
+    let (place, image) = load_elf(&args.elf)?;
     let name = pick_port(args.port)?;
     // Open the console first, so nothing the program prints is lost.
     let mut port = serialport::new(&name, BAUD)
@@ -253,7 +313,7 @@ fn run() -> Result<bool> {
     reach_maskrom(&mut *port)?;
     port.clear(serialport::ClearBuffer::Input)
         .map_err(|e| e.to_string())?;
-    load(&image)?;
+    load(place, &image, args.ddr, &mut *port)?;
     Ok(console(&mut *port, &args.until, args.timeout))
 }
 

@@ -6,18 +6,19 @@ Bare-metal Rust drivers for the Rockchip RK3566 (4 x Cortex-A55) on the Radxa ZE
 
 ## Status
 
-| Piece                                 | State                          |
-| ------------------------------------- | ------------------------------ |
-| Boot (`_start`, linker script)        | Runs on the board              |
-| Pin mux, UART2 console, generic timer | Runs on the board              |
-| Chip reset (CRU)                      | Resets, but MaskROM then hangs |
-| MaskROM loader (`rockchip-run`)       | Runs on the board              |
-| DRAM (Rockchip DDR blob), MMU, GICv3  | Not started                    |
-| SD/MMC host (SD card and SDIO)        | Not started                    |
-| Wi-Fi and Bluetooth (AIC8800D80)      | Not started                    |
-| USB device (DWC3)                     | Not started                    |
+| Piece                                 | State                            |
+| ------------------------------------- | -------------------------------- |
+| Boot (`_start`, linker script)        | Runs on the board                |
+| Pin mux, UART2 console, generic timer | Runs on the board                |
+| Chip reset (CRU)                      | Resets, but MaskROM then hangs   |
+| MaskROM loader (`rockchip-run`)       | Runs on the board                |
+| DRAM (Rockchip DDR blob)              | Written, not yet run on hardware |
+| MMU, GICv3                            | Not started                      |
+| SD/MMC host, SDIO card bring-up       | Written, not yet run on hardware |
+| Wi-Fi and Bluetooth (AIC8800D80)      | Not started                      |
+| USB device (DWC3)                     | Not started                      |
 
-Programs run in the 64 KiB system SRAM for now (up to 52 KiB of program), loaded by the boot ROM in place of Rockchip's DDR init blob and started in AArch64 on core 0 with the MMU off. DRAM comes next, through the DDR blob.
+Programs run in the 64 KiB system SRAM (up to 52 KiB of program, `link.x`), loaded by the boot ROM in place of Rockchip's DDR init blob, or in DRAM (`link-dram.x`, programs named `dram-*`), loaded after the blob has set DRAM up. Either way they start in AArch64 on core 0 at EL3 with the MMU off.
 
 ## Hardware notes
 
@@ -51,6 +52,13 @@ With the SD card out, the board powers up in MaskROM mode and the PC sees a USB 
 ```sh
 cargo run --release --bin hello
 cargo run --release --bin hello -- --until "tick 3"
+```
+
+Programs that run in DRAM need Rockchip's DDR init blob, which the runner sends first. It is closed source under the rkbin license (use and redistribution allowed, disassembly not), so it is not in this repository; fetch it once into `rkbin/`, pinned and hash-checked:
+
+```sh
+sh scripts/fetch-ddr-blob.sh
+cargo run --release --bin dram-hello -- --until "dram:"
 ```
 
 `rockchip-run` (cargo's runner for the board's target) needs the board in MaskROM mode. If it is not, the runner sends a reset request over the console, which programs that call `Uart2::poll_reset_request()` answer with a chip reset, and the empty SD slot brings the board back into MaskROM. Failing that, it runs the command in `ROCKCHIP_POWER_CYCLE`, for example a smart plug's command line. The console port comes from `--port`, `ROCKCHIP_PORT`, or the only USB serial port present. With `--until`, it exits 0 on the first line containing one of the `|`-separated texts and 1 after `--timeout` seconds (default 30).

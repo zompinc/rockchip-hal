@@ -1,4 +1,5 @@
-//! The general register files (GRF and PMU GRF): pin multiplexing so far.
+//! The general register files (GRF and PMU GRF): pin functions, pulls and
+//! I/O voltages.
 //!
 //! Rockchip spreads pin functions over the PMU GRF (GPIO0, in the always-on
 //! domain) and the GRF (GPIO1-4). Every register here takes a write mask in
@@ -18,6 +19,23 @@ const GRF_IOFUNC_SEL3: usize = GRF_BASE + 0x30C;
 /// 4-bit fields.
 const PMU_GRF_GPIO0D_IOMUX_L: usize = PMU_GRF_BASE + 0x18;
 
+/// `PMU_GRF_GPIO0C_IOMUX_L`: functions of `GPIO0_C0` to `C3`.
+const PMU_GRF_GPIO0C_IOMUX_L: usize = PMU_GRF_BASE + 0x10;
+/// `PMU_GRF_IO_VSEL0` and `VSEL1`: bit n set in the first marks the I/O
+/// domain `VCCIO(n)` as 1.8 V, in the second as 3.3 V. From Linux's
+/// `rk3568_iodomain_write`.
+const PMU_GRF_IO_VSEL0: usize = PMU_GRF_BASE + 0x140;
+const PMU_GRF_IO_VSEL1: usize = PMU_GRF_BASE + 0x144;
+/// `GRF_GPIO2A_IOMUX_L`, `_H` and `GRF_GPIO2B_IOMUX_L`: GPIO2's functions,
+/// four pins a register. Bank n's start at `0x20 * (n - 1)`.
+const GRF_GPIO2A_IOMUX_L: usize = GRF_BASE + 0x20;
+const GRF_GPIO2A_IOMUX_H: usize = GRF_BASE + 0x24;
+const GRF_GPIO2B_IOMUX_L: usize = GRF_BASE + 0x28;
+/// `GRF_GPIO2A_P` and `GRF_GPIO2B_P`: pulls, 2 bits a pin, 1 being pull-up.
+/// Bank n's start at `0x80 + 0x10 * (n - 1)`.
+const GRF_GPIO2A_P: usize = GRF_BASE + 0x90;
+const GRF_GPIO2B_P: usize = GRF_BASE + 0x94;
+
 /// Routes UART2 to its m0 pins: `GPIO0_D1` (TX) and `GPIO0_D0` (RX), pins 8
 /// and 10 of the Radxa ZERO 3W's 40-pin header. The same as U-Boot's
 /// `board_debug_uart_init` for the RK3568.
@@ -26,4 +44,27 @@ pub fn uart2_m0() {
     mmio::write_masked(GRF_IOFUNC_SEL3, 0b11 << 10, 0);
     // Function 1 on both pins: GPIO0_D1 is UART2_TX_M0, GPIO0_D0 UART2_RX_M0.
     mmio::write_masked(PMU_GRF_GPIO0D_IOMUX_L, 0x0077, 0x0011);
+}
+
+/// Sets up the pins of SDMMC1, the SDIO bus to the Wi-Fi module on the ZERO
+/// 3W: `GPIO2_A3` to `A6` (data 0-3), `GPIO2_A7` (command) and `GPIO2_B0`
+/// (clock), function 1, pulled up, as Linux's `sdmmc1_bus4`, `sdmmc1_cmd` and
+/// `sdmmc1_clk`. Their I/O domain, `VCCIO4`, runs from the board's 1.8 V
+/// supply, so this marks it 1.8 V.
+pub fn sdmmc1() {
+    mmio::write_masked(PMU_GRF_IO_VSEL0, 1 << 4, 1 << 4);
+    mmio::write_masked(PMU_GRF_IO_VSEL1, 1 << 4, 0);
+    // A3 in bits 14:12 of the low register; A4-A7 the high one; B0 bits 2:0.
+    mmio::write_masked(GRF_GPIO2A_IOMUX_L, 0x7000, 0x1000);
+    mmio::write_masked(GRF_GPIO2A_IOMUX_H, 0x7777, 0x1111);
+    mmio::write_masked(GRF_GPIO2B_IOMUX_L, 0x0007, 0x0001);
+    // Pull-ups on A3-A7 (bits 15:6) and B0 (bits 1:0).
+    mmio::write_masked(GRF_GPIO2A_P, 0xFFC0, 0x5540);
+    mmio::write_masked(GRF_GPIO2B_P, 0x0003, 0x0001);
+}
+
+/// Makes `GPIO0_C0` a GPIO: `WL_REG_ON` on the ZERO 3W, the Wi-Fi module's
+/// power enable.
+pub fn wifi_reg_on() {
+    mmio::write_masked(PMU_GRF_GPIO0C_IOMUX_L, 0x0007, 0);
 }

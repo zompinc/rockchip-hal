@@ -6,14 +6,19 @@
 //! does this crate.
 //!
 //! Programs start in `AArch64` on core 0, called by the boot ROM after it
-//! loads them over USB in MaskROM mode (see [`rt`]).
+//! loads them over USB in MaskROM mode (see [`rt`]): into the system SRAM, or
+//! into DRAM after Rockchip's DDR init blob.
 
 #![no_std]
 
 pub mod cru;
+pub mod dram;
+pub mod gpio;
 pub mod grf;
 mod mmio;
 #[cfg(feature = "rt")]
 pub mod rt;
+pub mod sdio;
+pub mod sdmmc;
 pub mod timer;
 pub mod uart;

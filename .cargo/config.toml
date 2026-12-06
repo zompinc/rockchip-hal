@@ -3,10 +3,10 @@
 # promise about the FP/SIMD state it leaves.
 target = "aarch64-unknown-none-softfloat"
 
-[target.aarch64-unknown-none-softfloat]
 # With the MMU off all memory is Device memory, where unaligned accesses
 # fault; this target already builds with +strict-align, so none are emitted.
-rustflags = ["-C", "link-arg=-Tlink.x"]
+# Each program's linker script comes from firmware/build.rs.
+[target.aarch64-unknown-none-softfloat]
 # `cargo run --bin <name>` loads the program over USB through the boot ROM's
 # MaskROM mode and shows the console (tools/rockchip-run; install with
 # `cargo install --path .` there).

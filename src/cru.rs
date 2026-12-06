@@ -1,4 +1,5 @@
-//! The clock and reset unit (CRU): the console's clock and the whole-chip reset.
+//! The clock and reset unit (CRU): the clocks this crate's drivers use, and
+//! the whole-chip reset.
 
 use crate::mmio;
 
@@ -27,6 +28,22 @@ const UART2_GATES: u16 = 1 << 0 | 1 << 3;
 pub fn uart2_clock_24m() {
     mmio::write_masked(CLKGATE_CON28, UART2_GATES, 0);
     mmio::write_masked(CLKSEL_CON54, UART2_SEL_MASK, UART2_SEL_XIN24M);
+}
+
+/// `CRU_CLKSEL_CON30`: bits 14:12 pick SDMMC1's controller clock
+/// (`clk_sdmmc1`), 0 being the 24 MHz oscillator.
+const CLKSEL_CON30: usize = BASE + 0x100 + 30 * 4;
+const SDMMC1_SEL_MASK: u16 = 0b111 << 12;
+/// `CRU_CLKGATE_CON15`: bit 2 gates SDMMC1's bus clock (`hclk_sdmmc1`), bit 3
+/// its controller clock.
+const CLKGATE_CON15: usize = BASE + 0x300 + 15 * 4;
+const SDMMC1_GATES: u16 = 1 << 2 | 1 << 3;
+
+/// Runs SDMMC1 from the 24 MHz oscillator, with its clocks on. The controller
+/// halves its clock, so it works from 12 MHz.
+pub fn sdmmc1_clock_24m() {
+    mmio::write_masked(CLKGATE_CON15, SDMMC1_GATES, 0);
+    mmio::write_masked(CLKSEL_CON30, SDMMC1_SEL_MASK, 0);
 }
 
 /// `DCTL` of the OTG port's DWC3 controller, the boot ROM's MaskROM device.

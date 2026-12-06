@@ -24,6 +24,9 @@ pub const PID_RK356X: u16 = 0x350A;
 
 /// `wIndex` for code the boot ROM loads into SRAM and calls.
 pub const CODE_SRAM: u16 = 0x471;
+/// `wIndex` for code the boot ROM loads at the start of DRAM and calls, once
+/// code sent with [`CODE_SRAM`] has set up DRAM and returned.
+pub const CODE_DRAM: u16 = 0x472;
 
 const REQUEST: u8 = 0x0C;
 const CHUNK: usize = 4096;

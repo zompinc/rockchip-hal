@@ -2,8 +2,12 @@
 //! analog of the `MSBuild` target that `Nerdbank.GitVersioning` runs before a
 //! .NET build, reading the `version.json` at the repository root.
 //! `env!("FIRMWARE_VERSION")` in the programs reads it.
+//!
+//! It also picks each program's linker script: `link-dram.x` for a program
+//! named `dram-*`, which `rockchip-run` loads into DRAM after Rockchip's DDR
+//! init blob, and `link.x`, for the system SRAM, for the rest.
 
-use std::process::Command;
+use std::{fs, process::Command};
 
 use nerdbank_gitversioning::{GitContext, GitEngine, VersionOracle};
 
@@ -16,6 +20,8 @@ fn main() {
     });
     println!("cargo:rustc-env=FIRMWARE_VERSION={version}");
 
+    link_scripts();
+
     println!("cargo:rerun-if-changed=../version.json");
     // Rerun on a commit or checkout. In a worktree `.git` is a file, so ask
     // git where HEAD, its log and the index are rather than naming `.git/HEAD`.
@@ -23,6 +29,23 @@ fn main() {
         if let Some(p) = git(&["rev-parse", "--git-path", path]) {
             println!("cargo:rerun-if-changed={p}");
         }
+    }
+}
+
+fn link_scripts() {
+    println!("cargo:rerun-if-changed=src/bin");
+    let bins = fs::read_dir("src/bin").expect("reading src/bin");
+    for entry in bins {
+        let path = entry.expect("reading src/bin").path();
+        let Some(name) = path.file_stem().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let script = if name.starts_with("dram-") {
+            "link-dram.x"
+        } else {
+            "link.x"
+        };
+        println!("cargo:rustc-link-arg-bin={name}=-T{script}");
     }
 }
 

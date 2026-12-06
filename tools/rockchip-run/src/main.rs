@@ -326,7 +326,12 @@ fn run() -> Result<bool> {
         "rockchip-run: sent {} bytes in {:.2} s; the boot ROM runs it at {at:#x}{}",
         image.len(),
         start.elapsed().as_secs_f64(),
-        if returned { "; it returned" } else { "" },
+        // The boot ROM ends a 0x472 transfer before it calls the program.
+        if returned && place == Place::Sram {
+            "; it returned"
+        } else {
+            ""
+        },
     );
     reader
         .join()

@@ -16,6 +16,7 @@ pub mod aic8800;
 mod critical;
 pub mod cru;
 pub mod dram;
+pub mod gic;
 pub mod gpio;
 pub mod grf;
 pub mod i2c;

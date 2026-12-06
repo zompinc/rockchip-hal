@@ -44,12 +44,107 @@ _start:
     stp     xzr, xzr, [x0], #16
     b       1b
 
-2:  bl      __rockchip_hal_main
+    // Exceptions and interrupts at EL3 go to the table below.
+2:  adrp    x0, __rockchip_hal_vectors
+    add     x0, x0, :lo12:__rockchip_hal_vectors
+    msr     vbar_el3, x0
+    isb
+    bl      __rockchip_hal_main
 
 3:  wfe
     b       3b
 "#
 );
+
+// SAFETY: the vector table and its entries only save and restore the
+// caller-saved registers around calls into Rust, and return with `eret` to
+// where the exception was taken.
+core::arch::global_asm!(
+    r#"
+// Saves the registers a call may change, calls a Rust function, puts them
+// back and returns from the exception. The target is soft-float, so no
+// FP/SIMD registers are in use.
+.macro rockchip_hal_fiq_entry
+    sub     sp, sp, #176
+    stp     x0, x1, [sp, #0]
+    stp     x2, x3, [sp, #16]
+    stp     x4, x5, [sp, #32]
+    stp     x6, x7, [sp, #48]
+    stp     x8, x9, [sp, #64]
+    stp     x10, x11, [sp, #80]
+    stp     x12, x13, [sp, #96]
+    stp     x14, x15, [sp, #112]
+    stp     x16, x17, [sp, #128]
+    stp     x18, x29, [sp, #144]
+    str     x30, [sp, #160]
+    bl      __rockchip_hal_fiq
+    ldp     x0, x1, [sp, #0]
+    ldp     x2, x3, [sp, #16]
+    ldp     x4, x5, [sp, #32]
+    ldp     x6, x7, [sp, #48]
+    ldp     x8, x9, [sp, #64]
+    ldp     x10, x11, [sp, #80]
+    ldp     x12, x13, [sp, #96]
+    ldp     x14, x15, [sp, #112]
+    ldp     x16, x17, [sp, #128]
+    ldp     x18, x29, [sp, #144]
+    ldr     x30, [sp, #160]
+    add     sp, sp, #176
+    eret
+.endm
+
+// Any other exception is a bug: report its kind and syndrome, never return.
+.macro rockchip_hal_fatal kind
+    mov     x0, #\kind
+    mrs     x1, esr_el3
+    mrs     x2, elr_el3
+    mrs     x3, far_el3
+    b       __rockchip_hal_exception
+.endm
+
+.section .text.vectors, "ax"
+.balign 0x800
+.global __rockchip_hal_vectors
+__rockchip_hal_vectors:
+// Current EL with SP_EL0: synchronous, IRQ, FIQ, SError.
+.balign 0x80
+    rockchip_hal_fatal 0
+.balign 0x80
+    rockchip_hal_fatal 1
+.balign 0x80
+    rockchip_hal_fiq_entry
+.balign 0x80
+    rockchip_hal_fatal 3
+// Current EL with SP_ELx.
+.balign 0x80
+    rockchip_hal_fatal 0
+.balign 0x80
+    rockchip_hal_fatal 1
+.balign 0x80
+    rockchip_hal_fiq_entry
+.balign 0x80
+    rockchip_hal_fatal 3
+// Lower EL, AArch64 and AArch32: not used.
+.rept 8
+.balign 0x80
+    rockchip_hal_fatal 4
+.endr
+"#
+);
+
+/// Called by the vector table for an exception other than an FIQ: a
+/// synchronous exception (0), IRQ (1), `SError` (3) or one from a lower level
+/// (4), with its syndrome, return and fault addresses. Panics with them.
+#[unsafe(no_mangle)]
+extern "C" fn __rockchip_hal_exception(kind: u64, esr: u64, elr: u64, far: u64) -> ! {
+    let name = match kind {
+        0 => "synchronous exception",
+        1 => "IRQ",
+        3 => "SError",
+        _ => "exception from a lower level",
+    };
+    panic!("{name}: ESR {esr:#x}, ELR {elr:#x}, FAR {far:#x}");
+}
 
 /// Names the program's entry function, of type `fn() -> !`.
 ///

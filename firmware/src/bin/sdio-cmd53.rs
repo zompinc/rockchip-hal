@@ -1,16 +1,17 @@
 //! Checks SDIO data transfers (CMD53) against byte reads (CMD52): reads the
-//! Wi-Fi module's common CIS a byte at a time, then with CMD53 on the 1-bit
-//! bus at 400 kHz, on the 4-bit bus at 12 MHz, with an odd length, and in
-//! blocks, and compares each. Then enables function 1, the Wi-Fi function.
-//! Reads only, so it changes nothing on the card but the bus width, block
-//! size and enabled functions, which a power cycle resets. Ends with
-//! `cmd53: PASS` or `cmd53: FAIL ...`.
+//! Wi-Fi module's common CIS a byte at a time, then with CMD53 in several
+//! ways (1-bit and 4-bit bus, 400 kHz and 12 MHz, odd lengths, blocks) and
+//! compares each, going on past failures. Then enables function 1, the Wi-Fi
+//! function. Reads only, so it changes nothing on the card but the bus
+//! width, block size and enabled functions, which a power cycle resets. Ends
+//! with `cmd53: N of M passed`.
 
 #![no_std]
 #![no_main]
 
 use core::fmt::Write;
 use rockchip_hal::{
+    cru,
     gpio::Pin,
     grf,
     sdio::{self, Card, cccr},
@@ -45,32 +46,26 @@ fn main() -> ! {
     timer::delay_us(100_000);
 
     let mut host = Host::sdmmc1();
+    let (drive, sample) = cru::sdmmc1_phase_regs();
+    writeln!(
+        uart,
+        "phases at reset: drive {drive:#x}, sample {sample:#x}"
+    )
+    .ok();
     match run(&mut host, &mut uart) {
-        Ok(()) => writeln!(uart, "cmd53: PASS").ok(),
-        Err(Failure::Sdio(step, e)) => writeln!(uart, "cmd53: FAIL at {step}: {e:?}").ok(),
-        Err(Failure::Mismatch(step, at)) => writeln!(
-            uart,
-            "cmd53: FAIL at {step}: byte {at} differs from CMD52's"
-        )
-        .ok(),
+        Ok((passed, total)) => writeln!(uart, "cmd53: {passed} of {total} passed").ok(),
+        Err((step, e)) => writeln!(uart, "cmd53: stopped at {step}: {e:?}").ok(),
     };
     loop {
         core::hint::spin_loop();
     }
 }
 
-/// Why a check failed.
-enum Failure {
-    /// The card or host reported an error during the named step.
-    Sdio(&'static str, sdio::Error),
-    /// The named step read different bytes from CMD52's, first at `at`.
-    Mismatch(&'static str, usize),
-}
-
-fn run(host: &mut Host, uart: &mut Uart2) -> Result<(), Failure> {
-    let step = |name| move |e| Failure::Sdio(name, e);
-    host.init()
-        .map_err(|e| Failure::Sdio("host init", e.into()))?;
+/// Runs every check, going on past failed ones. Returns how many passed of
+/// how many ran, or the setup step that failed.
+fn run(host: &mut Host, uart: &mut Uart2) -> Result<(usize, usize), (&'static str, sdio::Error)> {
+    let step = |name| move |e| (name, e);
+    host.init().map_err(|e| ("host init", e.into()))?;
     let mut card = Card::init(host).map_err(step("card init"))?;
 
     let mut cis = 0;
@@ -86,40 +81,66 @@ fn run(host: &mut Host, uart: &mut Uart2) -> Result<(), Failure> {
     }
     writeln!(uart, "CIS at {cis:#x}: {:02x?}", &reference[..16]).ok();
 
-    let check = |name: &'static str, got: &[u8], uart: &mut Uart2| {
-        if let Some(at) = got.iter().zip(&reference).position(|(a, b)| a != b) {
-            return Err(Failure::Mismatch(name, at));
+    let mut tally = (0, 0);
+    let mut report = |name: &str, card: &Card<'_>, result: Result<&[u8], sdio::Error>| {
+        tally.1 += 1;
+        match result {
+            Err(e) => writeln!(
+                uart,
+                "FAIL {name}: {e:?}, RINTSTS {:#010x}",
+                card.host().interrupt_status()
+            ),
+            Ok(got) => {
+                if let Some(at) = got.iter().zip(&reference).position(|(a, b)| a != b) {
+                    writeln!(
+                        uart,
+                        "FAIL {name}: byte {at} differs; got {:02x?}",
+                        &got[..got.len().min(16)]
+                    )
+                } else {
+                    tally.0 += 1;
+                    writeln!(uart, "pass {name}: {} bytes", got.len())
+                }
+            }
         }
-        writeln!(uart, "{name}: {} bytes match", got.len()).ok();
-        Ok(())
+        .ok();
     };
 
     let mut buf = [0; LEN];
-    card.read_bytes(0, cis, true, &mut buf)
-        .map_err(step("1-bit CMD53"))?;
-    check("1-bit, 400 kHz, bytes", &buf, uart)?;
+    let r = card.read_bytes(0, cis, true, &mut buf).map(|()| &buf[..]);
+    report("1-bit, 400 kHz, reset phases, 64 bytes", &card, r);
+
+    cru::sdmmc1_phases(1, 0);
+    let mut buf = [0; LEN];
+    let r = card.read_bytes(0, cis, true, &mut buf).map(|()| &buf[..]);
+    report("1-bit, 400 kHz, drive 90, 64 bytes", &card, r);
+
+    let mut buf = [0; 4];
+    let r = card.read_bytes(0, cis, true, &mut buf).map(|()| &buf[..]);
+    report("1-bit, 400 kHz, drive 90, 4 bytes", &card, r);
 
     card.use_4bit_bus().map_err(step("4-bit bus"))?;
+    let mut buf = [0; LEN];
+    let r = card.read_bytes(0, cis, true, &mut buf).map(|()| &buf[..]);
+    report("4-bit, 400 kHz, 64 bytes", &card, r);
+
     card.set_clock(25_000_000).map_err(step("clock"))?;
     let mut buf = [0; LEN];
-    card.read_bytes(0, cis, true, &mut buf)
-        .map_err(step("4-bit CMD53"))?;
-    check("4-bit, 12 MHz, bytes", &buf, uart)?;
+    let r = card.read_bytes(0, cis, true, &mut buf).map(|()| &buf[..]);
+    report("4-bit, 12 MHz, 64 bytes", &card, r);
 
     let mut odd = [0; 13];
-    card.read_bytes(0, cis, true, &mut odd)
-        .map_err(step("odd-length CMD53"))?;
-    check("4-bit, 12 MHz, 13 bytes", &odd, uart)?;
+    let r = card.read_bytes(0, cis, true, &mut odd).map(|()| &odd[..]);
+    report("4-bit, 12 MHz, 13 bytes", &card, r);
 
     card.set_block_size(0, 32).map_err(step("block size"))?;
     let mut buf = [0; LEN];
-    card.read_blocks(0, cis, true, &mut buf)
-        .map_err(step("block CMD53"))?;
-    check("4-bit, 12 MHz, 2 blocks of 32", &buf, uart)?;
+    let r = card.read_blocks(0, cis, true, &mut buf).map(|()| &buf[..]);
+    report("4-bit, 12 MHz, 2 blocks of 32", &card, r);
 
     card.enable_function(1).map_err(step("enable function 1"))?;
     writeln!(uart, "function 1 enabled and ready").ok();
-    Ok(())
+    Ok(tally)
 }
 
 #[panic_handler]

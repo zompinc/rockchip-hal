@@ -152,6 +152,13 @@ impl Host {
         self.read(HCON)
     }
 
+    /// The raw interrupt status (`RINTSTS`), for diagnosing a failed
+    /// transfer: errors stay set until the next command.
+    #[must_use]
+    pub fn interrupt_status(&self) -> u32 {
+        self.read(RINTSTS)
+    }
+
     /// Resets the controller and starts the card clock at 400 kHz, the
     /// identification rate, on a 1-bit bus.
     ///

@@ -46,6 +46,26 @@ pub fn sdmmc1_clock_24m() {
     mmio::write_masked(CLKSEL_CON30, SDMMC1_SEL_MASK, 0);
 }
 
+/// `CRU_SDMMC1_CON0` and `CON1`: the phase of SDMMC1's card clock at which
+/// the controller drives the bus, and at which it samples the card. Bits
+/// 2:1 count 90-degree steps; bits 11:3 add a fine delay line (off here).
+const SDMMC1_CON0: usize = BASE + 0x588;
+const SDMMC1_CON1: usize = BASE + 0x58C;
+const PHASE_MASK: u16 = 0x07FF << 1;
+
+/// Sets SDMMC1's drive and sample phases, in 90-degree steps (0-3). Linux
+/// drives at 90 degrees and samples at 0 at these speeds.
+pub fn sdmmc1_phases(drive: u8, sample: u8) {
+    mmio::write_masked(SDMMC1_CON0, PHASE_MASK, u16::from(drive & 0b11) << 1);
+    mmio::write_masked(SDMMC1_CON1, PHASE_MASK, u16::from(sample & 0b11) << 1);
+}
+
+/// SDMMC1's drive and sample phases as they stand, raw (`CON0`, `CON1`).
+#[must_use]
+pub fn sdmmc1_phase_regs() -> (u32, u32) {
+    (mmio::read(SDMMC1_CON0), mmio::read(SDMMC1_CON1))
+}
+
 /// The PMU domain's CRU (`PMUCRU`).
 pub const PMU_BASE: usize = 0xFDD0_0000;
 /// `PMUCRU_CLKSEL_CON3`: bits 6:0 divide `clk_pdpmu` (PPLL, or GPLL) down to

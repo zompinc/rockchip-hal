@@ -148,6 +148,12 @@ impl<'h> Card<'h> {
         ((self.ocr >> 28) & 0b111) as u8
     }
 
+    /// The host the card is on.
+    #[must_use]
+    pub fn host(&self) -> &Host {
+        self.host
+    }
+
     /// The card's relative address.
     #[must_use]
     pub fn rca(&self) -> u16 {

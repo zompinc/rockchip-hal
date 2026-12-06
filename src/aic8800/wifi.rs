@@ -30,6 +30,10 @@ pub mod id {
     /// Per channel during a scan: frequency u16, noise dBm i8, then time on
     /// the channel and time it was busy, ms, u32 at bytes 4 and 8.
     pub const MM_CHANNEL_SURVEY_IND: u16 = 0x004F;
+    /// Bluetooth coexistence (`mm_set_coex_req`).
+    pub const MM_SET_COEX_REQ: u16 = 0x0065;
+    /// TX power levels per rate (`mm_set_txpwr_lvl_req`).
+    pub const MM_SET_TXPWR_IDX_LVL_REQ: u16 = 0x0077;
     /// RF calibration (`mm_set_rf_calib_req`).
     pub const MM_SET_RF_CALIB_REQ: u16 = 0x0069;
     /// Read the MAC address from efuse.
@@ -94,6 +98,41 @@ pub fn rf_calib() -> [u8; 24] {
     {
         p[4 * i..4 * i + 4].copy_from_slice(&u32::to_le_bytes(w));
     }
+    p
+}
+
+/// `MM_SET_TXPWR_IDX_LVL_REQ` with the levels in Radxa's
+/// `aic_userconfig_8800d80.txt`, in the driver's v3 layout: enable, then
+/// dBm per rate for 2.4 GHz 11b/g (12), 11n/ac (10), 11ax (12), and 5 GHz
+/// 11a (12, the first 4 unused: `0x80`), 11n/ac (10), 11ax (12). The
+/// message is the size of the driver's largest variant, 95 bytes.
+#[must_use]
+pub fn txpwr_idx_lvl() -> [u8; 95] {
+    let mut p = [0; 95];
+    p[0] = 1;
+    let tables: [&[u8]; 6] = [
+        &[18, 18, 18, 18, 18, 18, 18, 18, 16, 16, 15, 15],
+        &[18, 18, 18, 18, 16, 16, 15, 15, 14, 14],
+        &[18, 18, 18, 18, 16, 16, 15, 15, 14, 14, 13, 13],
+        &[0x80, 0x80, 0x80, 0x80, 18, 18, 18, 18, 16, 16, 15, 15],
+        &[18, 18, 18, 18, 16, 16, 15, 15, 14, 14],
+        &[18, 18, 18, 18, 16, 16, 14, 14, 13, 13, 12, 12],
+    ];
+    let mut at = 1;
+    for t in tables {
+        p[at..at + t.len()].copy_from_slice(t);
+        at += t.len();
+    }
+    p
+}
+
+/// `MM_SET_COEX_REQ` as Linux sends it: Bluetooth on, coexistence null
+/// frames on, null-CTS on, no periodic timer or time slots.
+#[must_use]
+pub fn coex() -> [u8; 16] {
+    let mut p = [0; 16];
+    p[0] = 1;
+    p[2] = 1;
     p
 }
 

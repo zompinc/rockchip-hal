@@ -116,6 +116,35 @@ fn run(host: &mut Host, uart: &mut Uart2) -> Result<(), boot::BootError> {
     .map_err(|(step, e)| boot::BootError::Chip(step, e))?;
     writeln!(uart, "station interface {vif}, MAC {mac:02x?}").ok();
 
+    // Experiments: scan as set up, then after each message Linux sends
+    // that this setup leaves out.
+    scan(&mut aic, uart, vif, "as set up")?;
+    let extras: [(&str, u16, &[u8]); 2] = [
+        ("coexistence", wifi::id::MM_SET_COEX_REQ, &wifi::coex()),
+        (
+            "TX power",
+            wifi::id::MM_SET_TXPWR_IDX_LVL_REQ,
+            &wifi::txpwr_idx_lvl(),
+        ),
+    ];
+    for (name, id, params) in extras {
+        aic.request(id, wifi::task::MM, params, wifi::cfm(id))
+            .map_err(chip(name))?;
+        scan(&mut aic, uart, vif, name)?;
+    }
+    writeln!(uart, "wifi-scan: done").ok();
+    Ok(())
+}
+
+/// Scans once and prints what comes in.
+fn scan(
+    aic: &mut Aic8800<'_, '_>,
+    uart: &mut Uart2,
+    vif: u8,
+    label: &str,
+) -> Result<(), boot::BootError> {
+    let chip = |name| move |e| boot::BootError::Chip(name, e);
+    writeln!(uart, "scan, {label}:").ok();
     aic.send(
         wifi::id::SCANU_START_REQ,
         wifi::task::SCANU,
@@ -132,14 +161,15 @@ fn run(host: &mut Host, uart: &mut Uart2) -> Result<(), boot::BootError> {
         found,
         frames,
         done,
+        busy_ms,
     } = tally;
     match done {
         Some(status) => writeln!(
             uart,
-            "wifi-scan: {found} result(s), {frames} frame(s) in {} ms, status {status}",
+            "scan ({label}): {found} result(s), {frames} frame(s), busy {busy_ms} ms in {} ms, status {status}",
             (timer::now_us() - scan_start) / 1000
         ),
-        None => writeln!(uart, "wifi-scan: no end of scan; {found} result(s)"),
+        None => writeln!(uart, "scan ({label}): no end of scan; {found} result(s)"),
     }
     .ok();
     Ok(())
@@ -150,6 +180,8 @@ fn run(host: &mut Host, uart: &mut Uart2) -> Result<(), boot::BootError> {
 struct Tally {
     found: usize,
     frames: usize,
+    /// Busy time summed over the channels' surveys.
+    busy_ms: u32,
     /// The end-of-scan status, once it came.
     done: Option<u8>,
 }
@@ -206,6 +238,10 @@ impl Tally {
             wifi::id::MM_CHANNEL_SURVEY_IND => {
                 let w = |i| aic8800::word(params, i).unwrap_or(0);
                 let b = |i: usize| params.get(i).copied().unwrap_or(0);
+                self.busy_ms += w(2);
+                if self.found > 0 || self.frames > 0 {
+                    return;
+                }
                 writeln!(
                     uart,
                     "  survey {} MHz: noise {} dBm, {} ms, busy {} ms",

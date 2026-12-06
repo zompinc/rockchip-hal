@@ -12,65 +12,32 @@
 
 use core::fmt::Write;
 use rockchip_hal::{
-    aic8800::{
-        self, Aic8800,
-        boot::{self, Firmware},
-    },
     gpio::Pin,
-    grf,
-    sdio::Card,
-    sdmmc::Host,
-    timer,
+    grf, timer,
     uart::{CONSOLE_BAUD, Uart1, Uart2},
 };
 
+#[path = "common/aic.rs"]
+mod aic;
+
 rockchip_hal::entry!(main);
 
-/// `WL_REG_ON`, the module's power enable: `GPIO0_C0`, high for on.
-const WL_REG_ON: Pin = Pin::new(0, 16);
-/// `BT_REG_ON`, its Bluetooth enable: `GPIO0_C1`, high for on.
-const BT_REG_ON: Pin = Pin::new(0, 17);
+/// `GPIO3_D2`, the antenna select (see `grf::antenna_select`).
+const ANTENNA_SELECT: Pin = Pin::new(3, 26);
 
-/// The HCI rate the Bluetooth patch table configures (`BTMODE_VALUES`).
-const HCI_BAUD: u32 = 1_500_000;
 /// How long to wait for a command's reply. Some controllers take over a
 /// second for some commands.
 const COMMAND_TIMEOUT_US: u64 = 5_000_000;
-
-macro_rules! fw {
-    ($name:literal) => {
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../aic-fw/", $name))
-    };
-}
-
-const FIRMWARE: Firmware<'static> = Firmware {
-    table: fw!("fw_patch_table_8800d80_u02.bin"),
-    adid: fw!("fw_adid_8800d80_u02.bin"),
-    patch: fw!("fw_patch_8800d80_u02.bin"),
-    ext: &[fw!("fw_patch_8800d80_u02_ext0.bin")],
-    wifi: fw!("fmacfw_8800d80_u02.bin"),
-};
 
 fn main() -> ! {
     timer::init();
     let mut uart = Uart2::new(CONSOLE_BAUD);
     writeln!(uart, "\nrockchip-hal {} bt-probe", env!("FIRMWARE_VERSION")).ok();
 
-    // Power the module off and on, Bluetooth enabled with it.
-    grf::wifi_reg_on();
-    grf::bt_reg_on();
-    WL_REG_ON.set_output(false);
-    BT_REG_ON.set_output(false);
-    timer::delay_us(50_000);
-    WL_REG_ON.set_output(true);
-    BT_REG_ON.set_output(true);
-    timer::delay_us(100_000);
-
-    let mut host = Host::sdmmc1();
-    let ok = match boot_module(&mut host, &mut uart) {
+    let ok = match aic::bring_up(&mut uart) {
         Ok(()) => {
             let mut hci = Hci {
-                uart: Uart1::new(HCI_BAUD),
+                uart: Uart1::new(aic::HCI_BAUD),
                 buf: [0; 260],
             };
             match probe(&mut hci, &mut uart) {
@@ -90,28 +57,6 @@ fn main() -> ! {
     loop {
         core::hint::spin_loop();
     }
-}
-
-fn boot_module(host: &mut Host, uart: &mut Uart2) -> Result<(), boot::BootError> {
-    let chip = |name| move |e| boot::BootError::Chip(name, e);
-    host.init()
-        .map_err(|e| boot::BootError::Chip("host init", aic8800::Error::Sdio(e.into())))?;
-    let card = Card::init(host).map_err(|e| chip("card init")(e.into()))?;
-    #[expect(
-        clippy::large_stack_arrays,
-        reason = "programs in DRAM have a 1 MiB stack (link-dram.x)"
-    )]
-    let mut rx = [0; 0x70 * 512];
-    let mut aic = Aic8800::new(card, &mut rx).map_err(chip("function 1 setup"))?;
-    let start = timer::now_us();
-    let status = boot::boot(&mut aic, &FIRMWARE, |_, _| {})?;
-    writeln!(
-        uart,
-        "module booted in {} ms; status {status:#010x}",
-        (timer::now_us() - start) / 1000
-    )
-    .ok();
-    Ok(())
 }
 
 #[derive(Debug)]
@@ -240,6 +185,18 @@ fn probe(hci: &mut Hci, uart: &mut Uart2) -> Result<(), HciError> {
 
     // Results with RSSI.
     hci.call(WRITE_INQUIRY_MODE, &[1])?;
+    // Which level of the antenna select pin hears the neighbours?
+    grf::antenna_select();
+    for high in [true, false] {
+        ANTENNA_SELECT.set_output(high);
+        writeln!(uart, "GPIO3_D2 {}:", if high { "high" } else { "low" }).ok();
+        inquiry(hci, uart)?;
+    }
+    Ok(())
+}
+
+/// Runs a 5 s general inquiry and lists what answers.
+fn inquiry(hci: &mut Hci, uart: &mut Uart2) -> Result<(), HciError> {
     // General inquiry access code, 4 * 1.28 s, no limit on responses.
     hci.command(INQUIRY, &[0x33, 0x8B, 0x9E, 4, 0]);
     let mut found = 0;

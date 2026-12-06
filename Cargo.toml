@@ -12,11 +12,23 @@ categories = ["embedded", "no-std", "hardware-support"]
 publish = false
 
 [dependencies]
+# The `embedded-io` feature: UART1's halves as byte streams, which bt-hci
+# based host stacks (bt-classic) take as their HCI transport.
+embedded-io = { version = "0.7", optional = true }
+embedded-io-async = { version = "0.7", optional = true }
+# The `critical-section` feature: this crate provides the implementation,
+# which embassy-sync (under bt-hci-serial) needs.
+critical-section = { version = "1.2", optional = true, features = ["restore-state-u64"] }
 
 [features]
 default = ["rt"]
 # Boot code (`_start`), the linker script and the `entry!` macro.
 rt = []
+# Async byte streams over UART1 (`uart::Uart1::split`).
+embedded-io = ["dep:embedded-io", "dep:embedded-io-async"]
+# A `critical-section` implementation that masks interrupts on the calling
+# core: enough for programs that run on one core.
+critical-section = ["dep:critical-section"]
 
 [lints]
 workspace = true

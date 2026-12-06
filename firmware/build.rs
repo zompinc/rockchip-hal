@@ -37,6 +37,10 @@ fn link_scripts() {
     let bins = fs::read_dir("src/bin").expect("reading src/bin");
     for entry in bins {
         let path = entry.expect("reading src/bin").path();
+        // Programs are files; folders such as `common` hold shared modules.
+        if !path.is_file() {
+            continue;
+        }
         let Some(name) = path.file_stem().and_then(|n| n.to_str()) else {
             continue;
         };

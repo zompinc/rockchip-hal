@@ -12,6 +12,8 @@
 #![no_std]
 
 pub mod aic8800;
+#[cfg(feature = "critical-section")]
+mod critical;
 pub mod cru;
 pub mod dram;
 pub mod gpio;

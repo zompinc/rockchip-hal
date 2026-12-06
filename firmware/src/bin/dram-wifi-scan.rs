@@ -25,6 +25,9 @@ use rockchip_hal::{
 
 rockchip_hal::entry!(main);
 
+/// `GPIO3_D2`, the antenna select (see `grf::antenna_select`).
+const ANTENNA_SELECT: Pin = Pin::new(3, 26);
+
 /// How long a scan may take: 13 channels, active, well under this.
 const SCAN_TIMEOUT_US: u64 = 10_000_000;
 
@@ -116,20 +119,19 @@ fn run(host: &mut Host, uart: &mut Uart2) -> Result<(), boot::BootError> {
     .map_err(|(step, e)| boot::BootError::Chip(step, e))?;
     writeln!(uart, "station interface {vif}, MAC {mac:02x?}").ok();
 
-    // Experiments: scan as set up, then after each message Linux sends
-    // that this setup leaves out.
-    scan(&mut aic, uart, vif, "as set up")?;
-    let extras: [(&str, u16, &[u8]); 2] = [
-        ("coexistence", wifi::id::MM_SET_COEX_REQ, &wifi::coex()),
-        (
-            "TX power",
-            wifi::id::MM_SET_TXPWR_IDX_LVL_REQ,
-            &wifi::txpwr_idx_lvl(),
-        ),
-    ];
-    for (name, id, params) in extras {
-        aic.request(id, wifi::task::MM, params, wifi::cfm(id))
-            .map_err(chip(name))?;
+    // The rest of Linux's set-up: coexistence.
+    aic.request(
+        wifi::id::MM_SET_COEX_REQ,
+        wifi::task::MM,
+        &wifi::coex(),
+        wifi::cfm(wifi::id::MM_SET_COEX_REQ),
+    )
+    .map_err(chip("coexistence"))?;
+    // Experiment: which level of the antenna select pin hears the
+    // neighbours?
+    grf::antenna_select();
+    for (high, name) in [(true, "GPIO3_D2 high"), (false, "GPIO3_D2 low")] {
+        ANTENNA_SELECT.set_output(high);
         scan(&mut aic, uart, vif, name)?;
     }
     writeln!(uart, "wifi-scan: done").ok();

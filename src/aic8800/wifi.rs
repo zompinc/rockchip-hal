@@ -287,6 +287,14 @@ pub fn start_station(
         task::MM,
         &stack_start(),
     )?;
+    // Linux's `rwnx_ic_rf_init` for the D80: the power table, then RF
+    // calibration, which may measure against it.
+    req(
+        "TX power",
+        id::MM_SET_TXPWR_IDX_LVL_REQ,
+        task::MM,
+        &txpwr_idx_lvl(),
+    )?;
     req(
         "RF calibration",
         id::MM_SET_RF_CALIB_REQ,

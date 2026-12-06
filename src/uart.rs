@@ -151,6 +151,14 @@ pub struct LineError(
     pub u8,
 );
 
+impl fmt::Display for LineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "UART receive error, line status {:#04x}", self.0)
+    }
+}
+
+impl core::error::Error for LineError {}
+
 /// UART1, the Bluetooth HCI, polled, with hardware flow control.
 pub struct Uart1 {
     regs: Regs,
@@ -200,3 +208,107 @@ impl Uart1 {
         self.regs.flush();
     }
 }
+
+#[cfg(feature = "embedded-io")]
+mod io {
+    //! UART1's halves as `embedded-io-async` byte streams, polled: a read
+    //! that finds nothing yields to the executor and tries again on its next
+    //! poll, so this needs an executor that polls again, such as
+    //! `embassy_futures::block_on`.
+
+    use core::future::poll_fn;
+    use core::task::Poll;
+
+    use super::{LineError, Regs, UART1_BASE, Uart1};
+
+    /// UART1's receiving half.
+    pub struct Uart1Rx {
+        uart: Uart1,
+    }
+
+    /// UART1's sending half.
+    pub struct Uart1Tx {
+        regs: Regs,
+    }
+
+    impl Uart1 {
+        /// Splits UART1 into halves that implement `embedded-io-async`'s
+        /// `Read` and `Write`.
+        #[must_use]
+        pub fn split(self) -> (Uart1Rx, Uart1Tx) {
+            (
+                Uart1Rx { uart: self },
+                Uart1Tx {
+                    regs: Regs { base: UART1_BASE },
+                },
+            )
+        }
+    }
+
+    impl embedded_io::Error for LineError {
+        fn kind(&self) -> embedded_io::ErrorKind {
+            embedded_io::ErrorKind::InvalidData
+        }
+    }
+
+    impl embedded_io::ErrorType for Uart1Rx {
+        type Error = LineError;
+    }
+
+    impl embedded_io::ErrorType for Uart1Tx {
+        type Error = LineError;
+    }
+
+    impl embedded_io_async::Read for Uart1Rx {
+        async fn read(&mut self, buf: &mut [u8]) -> Result<usize, LineError> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            poll_fn(|cx| {
+                let mut n = 0;
+                while n < buf.len() {
+                    match self.uart.read_byte() {
+                        Ok(Some(b)) => {
+                            buf[n] = b;
+                            n += 1;
+                        }
+                        Ok(None) => break,
+                        // The byte stream has a gap: what came before it
+                        // is of no use either.
+                        Err(e) => return Poll::Ready(Err(e)),
+                    }
+                }
+                if n > 0 {
+                    Poll::Ready(Ok(n))
+                } else {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            })
+            .await
+        }
+    }
+
+    // Writes wait for room in the transmit FIFO without yielding: at 1.5
+    // Mbaud a byte takes under 7 us.
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the trait is async; sending never needs to wait long"
+    )]
+    impl embedded_io_async::Write for Uart1Tx {
+        async fn write(&mut self, buf: &[u8]) -> Result<usize, LineError> {
+            for &b in buf {
+                self.regs.write_byte(b);
+            }
+            Ok(buf.len())
+        }
+
+        async fn flush(&mut self) -> Result<(), LineError> {
+            self.regs.flush();
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "embedded-io")]
+pub use io::{Uart1Rx, Uart1Tx};

@@ -12,6 +12,15 @@ publish = false
 
 [dependencies]
 rockchip-hal = { path = ".." }
+# The Bluetooth host programs: the bt-classic host stack (not on crates.io
+# yet; the rev rpi-hal and sunxi-hal use), bt-hci's controller types and its
+# H4 transport over UART1, embassy-sync for the transport's lock and
+# embassy-futures to run the host without an executor.
+bt-classic = { git = "https://github.com/zompinc/bt-classic", rev = "1a5587a2b46e8179559e4efd85d821c4a7ee8160", optional = true }
+bt-hci = { version = "0.11", default-features = false, optional = true }
+bt-hci-serial = { version = "0.1", optional = true }
+embassy-futures = { version = "0.1", optional = true }
+embassy-sync = { version = "0.8", optional = true }
 
 [build-dependencies]
 # Version from git, as Nerdbank.GitVersioning does for .NET. In beta, so
@@ -25,6 +34,16 @@ workspace = true
 # Programs that embed the AIC8800D80 firmware, which is not in the
 # repository: fetch it first with scripts/fetch-aic-firmware.sh.
 aic-firmware = []
+# Programs that run the bt-classic host stack.
+bluetooth = [
+  "rockchip-hal/embedded-io",
+  "rockchip-hal/critical-section",
+  "dep:bt-classic",
+  "dep:bt-hci",
+  "dep:bt-hci-serial",
+  "dep:embassy-futures",
+  "dep:embassy-sync",
+]
 
 [[bin]]
 name = "dram-aic-boot"
@@ -37,3 +56,7 @@ required-features = ["aic-firmware"]
 [[bin]]
 name = "dram-bt-probe"
 required-features = ["aic-firmware"]
+
+[[bin]]
+name = "dram-bt-host"
+required-features = ["aic-firmware", "bluetooth"]

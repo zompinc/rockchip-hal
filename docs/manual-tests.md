@@ -19,7 +19,7 @@ Each step says what a failure points at. Results of the first run (2026-12-05) a
 
 ## Second bench session: DRAM and the Wi-Fi module's SDIO identity
 
-Start each run from a fresh boot ROM (hibernate the PC; replugging does not work, see the 2026-12-06 results), since the reset back into MaskROM does not work yet. With a second USB serial port present, name the console's: `ROCKCHIP_PORT=COM3`.
+Start each run from a fresh boot ROM (hibernate the PC with `scripts/cycle-run.sh`, see [bench.md](bench.md); replugging does not work, see the 2026-12-06 results), since the reset back into MaskROM does not work yet. With a second USB serial port present, name the console's: `ROCKCHIP_PORT=COM3`.
 
 1. `sh scripts/fetch-ddr-blob.sh`, once.
 1. `cargo run --release --bin dram-hello -- --until "dram:"` prints `DRAM set up by ...`, then the hello line with `running at 0x...` (a low address), `OS_REG2`/`3`, and `dram: N words ... read back`.

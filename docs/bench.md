@@ -1,0 +1,28 @@
+# Bench
+
+How this board is wired to the PC and how to reset it. The conventions for sharing a PC with other boards' sessions are in the `zomp-bench` skill.
+
+## Connections
+
+| What                           | PC side                                                                                      | Board side                                                    |
+| ------------------------------ | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| Boot ROM (MaskROM)             | USB `2207:350a`, WinUSB driver                                                               | the USB-C port                                                |
+| Console, UART2 at 115,200 baud | a 3.3 V USB serial adapter (a CP2102 here); name its port with `ROCKCHIP_PORT` (`COM3` here) | header pins 8 (board TX), 10 (board RX), 6 (GND); no 5 V wire |
+
+Rockchip's `Rockusb` driver package, if installed, binds to the board in place of WinUSB on every new port; remove it with `pnputil /delete-driver`.
+
+## Resetting
+
+Of the methods in `zomp-bench`, only the last works for this board today (details in [manual-tests.md](manual-tests.md)):
+
+1. In software (`cru::reset`, an RK817 restart): the boot ROM comes back on USB, but hangs.
+1. Replugging the board, any port or hub: the boot ROM hangs during Windows' enumeration.
+1. Port power or the board's power alone: not tried yet.
+1. **Hibernating the PC works,** with the board on the port it was enumerated on first. The PC must wake itself: [`scripts/cycle-run.sh`](../scripts/cycle-run.sh) asks an always-on machine (`WAKE_HOST`) to send Wake-on-LAN, hibernates, waits for the wake, then runs one program. It follows the bench files in `zomp-bench` before hibernating.
+
+```sh
+WAKE_HOST=root@router ROCKCHIP_PORT=COM3 scripts/cycle-run.sh run.log \
+  --bin irq-tick -- --until "irq-tick: done|irq-tick: failed" --timeout 30
+```
+
+The board is back when `rockchip-run` prints `sent ... bytes` and the program's banner follows.

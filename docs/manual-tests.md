@@ -17,9 +17,9 @@ Each step says what a failure points at. Results of the first run (2026-12-05) a
 1. Ticks arrive once a second. A clearly different rate means the counter is not 24 MHz.
 1. Run the same command again with the program still ticking. The runner sends the reset request, the board resets into MaskROM (the CRU global reset), and the new run prints its hello line. If not, the reset in `src/cru.rs` did not take.
 
-## Next bench session: DRAM and the Wi-Fi module's SDIO identity
+## Second bench session: DRAM and the Wi-Fi module's SDIO identity
 
-Start each run from a power cycle (unplug USB-C 1 for a few seconds), since the reset back into MaskROM does not work yet.
+Start each run from a power cycle (unplug USB-C 1 for a few seconds, or hibernate the PC), since the reset back into MaskROM does not work yet. With a second USB serial port present, name the console's: `ROCKCHIP_PORT=COM3`.
 
 1. `sh scripts/fetch-ddr-blob.sh`, once.
 1. `cargo run --release --bin dram-hello -- --until "dram:"` prints `DRAM set up by ...`, then the hello line with `running at 0x...` (a low address), `OS_REG2`/`3`, and `dram: N words ... read back`.
@@ -39,3 +39,9 @@ Start each run from a power cycle (unplug USB-C 1 for a few seconds), since the 
 - UART2 is not on the 24 MHz oscillator after reset; `Uart2::new` selects it. The console runs at 115,200 because the bench adapter is an original CP2102.
 - The boot ROM ends the last USB transfer only when the code returns: Rockchip's DDR blob returns, hello never does. It stays on USB as `2207:350a` while a program runs, so a present device does not mean an idle boot ROM.
 - Step 6 fails. The chip resets (`cru::reset` first clears the OTG controller's `DCTL.RunStop`, so the PC sees the board leave), and the boot ROM comes back on USB after more than 5 s, but code it then loads hangs even where every wait has a limit. A power cycle is needed; hibernating the PC does it.
+
+### Results, 2026-12-06
+
+- `dram-hello` passes on its first run. The DDR blob returns in 0.11 s, the boot ROM runs the 0x472 program at address 0 as `link-dram.x` assumes, and 960 words from 64 MiB to 1 GiB, one a MiB, read back. The blob leaves `OS_REG2` = `0x1000e281` and `OS_REG3` = `0x30000001`.
+- `sdio-id` passes on its first run: the RK817 answers as `0x8175` with its 32 kHz clock already on (so the step is a no-op on this board, kept as a guarantee), SDMMC1 is version `0x5342270a`, and the card answers CMD5 with OCR `0xa0ffff00` (ready, 2 functions), takes RCA `0x390b`, and its CIS gives `c8a1:0082`: the radio is the AIC8800D80.
+- The runner's timestamps start once the last transfer ends, 2 s after a program that never returns starts, so a program's early lines all show `0.000`: they reflect when the PC read them, not when the board sent them.

@@ -95,7 +95,8 @@ fn usb_disconnect() {
 /// Resets the whole chip. The boot ROM then starts again and, with no SD card
 /// (and no eMMC on the ZERO 3W), comes back on USB in MaskROM mode, but with
 /// USB powered throughout it never runs code uploaded to it
-/// (`docs/manual-tests.md`, 2026-12-06): only cutting the power helps.
+/// (`docs/manual-tests.md`, 2026-12-06): only unplugging the board, or a
+/// PC hibernate cycle, helps.
 pub fn reset() -> ! {
     usb_disconnect();
     mmio::write(GLB_SRST_FST, GLB_SRST_FST_VALUE);

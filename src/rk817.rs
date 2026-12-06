@@ -50,7 +50,7 @@ const DEV_RST: u8 = 1 << 2;
 /// Restarts the RK817 and with it the SoC: the board leaves USB and comes
 /// back in MaskROM about 5 s later. But with USB's 5 V present throughout,
 /// that boot ROM then never runs uploaded code (`docs/manual-tests.md`,
-/// 2026-12-06), so this is no substitute for cutting USB power. Returns only
+/// 2026-12-06), so this is no substitute for unplugging the board. Returns only
 /// if the bus fails.
 ///
 /// # Errors

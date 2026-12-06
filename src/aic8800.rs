@@ -289,8 +289,11 @@ impl<'h, 'b> Aic8800<'h, 'b> {
         let mut got = None;
         while got.is_none() {
             let reply = &mut self.reply;
-            receive(&mut self.card, self.rx, end, |id, params| {
-                if got.is_none() && id == reply_id {
+            receive(&mut self.card, self.rx, end, |packet| {
+                if let Packet::Message(id, params) = packet
+                    && got.is_none()
+                    && id == reply_id
+                {
                     let n = params.len().min(MAX_REPLY);
                     reply[..n].copy_from_slice(&params[..n]);
                     got = Some(n);
@@ -328,8 +331,7 @@ impl<'h, 'b> Aic8800<'h, 'b> {
     }
 
     /// Waits up to `timeout_us` for the chip to send something, reads it and
-    /// calls `on_message` with the id and parameters of each message in it.
-    /// Received 802.11 frames are skipped.
+    /// calls `on_packet` with each packet in it.
     ///
     /// # Errors
     ///
@@ -338,24 +340,24 @@ impl<'h, 'b> Aic8800<'h, 'b> {
     pub fn poll(
         &mut self,
         timeout_us: u64,
-        on_message: impl FnMut(u16, &[u8]),
+        on_packet: impl FnMut(Packet<'_>),
     ) -> Result<(), Error> {
         receive(
             &mut self.card,
             self.rx,
             timer::now_us() + timeout_us,
-            on_message,
+            on_packet,
         )
     }
 }
 
 /// Waits until `end` for the chip to offer data, reads it into `buf` and
-/// calls `on_message` for each message in it.
+/// calls `on_packet` for each packet in it.
 fn receive(
     card: &mut Card<'_>,
     buf: &mut [u8],
     end: u64,
-    mut on_message: impl FnMut(u16, &[u8]),
+    mut on_packet: impl FnMut(Packet<'_>),
 ) -> Result<(), Error> {
     let status = loop {
         let s = card.read_byte(1, reg::MISC_INT_STATUS)?;
@@ -390,8 +392,8 @@ fn receive(
         }
         _ => return Err(Error::Status(status)),
     };
-    for (id, params) in messages(&buf[..len]) {
-        on_message(id, params);
+    for packet in packets(&buf[..len]) {
+        on_packet(packet);
     }
     Ok(())
 }
@@ -428,33 +430,57 @@ pub fn frame(buf: &mut [u8], id: u16, dest: u16, params: &[u8]) -> usize {
     len
 }
 
-/// The messages in one read from the chip, as Linux's
-/// `aicwf_process_rxframes` walks it: packets one after another, each
-/// starting with its length (0 ends the list) and type. A configuration
-/// packet (type bit 4) takes its length rounded up to 4 plus a 4-byte
-/// header; a data packet (a received 802.11 frame) its length plus a
-/// [`RX_HEADER`], rounded up to 4. Yields the id and parameters of each
-/// message (type `0x11`).
-pub fn messages(data: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+/// One packet from the chip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Packet<'a> {
+    /// A message: its id and parameters.
+    Message(u16, &'a [u8]),
+    /// A received 802.11 frame: the [`RX_HEADER`]-byte receive header
+    /// (or what there is of it), then the frame.
+    Data(&'a [u8], &'a [u8]),
+    /// Another configuration packet (type byte, then its bytes).
+    Other(u8, &'a [u8]),
+}
+
+/// The packets in one read from the chip, as Linux's
+/// `aicwf_process_rxframes` walks it: one after another, each starting with
+/// its length (0 ends the list) and type. A configuration packet (type bit
+/// 4) takes its length rounded up to 4 plus a 4-byte header; a data packet
+/// (a received 802.11 frame) its length plus a [`RX_HEADER`], rounded up to
+/// 4.
+pub fn packets(data: &[u8]) -> impl Iterator<Item = Packet<'_>> {
     let mut rest = data;
     core::iter::from_fn(move || {
-        loop {
-            let len = usize::from(u16::from_le_bytes([*rest.first()?, *rest.get(1)?]));
-            let kind = *rest.get(2)?;
-            if len == 0 {
-                return None;
-            }
-            let size = if kind & 0x10 != 0 {
-                len.next_multiple_of(4) + 4
-            } else {
-                (len + RX_HEADER).next_multiple_of(4)
-            };
-            let packet = rest.get(..size).unwrap_or(rest);
-            rest = rest.get(size..).unwrap_or(&[]);
-            if let Some((id, params)) = parse_message(packet) {
-                return Some((id, &packet[params]));
-            }
+        let len = usize::from(u16::from_le_bytes([*rest.first()?, *rest.get(1)?]));
+        let kind = *rest.get(2)?;
+        if len == 0 {
+            return None;
         }
+        let config = kind & 0x10 != 0;
+        let size = if config {
+            len.next_multiple_of(4) + 4
+        } else {
+            (len + RX_HEADER).next_multiple_of(4)
+        };
+        let packet = rest.get(..size).unwrap_or(rest);
+        rest = rest.get(size..).unwrap_or(&[]);
+        Some(if !config {
+            let header = packet.get(..RX_HEADER).unwrap_or(packet);
+            let frame = packet.get(RX_HEADER..RX_HEADER + len).unwrap_or(&[]);
+            Packet::Data(header, frame)
+        } else if let Some((id, params)) = parse_message(packet) {
+            Packet::Message(id, &packet[params])
+        } else {
+            Packet::Other(kind, packet)
+        })
+    })
+}
+
+/// The messages among [`packets`].
+pub fn messages(data: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    packets(data).filter_map(|p| match p {
+        Packet::Message(id, params) => Some((id, params)),
+        _ => None,
     })
 }
 

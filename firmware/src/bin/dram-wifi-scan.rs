@@ -11,7 +11,7 @@
 use core::fmt::Write;
 use rockchip_hal::{
     aic8800::{
-        self, Aic8800,
+        self, Aic8800, Packet,
         boot::{self, Firmware},
         wifi,
     },
@@ -48,7 +48,12 @@ const FIRMWARE: Firmware<'static> = Firmware {
 fn main() -> ! {
     timer::init();
     let mut uart = Uart2::new(CONSOLE_BAUD);
-    writeln!(uart, "\nrockchip-hal {} aic-boot", env!("FIRMWARE_VERSION")).ok();
+    writeln!(
+        uart,
+        "\nrockchip-hal {} wifi-scan",
+        env!("FIRMWARE_VERSION")
+    )
+    .ok();
 
     // Power the module off and on (see sdio-id).
     grf::wifi_reg_on();
@@ -118,15 +123,70 @@ fn run(host: &mut Host, uart: &mut Uart2) -> Result<(), boot::BootError> {
     )
     .map_err(chip("scan start"))?;
     let scan_start = timer::now_us();
-    let mut found = 0;
-    let mut done = None;
-    while done.is_none() && timer::now_us() - scan_start < SCAN_TIMEOUT_US {
-        let r = aic.poll(SCAN_TIMEOUT_US, |id, params| match id {
+    let mut tally = Tally::default();
+    while tally.done.is_none() && timer::now_us() - scan_start < SCAN_TIMEOUT_US {
+        aic.poll(SCAN_TIMEOUT_US, |packet| tally.take(uart, packet))
+            .map_err(chip("scan"))?;
+    }
+    let Tally {
+        found,
+        frames,
+        done,
+    } = tally;
+    match done {
+        Some(status) => writeln!(
+            uart,
+            "wifi-scan: {found} result(s), {frames} frame(s) in {} ms, status {status}",
+            (timer::now_us() - scan_start) / 1000
+        ),
+        None => writeln!(uart, "wifi-scan: no end of scan; {found} result(s)"),
+    }
+    .ok();
+    Ok(())
+}
+
+/// What came in during the scan.
+#[derive(Default)]
+struct Tally {
+    found: usize,
+    frames: usize,
+    /// The end-of-scan status, once it came.
+    done: Option<u8>,
+}
+
+impl Tally {
+    /// Prints and counts one packet.
+    fn take(&mut self, uart: &mut Uart2, packet: Packet<'_>) {
+        let (id, params) = match packet {
+            Packet::Message(id, params) => (id, params),
+            Packet::Data(header, frame) => {
+                self.frames += 1;
+                if self.frames <= 8 {
+                    let at = |i: usize| header.get(i).copied().unwrap_or(0);
+                    writeln!(
+                        uart,
+                        "  frame {} bytes, fc {:02x}{:02x}, rssi {}, freq {}",
+                        frame.len(),
+                        frame.first().copied().unwrap_or(0),
+                        frame.get(1).copied().unwrap_or(0),
+                        i8::from_le_bytes([at(14)]),
+                        u16::from_le_bytes([at(42), at(43)])
+                    )
+                    .ok();
+                }
+                return;
+            }
+            Packet::Other(kind, bytes) => {
+                writeln!(uart, "  packet type {kind:#04x}, {} bytes", bytes.len()).ok();
+                return;
+            }
+        };
+        match id {
             wifi::id::SCANU_START_CFM_ADDTIONAL => {
                 writeln!(uart, "scan accepted").ok();
             }
             wifi::id::SCANU_RESULT_IND => {
-                found += 1;
+                self.found += 1;
                 match wifi::scan_result(params) {
                     Some(r) => writeln!(
                         uart,
@@ -140,25 +200,27 @@ fn run(host: &mut Host, uart: &mut Uart2) -> Result<(), boot::BootError> {
                 }
                 .ok();
             }
-            wifi::id::SCANU_START_CFM => done = Some(params.get(1).copied().unwrap_or(0xFF)),
+            wifi::id::SCANU_START_CFM => {
+                self.done = Some(params.get(1).copied().unwrap_or(0xFF));
+            }
+            wifi::id::MM_CHANNEL_SURVEY_IND => {
+                let w = |i| aic8800::word(params, i).unwrap_or(0);
+                let b = |i: usize| params.get(i).copied().unwrap_or(0);
+                writeln!(
+                    uart,
+                    "  survey {} MHz: noise {} dBm, {} ms, busy {} ms",
+                    u16::from_le_bytes([b(0), b(1)]),
+                    i8::from_le_bytes([b(2)]),
+                    w(1),
+                    w(2)
+                )
+                .ok();
+            }
             other => {
                 writeln!(uart, "  message {other:#06x}, {} bytes", params.len()).ok();
             }
-        });
-        if let Err(e) = r {
-            return Err(chip("scan")(e));
         }
     }
-    match done {
-        Some(status) => writeln!(
-            uart,
-            "wifi-scan: {found} result(s) in {} ms, status {status}",
-            (timer::now_us() - scan_start) / 1000
-        ),
-        None => writeln!(uart, "wifi-scan: no end of scan; {found} result(s)"),
-    }
-    .ok();
-    Ok(())
 }
 
 #[panic_handler]

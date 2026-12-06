@@ -27,6 +27,9 @@ pub mod id {
     pub const MM_START_REQ: u16 = 0x0002;
     /// Add an interface (`mm_add_if_req`).
     pub const MM_ADD_IF_REQ: u16 = 0x0006;
+    /// Per channel during a scan: frequency u16, noise dBm i8, then time on
+    /// the channel and time it was busy, ms, u32 at bytes 4 and 8.
+    pub const MM_CHANNEL_SURVEY_IND: u16 = 0x004F;
     /// RF calibration (`mm_set_rf_calib_req`).
     pub const MM_SET_RF_CALIB_REQ: u16 = 0x0069;
     /// Read the MAC address from efuse.

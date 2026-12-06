@@ -1,0 +1,168 @@
+//! The MMU at EL3: an identity map with the caches on.
+//!
+//! With the MMU off every data access is to Device memory: uncached, and
+//! without the exclusive accesses that read-modify-write atomics compile to
+//! (they fault with ESR `0x96000035`). [`enable`] maps the 4 GiB address
+//! space onto itself with 4 KiB granules:
+//!
+//! - DRAM (the ZERO 3W's 1 GiB from 0) as Normal, write-back cached memory,
+//!   when the program asks for it: only once DRAM works, since the core may
+//!   read Normal memory speculatively;
+//! - the 64 KiB system SRAM as Normal memory;
+//! - everything else from `0xF000_0000` (the peripherals and the boot ROM)
+//!   as Device-nGnRnE memory, never executable;
+//! - nothing in between.
+//!
+//! No driver here uses DMA, so turning the data cache on needs no cache
+//! maintenance. Descriptor layout from the Arm Architecture Reference
+//! Manual (VMSAv8-64).
+
+use core::arch::asm;
+use core::cell::UnsafeCell;
+
+use crate::dram;
+
+/// The system SRAM.
+const SRAM_BASE: u64 = 0xFDCC_0000;
+const SRAM_SIZE: u64 = 0x1_0000;
+/// Where Device memory starts.
+const DEVICE_BASE: u64 = 0xF000_0000;
+
+const GIB: u64 = 1 << 30;
+const BLOCK_2M: u64 = 1 << 21;
+const PAGE: u64 = 1 << 12;
+
+/// `MAIR_EL3`: attribute 0 Device-nGnRnE, attribute 1 Normal, inner and
+/// outer write-back, read- and write-allocate.
+const MAIR: u64 = 0xFF << 8;
+const ATTR_DEVICE: u64 = 0 << 2;
+const ATTR_NORMAL: u64 = 1 << 2;
+
+// Descriptor bits.
+const VALID_BLOCK: u64 = 0b01;
+const VALID_TABLE_OR_PAGE: u64 = 0b11;
+/// Inner Shareable (bits 9:8 = 3), for Normal memory.
+const INNER_SHAREABLE: u64 = 3 << 8;
+/// The access flag: without it the first access faults.
+const AF: u64 = 1 << 10;
+/// Execute never.
+const XN: u64 = 1 << 54;
+
+const NORMAL: u64 = ATTR_NORMAL | INNER_SHAREABLE | AF;
+const DEVICE: u64 = ATTR_DEVICE | AF | XN;
+
+/// `TCR_EL3`: a 32-bit address space (`T0SZ` = 32, so walks start at level
+/// 1), 4 KiB granules, walks cached write-back and Inner Shareable, 32-bit
+/// physical addresses; bits 31 and 23 are RES1.
+const TCR: u64 = 32 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 31) | (1 << 23);
+
+/// `SCTLR_EL3`: MMU (bit 0), data cache (bit 2), instruction cache (bit
+/// 12).
+const SCTLR_M_C_I: u64 = (1 << 0) | (1 << 2) | (1 << 12);
+
+/// A translation table, aligned as the walker needs.
+#[repr(C, align(4096))]
+struct Table(UnsafeCell<[u64; 512]>);
+
+/// The level 1 table: four 1 GiB entries. With `T0SZ` = 32 it needs only
+/// 32-byte alignment.
+#[repr(C, align(32))]
+struct Level1(UnsafeCell<[u64; 4]>);
+
+// SAFETY: the tables are written only by `enable`, once, before the MMU
+// reads them, on one core.
+#[allow(unsafe_code)]
+unsafe impl Sync for Table {}
+// SAFETY: as for `Table`.
+#[allow(unsafe_code)]
+unsafe impl Sync for Level1 {}
+
+static L1: Level1 = Level1(UnsafeCell::new([0; 4]));
+/// Level 2 for the last GiB: 2 MiB entries.
+static L2: Table = Table(UnsafeCell::new([0; 512]));
+/// Level 3 for the 2 MiB that hold the SRAM among peripherals.
+static L3: Table = Table(UnsafeCell::new([0; 512]));
+
+/// Builds the identity map and turns on the MMU and both caches. Map DRAM
+/// only once it works (a program that runs from DRAM, or after
+/// [`dram`] setup).
+///
+/// Call once, at EL3, before anything else relies on caching or atomics.
+#[allow(unsafe_code)]
+pub fn enable(map_dram: bool) {
+    let l1 = L1.0.get();
+    let l2 = L2.0.get();
+    let l3 = L3.0.get();
+    let sram_block = SRAM_BASE & !(BLOCK_2M - 1);
+
+    // SAFETY: the MMU is off and nothing else uses the tables; these are
+    // plain writes to statics this module owns.
+    unsafe {
+        let l1 = &mut *l1;
+        let l2 = &mut *l2;
+        let l3 = &mut *l3;
+        *l1 = [0; 4];
+        if map_dram {
+            const _: () = assert!(dram::SIZE as u64 == GIB, "DRAM is one 1 GiB block");
+            l1[0] = (dram::BASE as u64) | NORMAL | VALID_BLOCK;
+        }
+        l1[3] = l2.as_ptr() as u64 | VALID_TABLE_OR_PAGE;
+
+        for (i, entry) in l2.iter_mut().enumerate() {
+            let addr = 3 * GIB + i as u64 * BLOCK_2M;
+            *entry = if addr == sram_block {
+                l3.as_ptr() as u64 | VALID_TABLE_OR_PAGE
+            } else if addr >= DEVICE_BASE {
+                addr | DEVICE | VALID_BLOCK
+            } else {
+                0
+            };
+        }
+        for (i, entry) in l3.iter_mut().enumerate() {
+            let addr = sram_block + i as u64 * PAGE;
+            let attrs = if (SRAM_BASE..SRAM_BASE + SRAM_SIZE).contains(&addr) {
+                NORMAL
+            } else {
+                DEVICE
+            };
+            *entry = addr | attrs | VALID_TABLE_OR_PAGE;
+        }
+    }
+
+    // SAFETY: the tables map the running code, its stack and data (SRAM, or
+    // DRAM when the program runs there) to themselves, so execution
+    // continues at the same addresses once translation is on. The caches
+    // are invalid out of reset and were off until now, so they hold nothing
+    // stale.
+    unsafe {
+        asm!(
+            "msr mair_el3, {mair}",
+            "msr tcr_el3, {tcr}",
+            "msr ttbr0_el3, {ttbr}",
+            "dsb sy",
+            "tlbi alle3",
+            "dsb sy",
+            "isb",
+            "mrs {t}, sctlr_el3",
+            "orr {t}, {t}, {bits}",
+            "msr sctlr_el3, {t}",
+            "isb",
+            mair = in(reg) MAIR,
+            tcr = in(reg) TCR,
+            ttbr = in(reg) l1 as u64,
+            bits = in(reg) SCTLR_M_C_I,
+            t = out(reg) _,
+            options(nostack),
+        );
+    }
+}
+
+/// Whether the MMU is on (`SCTLR_EL3.M`).
+#[must_use]
+#[allow(unsafe_code)]
+pub fn is_enabled() -> bool {
+    let sctlr: u64;
+    // SAFETY: reads a system register.
+    unsafe { asm!("mrs {}, sctlr_el3", out(reg) sctlr, options(nomem, nostack)) };
+    sctlr & 1 != 0
+}

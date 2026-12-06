@@ -1,7 +1,8 @@
-//! Interrupts, step 1: sets up the GIC and takes the secure physical timer's
-//! interrupt every 100 ms, sleeping in `wfi` between them. Prints each
-//! tenth tick with the time it arrived, then `irq-tick: done` and the
-//! average period after 50 ticks, or `irq-tick: failed` if none come.
+//! Interrupts, step 1: turns on the MMU and caches, sets up the GIC and
+//! takes the secure physical timer's interrupt every 100 ms, sleeping in
+//! `wfi` between them. Prints each tenth tick with the time it arrived, then
+//! `irq-tick: done` and the average period after 50 ticks, or
+//! `irq-tick: failed` if none come.
 
 #![no_std]
 #![no_main]
@@ -10,7 +11,7 @@ use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU32, Ordering};
 use rockchip_hal::{
-    gic, timer,
+    gic, mmu, timer,
     uart::{CONSOLE_BAUD, Uart2},
 };
 
@@ -32,6 +33,18 @@ fn main() -> ! {
         "\nrockchip-hal {} irq-tick at EL{}",
         env!("FIRMWARE_VERSION"),
         timer::current_el()
+    )
+    .ok();
+
+    // Caches on, and atomics that work: the program runs from SRAM, and
+    // DRAM is not set up.
+    let before = spin_us();
+    mmu::enable(false);
+    writeln!(
+        uart,
+        "MMU on: {}; a busy loop took {before} us before, {} us after",
+        mmu::is_enabled(),
+        spin_us()
     )
     .ok();
 
@@ -64,8 +77,7 @@ fn main() -> ! {
     let start = timer::ticks();
     let mut shown = 0;
     loop {
-        // Poll rather than `wfi`, so a missing interrupt cannot hang this.
-        timer::delay_us(10_000);
+        gic::wait();
         let n = COUNT.load(Ordering::Relaxed);
         if n >= shown + 10 {
             shown = n;
@@ -89,6 +101,17 @@ fn main() -> ! {
     }
     gic::mask();
     halt();
+}
+
+/// Times a fixed busy loop, to see the caches at work.
+fn spin_us() -> u64 {
+    let start = timer::now_us();
+    let mut x = 0u32;
+    for i in 0..1_000_000u32 {
+        x = core::hint::black_box(x.wrapping_add(i));
+    }
+    core::hint::black_box(x);
+    timer::now_us() - start
 }
 
 fn halt() -> ! {
@@ -126,14 +149,12 @@ fn timer_control() -> u64 {
 
 fn on_interrupt(intid: u32) {
     if intid == gic::SECURE_TIMER {
-        // A load and a store, not `fetch_add`: with the MMU off all memory
-        // is Device memory, where the exclusive accesses a read-modify-write
-        // atomic needs fault (ESR 0x96000035). Only this handler writes.
-        COUNT.store(COUNT.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        // Needs the MMU on: with it off the exclusive accesses fault.
+        COUNT.fetch_add(1, Ordering::Relaxed);
         // Reloading the timer clears its interrupt condition.
         start_timer();
     } else {
-        OTHER.store(OTHER.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        OTHER.fetch_add(1, Ordering::Relaxed);
     }
 }
 

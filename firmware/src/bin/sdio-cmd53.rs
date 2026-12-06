@@ -1,17 +1,17 @@
 //! Checks SDIO data transfers (CMD53) against byte reads (CMD52): reads the
 //! Wi-Fi module's common CIS a byte at a time, then with CMD53 in several
-//! ways (1-bit and 4-bit bus, 400 kHz and 12 MHz, odd lengths, blocks) and
-//! compares each, going on past failures. Then enables function 1, the Wi-Fi
-//! function. Reads only, so it changes nothing on the card but the bus
-//! width, block size and enabled functions, which a power cycle resets. Ends
-//! with `cmd53: N of M passed`.
+//! ways (on the 4-bit bus, at 400 kHz and 12 MHz, odd lengths, blocks) and
+//! compares each, going on past failures. CMD53 on the 1-bit bus fails on
+//! this module (`sdio::Card::use_4bit_bus`), so it is not tried. Then
+//! enables function 1, the Wi-Fi function. Reads only, so it changes nothing
+//! on the card but the bus width, block size and enabled functions, which a
+//! power cycle resets. Ends with `cmd53: N of M passed`.
 
 #![no_std]
 #![no_main]
 
 use core::fmt::Write;
 use rockchip_hal::{
-    cru,
     gpio::Pin,
     grf,
     sdio::{self, Card, cccr},
@@ -46,12 +46,6 @@ fn main() -> ! {
     timer::delay_us(100_000);
 
     let mut host = Host::sdmmc1();
-    let (drive, sample) = cru::sdmmc1_phase_regs();
-    writeln!(
-        uart,
-        "phases at reset: drive {drive:#x}, sample {sample:#x}"
-    )
-    .ok();
     match run(&mut host, &mut uart) {
         Ok((passed, total)) => writeln!(uart, "cmd53: {passed} of {total} passed").ok(),
         Err((step, e)) => writeln!(uart, "cmd53: stopped at {step}: {e:?}").ok(),
@@ -105,19 +99,6 @@ fn run(host: &mut Host, uart: &mut Uart2) -> Result<(usize, usize), (&'static st
         }
         .ok();
     };
-
-    let mut buf = [0; LEN];
-    let r = card.read_bytes(0, cis, true, &mut buf).map(|()| &buf[..]);
-    report("1-bit, 400 kHz, reset phases, 64 bytes", &card, r);
-
-    cru::sdmmc1_phases(1, 0);
-    let mut buf = [0; LEN];
-    let r = card.read_bytes(0, cis, true, &mut buf).map(|()| &buf[..]);
-    report("1-bit, 400 kHz, drive 90, 64 bytes", &card, r);
-
-    let mut buf = [0; 4];
-    let r = card.read_bytes(0, cis, true, &mut buf).map(|()| &buf[..]);
-    report("1-bit, 400 kHz, drive 90, 4 bytes", &card, r);
 
     card.use_4bit_bus().map_err(step("4-bit bus"))?;
     let mut buf = [0; LEN];

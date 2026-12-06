@@ -14,7 +14,7 @@ Bare-metal Rust drivers for the Rockchip RK3566 (4 x Cortex-A55) on the Radxa ZE
 | MaskROM loader (`rockchip-run`)                            | Runs on the board                                              |
 | DRAM (Rockchip DDR blob)                                   | Runs on the board                                              |
 | MMU, GICv3                                                 | Not started                                                    |
-| SD/MMC host, SDIO card bring-up                            | Runs on the board: reads the radio's id                        |
+| SD/MMC host, SDIO (CMD52, CMD53 on 4 bits)                 | Runs on the board: reads the radio's id and CIS                |
 | Wi-Fi and Bluetooth (AIC8800D80, confirmed by its SDIO id) | Not started                                                    |
 | USB device (DWC3)                                          | Not started                                                    |
 

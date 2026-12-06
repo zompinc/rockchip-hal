@@ -215,7 +215,10 @@ impl<'h> Card<'h> {
         Err(Error::NoManufacturerId)
     }
 
-    /// Moves the card and the host to the 4-bit bus.
+    /// Moves the card and the host to the 4-bit bus. Do this before any
+    /// CMD53: on the ZERO 3W's AIC8800D80, CMD53 reads on the 1-bit bus end
+    /// in data CRC and end-bit errors, while on 4 bits they work up to 12 MHz
+    /// (2026-12-06).
     ///
     /// # Errors
     ///

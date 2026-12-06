@@ -60,12 +60,6 @@ pub fn sdmmc1_phases(drive: u8, sample: u8) {
     mmio::write_masked(SDMMC1_CON1, PHASE_MASK, u16::from(sample & 0b11) << 1);
 }
 
-/// SDMMC1's drive and sample phases as they stand, raw (`CON0`, `CON1`).
-#[must_use]
-pub fn sdmmc1_phase_regs() -> (u32, u32) {
-    (mmio::read(SDMMC1_CON0), mmio::read(SDMMC1_CON1))
-}
-
 /// The PMU domain's CRU (`PMUCRU`).
 pub const PMU_BASE: usize = 0xFDD0_0000;
 /// `PMUCRU_CLKSEL_CON3`: bits 6:0 divide `clk_pdpmu` (PPLL, or GPLL) down to

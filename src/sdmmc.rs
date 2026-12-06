@@ -136,6 +136,9 @@ impl Host {
     #[must_use]
     pub fn sdmmc1() -> Self {
         cru::sdmmc1_clock_24m();
+        // As Linux at these speeds: drive at 90 degrees (180 at reset),
+        // sample at 0.
+        cru::sdmmc1_phases(1, 0);
         grf::sdmmc1();
         Self { base: SDMMC1_BASE }
     }

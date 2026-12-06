@@ -26,9 +26,10 @@ Start each run from a power cycle (unplug USB-C 1 for a few seconds), since the 
    - The runner reports that the blob did not return: the blob or the 0x471 path; it returned on 2026-12-05.
    - The program sent but nothing printed: the boot ROM may not load 0x472 code at address 0 (`link-dram.x`), as U-Boot's SPL for the RK3568 is linked.
    - `dram: FAILED at ...`: the DRAM, or its size (`dram::SIZE`, 1 GiB).
-1. Power-cycle, then `cargo run --release --bin sdio-id -- --until "SDIO id|sdio-id:"` prints the controller's version, then the card's OCR, CCCR bytes and `SDIO id c8a1:0082 (AIC8800D80)`.
+1. Power-cycle, then `cargo run --release --bin sdio-id -- --until "SDIO id|sdio-id:"` prints the controller's version, `rk817: id 0x817x, 32 kHz clock ...`, then the card's OCR, CCCR bytes and `SDIO id c8a1:0082 (AIC8800D80)`.
+   - `rk817: Nack` or `Timeout`: I2C0's pins or clock (`grf::i2c0`, `cru::i2c0_clock`), or the RK817 is not at 0x20. The program goes on without the 32 kHz clock.
    - `Controller`: SDMMC1's clocks (`cru::sdmmc1_clock_24m`) or its reset.
-   - `NoCard` (no answer to CMD5): `WL_REG_ON` (`GPIO0_C0`), the pins or 1.8 V I/O domain (`grf::sdmmc1`), or the module needs the RK817's 32 kHz clock, which nothing sets up yet.
+   - `NoCard` (no answer to CMD5): `WL_REG_ON` (`GPIO0_C0`), or the pins or 1.8 V I/O domain (`grf::sdmmc1`).
    - Another id: the radio is not the AIC8800D80 the feasibility report assumes.
 
 ### Results, 2026-12-05

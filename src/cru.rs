@@ -46,6 +46,21 @@ pub fn sdmmc1_clock_24m() {
     mmio::write_masked(CLKSEL_CON30, SDMMC1_SEL_MASK, 0);
 }
 
+/// The PMU domain's CRU (`PMUCRU`).
+pub const PMU_BASE: usize = 0xFDD0_0000;
+/// `PMUCRU_CLKSEL_CON3`: bits 6:0 divide `clk_pdpmu` (PPLL, or GPLL) down to
+/// I2C0's controller clock, by the field plus one.
+const PMU_CLKSEL_CON3: usize = PMU_BASE + 0x100 + 3 * 4;
+/// `PMUCRU_CLKGATE_CON1`: bit 0 gates `pclk_i2c0`, bit 1 `clk_i2c0`.
+const PMU_CLKGATE_CON1: usize = PMU_BASE + 0x180 + 4;
+
+/// Gives I2C0 its clocks: `clk_pdpmu` divided by 8. The PLL behind it runs at
+/// 200 MHz once set up, or 24 MHz bypassed, so I2C0 gets 25 or 3 MHz.
+pub fn i2c0_clock() {
+    mmio::write_masked(PMU_CLKGATE_CON1, 0b11, 0);
+    mmio::write_masked(PMU_CLKSEL_CON3, 0x7F, 8 - 1);
+}
+
 /// `DCTL` of the OTG port's DWC3 controller, the boot ROM's MaskROM device.
 /// Clearing `RUN_STOP` (bit 31) drops the pull-up: the host sees the device
 /// leave. Offsets from Linux's `dwc3/core.h`.

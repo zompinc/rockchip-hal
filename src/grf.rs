@@ -19,6 +19,8 @@ const GRF_IOFUNC_SEL3: usize = GRF_BASE + 0x30C;
 /// 4-bit fields.
 const PMU_GRF_GPIO0D_IOMUX_L: usize = PMU_GRF_BASE + 0x18;
 
+/// `PMU_GRF_GPIO0B_IOMUX_L`: functions of `GPIO0_B0` to `B3`.
+const PMU_GRF_GPIO0B_IOMUX_L: usize = PMU_GRF_BASE + 0x08;
 /// `PMU_GRF_GPIO0C_IOMUX_L`: functions of `GPIO0_C0` to `C3`.
 const PMU_GRF_GPIO0C_IOMUX_L: usize = PMU_GRF_BASE + 0x10;
 /// `PMU_GRF_IO_VSEL0` and `VSEL1`: bit n set in the first marks the I/O
@@ -67,4 +69,10 @@ pub fn sdmmc1() {
 /// power enable.
 pub fn wifi_reg_on() {
     mmio::write_masked(PMU_GRF_GPIO0C_IOMUX_L, 0x0007, 0);
+}
+
+/// Routes I2C0 to `GPIO0_B1` (SCL) and `GPIO0_B2` (SDA), function 1, as
+/// Linux's `i2c0_xfer`: the RK817's bus on the ZERO 3W.
+pub fn i2c0() {
+    mmio::write_masked(PMU_GRF_GPIO0B_IOMUX_L, 0x0770, 0x0110);
 }

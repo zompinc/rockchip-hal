@@ -9,6 +9,8 @@ use core::fmt::Write;
 use rockchip_hal::{
     gpio::Pin,
     grf,
+    i2c::I2c,
+    rk817,
     sdio::{self, Card},
     sdmmc::Host,
     timer,
@@ -27,6 +29,18 @@ fn main() -> ! {
     timer::init();
     let mut uart = Uart2::new(CONSOLE_BAUD);
     writeln!(uart, "\nrockchip-hal {} sdio-id", env!("FIRMWARE_VERSION")).ok();
+
+    // The module's 32 kHz sleep clock comes from the RK817.
+    let mut i2c = I2c::i2c0();
+    match rk817::chip_id(&mut i2c).and_then(|id| Ok((id, rk817::enable_clkout2(&mut i2c)?))) {
+        Ok((id, was_on)) => writeln!(
+            uart,
+            "rk817: id {id:#06x}, 32 kHz clock {}",
+            if was_on { "already on" } else { "turned on" }
+        ),
+        Err(e) => writeln!(uart, "rk817: {e:?}; going on without its 32 kHz clock"),
+    }
+    .ok();
 
     // Power the module off and on, then wait as Linux's mmc-pwrseq-simple
     // does on this board (post-power-on-delay-ms = 100).
@@ -50,7 +64,7 @@ fn main() -> ! {
             writeln!(
                 uart,
                 "  no answer to CMD5: check WL_REG_ON, the 1.8 V I/O domain, and the \
-                 RK817's 32 kHz clock (not set up here)"
+                 RK817's 32 kHz clock"
             )
             .ok();
         }

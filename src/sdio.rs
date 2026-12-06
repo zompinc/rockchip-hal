@@ -1,11 +1,12 @@
-//! SDIO cards on a [`Host`]: bringing the card up and its byte registers
-//! (CMD52). Block transfers (CMD53) come with the Wi-Fi driver.
+//! SDIO cards on a [`Host`]: bringing the card up, its byte registers
+//! (CMD52), data transfers (CMD53, in bytes or blocks), the 4-bit bus and
+//! enabling functions.
 //!
 //! Follows the SD Association's SDIO Simplified Specification and Linux's
 //! `mmc/core/sdio.c` for the order of commands.
 
 use crate::{
-    sdmmc::{Error as HostError, Host, Response},
+    sdmmc::{Data, Error as HostError, Host, Response},
     timer,
 };
 
@@ -22,6 +23,11 @@ pub enum Error {
     Flags(u8),
     /// The card's information structure (CIS) has no manufacturer tuple.
     NoManufacturerId,
+    /// The card does not support what was asked (a 4-bit bus on a
+    /// low-speed card).
+    Unsupported,
+    /// A function did not report ready after being enabled.
+    FunctionNotReady,
 }
 
 impl From<HostError> for Error {
@@ -48,6 +54,13 @@ pub mod cccr {
     pub const CAPABILITY: u32 = 0x08;
     /// Pointer to the common CIS, 3 bytes, least significant first.
     pub const CIS_POINTER: u32 = 0x09;
+    /// Function 0's block size for CMD53, 2 bytes, least significant first.
+    /// Function n's is at the same offset in its FBR, `0x100 * n`.
+    pub const FN0_BLOCK_SIZE: u32 = 0x10;
+    /// `CAPABILITY` bit 6: a low-speed card, which may lack the 4-bit bus.
+    pub const CAP_LSC: u8 = 1 << 6;
+    /// `CAPABILITY` bit 7: a low-speed card that has the 4-bit bus.
+    pub const CAP_4BLS: u8 = 1 << 7;
 }
 
 /// A tuple code in the CIS: the manufacturer and card ids.
@@ -61,12 +74,20 @@ const R5_ERRORS: u8 = 0xCB;
 
 /// How long a card may take to finish powering up after CMD5.
 const READY_TIMEOUT_US: u64 = 1_000_000;
+/// How long a function may take to report ready once enabled.
+const FUNCTION_READY_TIMEOUT_US: u64 = 1_000_000;
+/// The most bytes one byte-mode CMD53 moves.
+pub const MAX_BYTES: usize = 512;
+/// The most blocks one block-mode CMD53 moves.
+pub const MAX_BLOCKS: usize = 511;
 
 /// An SDIO card that answers on its relative card address.
 pub struct Card<'h> {
     host: &'h mut Host,
     ocr: u32,
     rca: u16,
+    /// Each function's CMD53 block size, as last set.
+    block_sizes: [u16; 8],
 }
 
 impl<'h> Card<'h> {
@@ -106,7 +127,12 @@ impl<'h> Card<'h> {
         let rca = (host.command(3, 0, Response::Short)?[0] >> 16) as u16;
         // CMD7: select it.
         host.command(7, u32::from(rca) << 16, Response::ShortBusy)?;
-        Ok(Self { host, ocr, rca })
+        Ok(Self {
+            host,
+            ocr,
+            rca,
+            block_sizes: [0; 8],
+        })
     }
 
     /// The OCR from the last CMD5: bit 31 ready, bits 30:28 the number of I/O
@@ -183,6 +209,170 @@ impl<'h> Card<'h> {
         Err(Error::NoManufacturerId)
     }
 
+    /// Moves the card and the host to the 4-bit bus.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for a low-speed card without 4-bit support,
+    /// and the errors of [`Card::read_byte`].
+    pub fn use_4bit_bus(&mut self) -> Result<(), Error> {
+        let cap = self.read_byte(0, cccr::CAPABILITY)?;
+        if cap & cccr::CAP_LSC != 0 && cap & cccr::CAP_4BLS == 0 {
+            return Err(Error::Unsupported);
+        }
+        let bus = self.read_byte(0, cccr::BUS_CONTROL)?;
+        self.write_byte(0, cccr::BUS_CONTROL, (bus & !0b11) | 0b10)?;
+        self.host.set_bus_width_4(true);
+        Ok(())
+    }
+
+    /// Sets the card clock to at most `hz`: up to 25 MHz for a card at
+    /// default speed.
+    ///
+    /// # Errors
+    ///
+    /// The host's.
+    pub fn set_clock(&mut self, hz: u32) -> Result<(), Error> {
+        Ok(self.host.set_clock(hz)?)
+    }
+
+    /// Enables I/O function `function` (1-7) and waits for it to report
+    /// ready.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::FunctionNotReady`] if it does not within a second, and the
+    /// errors of [`Card::read_byte`].
+    pub fn enable_function(&mut self, function: u8) -> Result<(), Error> {
+        let bit = 1 << (function & 0b111);
+        let enabled = self.read_byte(0, cccr::IO_ENABLE)?;
+        self.write_byte(0, cccr::IO_ENABLE, enabled | bit)?;
+        let end = timer::now_us() + FUNCTION_READY_TIMEOUT_US;
+        while self.read_byte(0, cccr::IO_READY)? & bit == 0 {
+            if timer::now_us() > end {
+                return Err(Error::FunctionNotReady);
+            }
+            timer::delay_us(1_000);
+        }
+        Ok(())
+    }
+
+    /// Sets function `function`'s block size for block-mode CMD53.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Card::read_byte`].
+    pub fn set_block_size(&mut self, function: u8, size: u16) -> Result<(), Error> {
+        let function = function & 0b111;
+        let reg = 0x100 * u32::from(function) + cccr::FN0_BLOCK_SIZE;
+        let [lo, hi] = size.to_le_bytes();
+        self.write_byte(0, reg, lo)?;
+        self.write_byte(0, reg + 1, hi)?;
+        self.block_sizes[usize::from(function)] = size;
+        Ok(())
+    }
+
+    /// Reads `buf.len()` (1 to [`MAX_BYTES`]) bytes from function
+    /// `function`'s registers at `addr` with one byte-mode CMD53: from
+    /// successive addresses if `incrementing`, else all from `addr` (a FIFO).
+    ///
+    /// # Errors
+    ///
+    /// The host's errors, or [`Error::Flags`] if the card reports one.
+    ///
+    /// # Panics
+    ///
+    /// If `buf` is empty or longer than [`MAX_BYTES`].
+    pub fn read_bytes(
+        &mut self,
+        function: u8,
+        addr: u32,
+        incrementing: bool,
+        buf: &mut [u8],
+    ) -> Result<(), Error> {
+        let arg = byte_mode_arg(false, function, addr, incrementing, buf.len());
+        let size = block(buf.len());
+        self.cmd53(arg, Data::Read(buf), size)
+    }
+
+    /// Writes `buf` (1 to [`MAX_BYTES`] bytes) to function `function`'s
+    /// registers at `addr` with one byte-mode CMD53, as [`Card::read_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Card::read_bytes`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Card::read_bytes`].
+    pub fn write_bytes(
+        &mut self,
+        function: u8,
+        addr: u32,
+        incrementing: bool,
+        buf: &[u8],
+    ) -> Result<(), Error> {
+        let arg = byte_mode_arg(true, function, addr, incrementing, buf.len());
+        let size = block(buf.len());
+        self.cmd53(arg, Data::Write(buf), size)
+    }
+
+    /// Reads whole blocks, of the size [`Card::set_block_size`] set, with one
+    /// block-mode CMD53, as [`Card::read_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Card::read_bytes`].
+    ///
+    /// # Panics
+    ///
+    /// If no block size is set, or `buf` is not 1 to [`MAX_BLOCKS`] whole
+    /// blocks.
+    pub fn read_blocks(
+        &mut self,
+        function: u8,
+        addr: u32,
+        incrementing: bool,
+        buf: &mut [u8],
+    ) -> Result<(), Error> {
+        let size = self.block_sizes[usize::from(function & 0b111)];
+        let arg = block_mode_arg(false, function, addr, incrementing, size, buf.len());
+        self.cmd53(arg, Data::Read(buf), size)
+    }
+
+    /// Writes whole blocks with one block-mode CMD53, as
+    /// [`Card::read_blocks`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Card::read_bytes`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Card::read_blocks`].
+    pub fn write_blocks(
+        &mut self,
+        function: u8,
+        addr: u32,
+        incrementing: bool,
+        buf: &[u8],
+    ) -> Result<(), Error> {
+        let size = self.block_sizes[usize::from(function & 0b111)];
+        let arg = block_mode_arg(true, function, addr, incrementing, size, buf.len());
+        self.cmd53(arg, Data::Write(buf), size)
+    }
+
+    fn cmd53(&mut self, arg: u32, data: Data<'_>, block_size: u16) -> Result<(), Error> {
+        let r = self
+            .host
+            .data_command(53, arg, Response::Short, data, block_size)?;
+        let [_, flags, ..] = r[0].to_le_bytes();
+        if flags & R5_ERRORS != 0 {
+            return Err(Error::Flags(flags));
+        }
+        Ok(())
+    }
+
     fn cmd52(&mut self, arg: u32) -> Result<u8, Error> {
         // R5: the flags in bits 15:8, the data in 7:0.
         let [data, flags, ..] = self.host.command(52, arg, Response::Short)?[0].to_le_bytes();
@@ -191,6 +381,77 @@ impl<'h> Card<'h> {
         }
         Ok(data)
     }
+}
+
+/// A byte-mode transfer's one block: its length, at most [`MAX_BYTES`].
+///
+/// # Panics
+///
+/// If `len` is 0 or over [`MAX_BYTES`].
+fn block(len: usize) -> u16 {
+    assert!(
+        (1..=MAX_BYTES).contains(&len),
+        "CMD53 byte mode moves 1-512 bytes"
+    );
+    u16::try_from(len).unwrap_or(0)
+}
+
+/// CMD53's argument: bit 31 write, function in 30:28, bit 27 block mode,
+/// bit 26 incrementing address, address in 25:9, count in 8:0 (512 bytes
+/// as 0).
+fn cmd53_arg(
+    write: bool,
+    function: u8,
+    addr: u32,
+    blocks: bool,
+    incrementing: bool,
+    count: u32,
+) -> u32 {
+    (u32::from(write) << 31)
+        | (u32::from(function & 0b111) << 28)
+        | (u32::from(blocks) << 27)
+        | (u32::from(incrementing) << 26)
+        | ((addr & 0x1_FFFF) << 9)
+        | (count & 0x1FF)
+}
+
+fn byte_mode_arg(write: bool, function: u8, addr: u32, incrementing: bool, len: usize) -> u32 {
+    cmd53_arg(
+        write,
+        function,
+        addr,
+        false,
+        incrementing,
+        u32::from(block(len)),
+    )
+}
+
+/// # Panics
+///
+/// If `size` is 0 or `len` is not 1 to [`MAX_BLOCKS`] whole blocks of it.
+fn block_mode_arg(
+    write: bool,
+    function: u8,
+    addr: u32,
+    incrementing: bool,
+    size: u16,
+    len: usize,
+) -> u32 {
+    let size = usize::from(size);
+    assert!(size > 0, "set the block size first");
+    let blocks = len / size;
+    assert!(
+        len.is_multiple_of(size) && (1..=MAX_BLOCKS).contains(&blocks),
+        "CMD53 block mode moves 1-511 whole blocks"
+    );
+    cmd53_arg(
+        write,
+        function,
+        addr,
+        true,
+        incrementing,
+        u32::try_from(blocks).unwrap_or(0),
+    )
 }
 
 /// CMD52's argument to read: function in bits 30:28, address in 25:9.

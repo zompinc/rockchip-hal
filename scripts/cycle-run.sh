@@ -41,13 +41,16 @@ wait_for() {
   done
 }
 
-wait_for busy
+# Another host-wide action first, then claim the PC, then wait for running
+# tests: writing before waiting leaves no gap for a test to start in, and
+# tests back off when they see this file.
 wait_for disrupt
+trap 'rm -f "$bench/$me-disrupt.txt"' EXIT
 {
-  date -u -d '+5 min' +%Y-%m-%dT%H:%M:%SZ
+  date -u -d '+15 min' +%Y-%m-%dT%H:%M:%SZ
   echo "hibernating the PC to power-cycle the RK3566, then one run"
 } > "$bench/$me-disrupt.txt"
-trap 'rm -f "$bench/$me-disrupt.txt"' EXIT
+wait_for busy
 
 ssh_wake() { timeout 15 ssh -o BatchMode=yes "$WAKE_HOST" "$@" 2>/dev/null; }
 ssh_wake "rm -f $wake_log; setsid $wake_script </dev/null >/dev/null 2>&1 & sleep 1"

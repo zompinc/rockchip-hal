@@ -102,6 +102,17 @@ pub fn antenna_select() {
     mmio::write_masked(GRF_GPIO3D_IOMUX_L, 0x0700, 0);
 }
 
+/// The I/O domain voltage selections, `PMU_GRF_IO_VSEL0` and `VSEL1`: bit n
+/// set in the first marks `VCCIO(n)` 1.8 V, in the second 3.3 V. For
+/// diagnostics.
+#[must_use]
+pub fn io_voltage_select() -> (u32, u32) {
+    (
+        mmio::read(PMU_GRF_IO_VSEL0) & 0xFFFF,
+        mmio::read(PMU_GRF_IO_VSEL1) & 0xFFFF,
+    )
+}
+
 /// Routes I2C0 to `GPIO0_B1` (SCL) and `GPIO0_B2` (SDA), function 1, as
 /// Linux's `i2c0_xfer`: the RK817's bus on the ZERO 3W.
 pub fn i2c0() {

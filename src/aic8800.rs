@@ -5,7 +5,9 @@
 //! `aic8800_bsp`): the chip takes messages through a write FIFO on function
 //! 1 and answers through a read FIFO, each message framed with a 4-byte SDIO
 //! header. The boot ROM serves memory reads and writes and starting a
-//! program; the firmware download is built from those.
+//! program; the firmware download is built from those ([`boot`]).
+
+pub mod boot;
 
 use crate::{
     sdio::{self, Card},
@@ -56,7 +58,33 @@ pub mod msg {
     pub const DBG_MEM_READ_REQ: u16 = 0x400;
     /// Reply to [`DBG_MEM_READ_REQ`].
     pub const DBG_MEM_READ_CFM: u16 = 0x401;
+    /// Write a word: params address, data; reply the same.
+    pub const DBG_MEM_WRITE_REQ: u16 = 0x402;
+    /// Reply to [`DBG_MEM_WRITE_REQ`].
+    pub const DBG_MEM_WRITE_CFM: u16 = 0x403;
+    /// Write up to 1 KiB: params address, size, then always 1024 data bytes;
+    /// reply a status word.
+    pub const DBG_MEM_BLOCK_WRITE_REQ: u16 = 0x40B;
+    /// Reply to [`DBG_MEM_BLOCK_WRITE_REQ`].
+    pub const DBG_MEM_BLOCK_WRITE_CFM: u16 = 0x40C;
+    /// Start a program: params address, boot type; reply a status word.
+    pub const DBG_START_APP_REQ: u16 = 0x40D;
+    /// Reply to [`DBG_START_APP_REQ`].
+    pub const DBG_START_APP_CFM: u16 = 0x40E;
+    /// The running firmware's MAC management task.
+    pub const TASK_MM: u16 = 0;
+    /// Ask the firmware's versions; no params. Only the firmware, not the
+    /// boot ROM, answers it.
+    pub const MM_VERSION_REQ: u16 = 0x0004;
+    /// Reply to [`MM_VERSION_REQ`]: first the LMAC version word.
+    pub const MM_VERSION_CFM: u16 = 0x0005;
 }
+
+/// How many data bytes one block-write message carries.
+pub const BLOCK_WRITE: usize = 1024;
+
+/// [`msg::DBG_START_APP_REQ`]'s boot type that Linux uses.
+pub const START_APP_AUTO: u32 = 1;
 
 /// The word whose bits 21:16 hold the chip's revision.
 pub const CHIP_REV_ADDR: u32 = 0x4050_0000;
@@ -150,6 +178,68 @@ impl<'h> Aic8800<'h> {
             }
             _ => Err(Error::Malformed),
         }
+    }
+
+    /// Writes `value` to the word at `addr` in the chip's memory.
+    ///
+    /// # Errors
+    ///
+    /// As [`Aic8800::request`].
+    pub fn mem_write(&mut self, addr: u32, value: u32) -> Result<(), Error> {
+        let mut params = [0; 8];
+        params[..4].copy_from_slice(&addr.to_le_bytes());
+        params[4..].copy_from_slice(&value.to_le_bytes());
+        self.request(
+            msg::DBG_MEM_WRITE_REQ,
+            msg::TASK_DBG,
+            &params,
+            msg::DBG_MEM_WRITE_CFM,
+        )?;
+        Ok(())
+    }
+
+    /// Copies `data` into the chip's memory at `addr`, a KiB per message, as
+    /// Linux's `rwnx_plat_bin_fw_upload_android` does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Aic8800::request`]. The status in each reply is not checked, as
+    /// Linux does not check it either.
+    pub fn upload(&mut self, addr: u32, data: &[u8]) -> Result<(), Error> {
+        let mut params = [0; 8 + BLOCK_WRITE];
+        for (chunk, at) in data.chunks(BLOCK_WRITE).zip((addr..).step_by(BLOCK_WRITE)) {
+            let size = u32::try_from(chunk.len()).unwrap_or(0);
+            params[..4].copy_from_slice(&at.to_le_bytes());
+            params[4..8].copy_from_slice(&size.to_le_bytes());
+            params[8..8 + chunk.len()].copy_from_slice(chunk);
+            params[8 + chunk.len()..].fill(0);
+            self.request(
+                msg::DBG_MEM_BLOCK_WRITE_REQ,
+                msg::TASK_DBG,
+                &params,
+                msg::DBG_MEM_BLOCK_WRITE_CFM,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Has the boot ROM start the program at `addr` and returns the status
+    /// it replies with.
+    ///
+    /// # Errors
+    ///
+    /// As [`Aic8800::request`].
+    pub fn start_app(&mut self, addr: u32, boot_type: u32) -> Result<u32, Error> {
+        let mut params = [0; 8];
+        params[..4].copy_from_slice(&addr.to_le_bytes());
+        params[4..].copy_from_slice(&boot_type.to_le_bytes());
+        let reply = self.request(
+            msg::DBG_START_APP_REQ,
+            msg::TASK_DBG,
+            &params,
+            msg::DBG_START_APP_CFM,
+        )?;
+        word(reply, 0).ok_or(Error::Malformed)
     }
 
     /// Sends message `id` to task `dest` and waits for the reply `reply_id`,
@@ -311,6 +401,13 @@ pub fn crc8(data: &[u8]) -> u8 {
         }
     }
     crc
+}
+
+/// The little-endian word at word index `i` of `data`, if it is there.
+#[must_use]
+pub fn word(data: &[u8], i: usize) -> Option<u32> {
+    let b = data.get(4 * i..4 * i + 4)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 /// The revision in the word at [`CHIP_REV_ADDR`]: 1 is U01, 3 U02, 7 U03.

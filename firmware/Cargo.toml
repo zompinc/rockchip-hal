@@ -20,3 +20,12 @@ nerdbank-gitversioning = "=3.11.206-beta.g71caefc180"
 
 [lints]
 workspace = true
+
+[features]
+# Programs that embed the AIC8800D80 firmware, which is not in the
+# repository: fetch it first with scripts/fetch-aic-firmware.sh.
+aic-firmware = []
+
+[[bin]]
+name = "dram-aic-boot"
+required-features = ["aic-firmware"]

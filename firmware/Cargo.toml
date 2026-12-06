@@ -29,3 +29,7 @@ aic-firmware = []
 [[bin]]
 name = "dram-aic-boot"
 required-features = ["aic-firmware"]
+
+[[bin]]
+name = "dram-wifi-scan"
+required-features = ["aic-firmware"]

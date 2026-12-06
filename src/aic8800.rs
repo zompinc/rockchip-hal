@@ -8,6 +8,7 @@
 //! program; the firmware download is built from those ([`boot`]).
 
 pub mod boot;
+pub mod wifi;
 
 use crate::{
     sdio::{self, Card},

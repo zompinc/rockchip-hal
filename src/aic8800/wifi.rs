@@ -1,0 +1,311 @@
+//! The running firmware's Wi-Fi messages: what Linux's `aic8800_fdrv`
+//! sends for a D80 from start-up to a first scan, as a station on 2.4 GHz.
+//!
+//! The parameter structures are the driver's C structs with natural
+//! alignment, little-endian; the byte offsets below come from them.
+//! Some of what Linux sends is left out as not needed to scan: the TX power
+//! tables (`MM_SET_TXPWR_IDX_LVL`), Bluetooth coexistence (`MM_SET_COEX`),
+//! and the VHT and HE capabilities in `ME_CONFIG` (only HT is offered).
+
+use super::{Aic8800, Error};
+
+/// Message tasks.
+pub mod task {
+    /// MAC management.
+    pub const MM: u16 = 0;
+    /// Scanning.
+    pub const SCANU: u16 = 4;
+    /// Management entity.
+    pub const ME: u16 = 5;
+}
+
+/// Message ids, as `task << 10 | index`.
+pub mod id {
+    /// Reset the MAC; no params.
+    pub const MM_RESET_REQ: u16 = 0x0000;
+    /// Start the MAC (`mm_start_req`).
+    pub const MM_START_REQ: u16 = 0x0002;
+    /// Add an interface (`mm_add_if_req`).
+    pub const MM_ADD_IF_REQ: u16 = 0x0006;
+    /// RF calibration (`mm_set_rf_calib_req`).
+    pub const MM_SET_RF_CALIB_REQ: u16 = 0x0069;
+    /// Read the MAC address from efuse.
+    pub const MM_GET_MAC_ADDR_REQ: u16 = 0x0073;
+    /// Tell the firmware the host stack starts.
+    pub const MM_SET_STACK_START_REQ: u16 = 0x007B;
+    /// Ask for the firmware's version string.
+    pub const MM_GET_FW_VERSION_REQ: u16 = 0x0080;
+    /// Scan start (`scanu_start_req`); answered first by
+    /// [`SCANU_START_CFM_ADDTIONAL`], results come as [`SCANU_RESULT_IND`],
+    /// the end as [`SCANU_START_CFM`].
+    pub const SCANU_START_REQ: u16 = 0x1000;
+    /// The end of a scan: vif, status, number of results.
+    pub const SCANU_START_CFM: u16 = 0x1001;
+    /// One scan result: a beacon or probe response with its channel and
+    /// signal.
+    pub const SCANU_RESULT_IND: u16 = 0x1004;
+    /// The immediate reply to [`SCANU_START_REQ`] (spelled as in Linux).
+    pub const SCANU_START_CFM_ADDTIONAL: u16 = 0x1009;
+    /// Station capabilities (`me_config_req`).
+    pub const ME_CONFIG_REQ: u16 = 0x1400;
+    /// The channels to use (`me_chan_config_req`).
+    pub const ME_CHAN_CONFIG_REQ: u16 = 0x1402;
+}
+
+/// The 2.4 GHz channels 1-13: 2412 to 2472 MHz.
+const CHANNELS: core::ops::RangeInclusive<u16> = 1..=13;
+
+/// The transmit power Linux allows on each channel (its world domain), dBm.
+const TX_POWER: u8 = 20;
+
+/// The confirm of request `id` (its id + 1).
+#[must_use]
+pub const fn cfm(id: u16) -> u16 {
+    id + 1
+}
+
+/// Writes a 2.4 GHz `mac_chan_def` (6 bytes: frequency, band 0, flags 0,
+/// power) for channel `n` to `out`.
+fn chan_def(out: &mut [u8], n: u16) {
+    out[..2].copy_from_slice(&(2407 + 5 * n).to_le_bytes());
+    out[2] = 0;
+    out[3] = 0;
+    out[4] = TX_POWER;
+}
+
+/// `MM_SET_STACK_START_REQ`: stack start 1, efuse invalid, vendor info
+/// bit 5 (as Linux), no trace redirection.
+#[must_use]
+pub fn stack_start() -> [u8; 4] {
+    [1, 0, 0x20, 0]
+}
+
+/// `MM_SET_RF_CALIB_REQ` with Linux's D80 values: calibrations for both
+/// bands, its alpha parameter, no Bluetooth calibration, crystal trim off.
+#[must_use]
+pub fn rf_calib() -> [u8; 24] {
+    let mut p = [0; 24];
+    for (i, w) in [0x0F8F, 0x0F0F, 0x0C34_C008, 0, 0x0026_4203]
+        .into_iter()
+        .enumerate()
+    {
+        p[4 * i..4 * i + 4].copy_from_slice(&u32::to_le_bytes(w));
+    }
+    p
+}
+
+/// `ME_CONFIG_REQ`: HT only (20/40 MHz, short guard intervals, MCS 0-7 and
+/// 32), A-MPDU up to 64 KiB, TX lifetime 1000, power save off.
+#[must_use]
+pub fn me_config() -> [u8; 112] {
+    let mut p = [0; 112];
+    // ht_cap: capability info, A-MPDU parameters, the MCS set.
+    p[..2].copy_from_slice(&0x0963u16.to_le_bytes());
+    p[2] = 0x1F;
+    p[3] = 0xFF; // MCS 0-7
+    p[3 + 4] = 0x01; // MCS 32
+    p[3 + 10..3 + 12].copy_from_slice(&150u16.to_le_bytes());
+    p[3 + 12] = 0x01; // TX MCS set defined
+    p[100..102].copy_from_slice(&1000u16.to_le_bytes()); // tx_lft
+    p[102] = 1; // phy_bw_max: 40 MHz
+    p[103] = 1; // ht_supp
+    // vht_supp, he_supp, he_ul_on, ps_on 0; ant_div_on 1, dpsm 0.
+    p[108] = 1;
+    p
+}
+
+/// `ME_CHAN_CONFIG_REQ`: 2.4 GHz channels 1-13, no 5 GHz.
+#[must_use]
+pub fn me_chan_config() -> [u8; 254] {
+    let mut p = [0; 254];
+    for n in CHANNELS {
+        let at = 6 * usize::from(n - 1);
+        chan_def(&mut p[at..at + 6], n);
+    }
+    p[252] = 13;
+    p
+}
+
+/// `MM_START_REQ`: PHY configuration all zero (as Linux sends it), U-APSD
+/// timeout 300, low-power clock accuracy 20 ppm.
+#[must_use]
+pub fn mm_start() -> [u8; 72] {
+    let mut p = [0; 72];
+    p[64..68].copy_from_slice(&300u32.to_le_bytes());
+    p[68..70].copy_from_slice(&20u16.to_le_bytes());
+    p
+}
+
+/// `MM_ADD_IF_REQ` for a station with address `mac`.
+#[must_use]
+pub fn add_station(mac: [u8; 6]) -> [u8; 10] {
+    let mut p = [0; 10];
+    p[2..8].copy_from_slice(&mac);
+    p
+}
+
+/// `SCANU_START_REQ`: an active scan of channels 1-13 for any SSID, from
+/// interface `vif`, with the firmware's default dwell time.
+#[must_use]
+pub fn scan_start(vif: u8) -> [u8; 376] {
+    let mut p = [0; 376];
+    for n in CHANNELS {
+        let at = 6 * usize::from(n - 1);
+        chan_def(&mut p[at..at + 6], n);
+    }
+    // One SSID, of length 0: the wildcard.
+    p[352..358].fill(0xFF); // BSSID: broadcast
+    p[366] = vif;
+    p[367] = 13;
+    p[368] = 1;
+    p
+}
+
+/// One scan result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanResult<'a> {
+    /// Center frequency, MHz.
+    pub freq: u16,
+    /// Signal, dBm.
+    pub rssi: i8,
+    /// The access point's address.
+    pub bssid: [u8; 6],
+    /// The network name (raw bytes; empty for a hidden network).
+    pub ssid: &'a [u8],
+}
+
+impl ScanResult<'_> {
+    /// The 2.4 GHz channel number, or 0 if the frequency is not one.
+    #[must_use]
+    pub fn channel(&self) -> u16 {
+        match self.freq {
+            2484 => 14,
+            f @ 2412..=2472 => (f - 2407) / 5,
+            _ => 0,
+        }
+    }
+}
+
+/// Parses a `SCANU_RESULT_IND`'s parameters: frame length, frame control,
+/// frequency, band, station, interface and RSSI, then from byte 12 the
+/// beacon or probe response, whose SSID element is found among the
+/// elements after its 36-byte fixed part.
+#[must_use]
+pub fn scan_result(params: &[u8]) -> Option<ScanResult<'_>> {
+    let len = usize::from(u16::from_le_bytes([*params.first()?, *params.get(1)?]));
+    let freq = u16::from_le_bytes([*params.get(4)?, *params.get(5)?]);
+    let rssi = i8::from_le_bytes([*params.get(9)?]);
+    let frame = params.get(12..12 + len)?;
+    let bssid = frame.get(16..22)?.try_into().ok()?;
+    let mut ies = frame.get(36..)?;
+    let mut ssid: &[u8] = &[];
+    while let [eid, n, rest @ ..] = ies {
+        let n = usize::from(*n);
+        let Some(body) = rest.get(..n) else { break };
+        if *eid == 0 {
+            ssid = body;
+            break;
+        }
+        ies = &rest[n..];
+    }
+    Some(ScanResult {
+        freq,
+        rssi,
+        bssid,
+        ssid,
+    })
+}
+
+/// Brings the firmware from just started to a station interface, as Linux
+/// does: stack start, RF calibration, MAC address, reset, configuration,
+/// channels, MAC start, interface. Returns the interface index and the MAC
+/// address. `progress` gets a note at each step.
+///
+/// # Errors
+///
+/// The chip's, with the step that failed.
+pub fn start_station(
+    chip: &mut Aic8800<'_, '_>,
+    mut progress: impl FnMut(&str),
+) -> Result<(u8, [u8; 6]), (&'static str, Error)> {
+    let mut req = |name: &'static str, id: u16, dest: u16, params: &[u8]| {
+        progress(name);
+        chip.request(id, dest, params, cfm(id))
+            .map(|r| {
+                let mut out = [0; 8];
+                let n = r.len().min(8);
+                out[..n].copy_from_slice(&r[..n]);
+                out
+            })
+            .map_err(|e| (name, e))
+    };
+    req(
+        "stack start",
+        id::MM_SET_STACK_START_REQ,
+        task::MM,
+        &stack_start(),
+    )?;
+    req(
+        "RF calibration",
+        id::MM_SET_RF_CALIB_REQ,
+        task::MM,
+        &rf_calib(),
+    )?;
+    let mac = req(
+        "MAC address",
+        id::MM_GET_MAC_ADDR_REQ,
+        task::MM,
+        &1u32.to_le_bytes(),
+    )?;
+    let mac: [u8; 6] = mac[..6].try_into().unwrap_or_default();
+    req("reset", id::MM_RESET_REQ, task::MM, &[])?;
+    req("config", id::ME_CONFIG_REQ, task::ME, &me_config())?;
+    req(
+        "channels",
+        id::ME_CHAN_CONFIG_REQ,
+        task::ME,
+        &me_chan_config(),
+    )?;
+    req("start", id::MM_START_REQ, task::MM, &mm_start())?;
+    let added = req(
+        "add interface",
+        id::MM_ADD_IF_REQ,
+        task::MM,
+        &add_station(mac),
+    )?;
+    if added[0] != 0 {
+        return Err(("add interface", Error::Malformed));
+    }
+    Ok((added[1], mac))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_request_lists_channels_1_to_13() {
+        let p = scan_start(0);
+        assert_eq!(p[..6], [0x6C, 0x09, 0, 0, 20, 0]); // 2412
+        assert_eq!(p[72..78], [0xA8, 0x09, 0, 0, 20, 0]); // 2472, ch 13
+        assert_eq!(p[78..84], [0; 6]);
+        assert_eq!(p[366..370], [0, 13, 1, 0]);
+    }
+
+    #[test]
+    fn parses_a_scan_result() {
+        let mut p = [0u8; 12 + 36 + 2 + 4 + 2 + 3];
+        let frame_len = u16::try_from(p.len() - 12).unwrap();
+        p[..2].copy_from_slice(&frame_len.to_le_bytes());
+        p[4..6].copy_from_slice(&2437u16.to_le_bytes());
+        p[9] = (-48i8).to_le_bytes()[0];
+        p[12 + 16..12 + 22].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        // Supported rates first, then the SSID "abc".
+        p[48..54].copy_from_slice(&[1, 4, 0x82, 0x84, 0x8B, 0x96]);
+        p[54..59].copy_from_slice(&[0, 3, b'a', b'b', b'c']);
+        let r = scan_result(&p).unwrap();
+        assert_eq!((r.freq, r.channel(), r.rssi), (2437, 6, -48));
+        assert_eq!(r.bssid, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(r.ssid, b"abc");
+    }
+}

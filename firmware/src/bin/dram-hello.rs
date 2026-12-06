@@ -1,6 +1,6 @@
 //! Milestone 2: runs from DRAM, after Rockchip's DDR init blob. Prints where
 //! it runs and what the blob left in `OS_REG2`/`3`, checks the DRAM above its
-//! stack, then waits for a reset request.
+//! stack, then waits.
 
 #![no_std]
 #![no_main]
@@ -51,7 +51,7 @@ fn main() -> ! {
     .ok();
 
     loop {
-        uart.poll_reset_request();
+        core::hint::spin_loop();
     }
 }
 
@@ -60,6 +60,6 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     let mut uart = Uart2::steal();
     writeln!(uart, "\npanic: {info}").ok();
     loop {
-        uart.poll_reset_request();
+        core::hint::spin_loop();
     }
 }

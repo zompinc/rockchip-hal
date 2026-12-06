@@ -15,7 +15,7 @@ Each step says what a failure points at. Results of the first run (2026-12-05) a
    - The USB device stays, the transfer succeeds, nothing prints: the boot ROM may not jump to 0xfdcc1000 in AArch64, as `link.x` assumes.
 1. The hello line reports EL3. Note the counter value on arrival: near zero means `timer::init` started the system counter itself; otherwise the boot ROM had.
 1. Ticks arrive once a second. A clearly different rate means the counter is not 24 MHz.
-1. Run the same command again with the program still ticking. The runner sends the reset request, the board resets into MaskROM (the CRU global reset), and the new run prints its hello line. If not, the reset in `src/cru.rs` did not take.
+1. Run the same command again with the program still ticking. The runner finds the boot ROM busy and stops, asking for the board's power to be cut (or runs `ROCKCHIP_POWER_CYCLE`). (Until 2026-12-06 the runner asked the program to reset the chip instead; that never gave a usable boot ROM, see the results.)
 
 ## Second bench session: DRAM and the Wi-Fi module's SDIO identity
 

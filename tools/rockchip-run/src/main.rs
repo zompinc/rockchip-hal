@@ -15,10 +15,13 @@
 //! `scripts/fetch-ddr-blob.sh` puts it.
 //!
 //! The board must be in MaskROM mode: with no SD card in the Radxa ZERO 3W
-//! (which has no eMMC) the boot ROM finds nothing to boot and goes there. If
-//! no MaskROM device is on USB, the runner asks a running program to reset the
-//! chip (programs that call `Uart2::poll_reset_request` do), and failing that
-//! runs the command in `ROCKCHIP_POWER_CYCLE`, if set, to power-cycle it.
+//! (which has no eMMC) the boot ROM finds nothing to boot and goes there. The
+//! runner first checks that the boot ROM is ready, by having it run a program
+//! that only returns: being on USB proves nothing, since it stays there while
+//! a program runs. If it is not ready, the runner runs the command in
+//! `ROCKCHIP_POWER_CYCLE`, if set, to cut the board's power. Resetting the
+//! chip from software does not help: the boot ROM comes back on USB but runs
+//! nothing (`docs/manual-tests.md`).
 //!
 //! The console port comes from `--port`, else `ROCKCHIP_PORT`, else the only
 //! USB serial port present. Without `--until` the console runs until Ctrl-C;
@@ -36,11 +39,7 @@ use std::{
 
 /// The console rate.
 const BAUD: u32 = 115_200;
-/// What a program's `Uart2::poll_reset_request` waits for.
-const RESET_REQUEST: &[u8] = &[0x04; 3];
-/// How long the board takes from a reset to MaskROM showing up on USB.
-const MASKROM_WAIT: Duration = Duration::from_secs(15);
-/// The same after a power cycle, which also waits for the supply.
+/// How long the board takes from a power cycle to MaskROM showing up on USB.
 const POWER_CYCLE_WAIT: Duration = Duration::from_secs(20);
 /// Where the boot ROM loads first-stage code: the system SRAM above its own
 /// stack. Programs must start there; the top 8 KiB is left for their stack
@@ -188,21 +187,17 @@ fn wait_for_maskrom(limit: Duration) -> bool {
     false
 }
 
-/// Gets the board into MaskROM mode: it may be there already, running a
-/// program that resets on request, or in need of a power cycle.
-fn reach_maskrom(port: &mut dyn serialport::SerialPort) -> Result<()> {
-    if maskrom::present() {
-        return Ok(());
-    }
-    eprintln!("rockchip-run: no MaskROM device; asking the running program to reset");
-    port.write_all(RESET_REQUEST).map_err(|e| e.to_string())?;
-    if wait_for_maskrom(MASKROM_WAIT) {
+/// Gets the boot ROM ready for code: it may be already, or the board may need
+/// its power cut.
+fn reach_maskrom() -> Result<()> {
+    if ready() {
         return Ok(());
     }
     let Ok(cycle) = env::var("ROCKCHIP_POWER_CYCLE") else {
         return Err(
-            "no MaskROM device: take out the SD card and power-cycle the board, \
-                    or set ROCKCHIP_POWER_CYCLE to a command that does"
+            "the boot ROM is not ready: no MaskROM device on USB, or a program is still \
+             running. Cut the board's USB power (with the SD card out it comes back in \
+             MaskROM), or set ROCKCHIP_POWER_CYCLE to a command that does"
                 .into(),
         );
     };
@@ -213,11 +208,16 @@ fn reach_maskrom(port: &mut dyn serialport::SerialPort) -> Result<()> {
     if !status.success() {
         return Err(format!("`{cycle}` failed: {status}"));
     }
-    if wait_for_maskrom(POWER_CYCLE_WAIT) {
+    if wait_for_maskrom(POWER_CYCLE_WAIT) && ready() {
         Ok(())
     } else {
-        Err("still no MaskROM device after the power cycle; is the SD card out?".into())
+        Err("the boot ROM is still not ready after the power cycle; is the SD card out?".into())
     }
+}
+
+/// Whether a MaskROM device is on USB and its boot ROM runs code.
+fn ready() -> bool {
+    maskrom::present() && maskrom::MaskRom::open().is_ok_and(|mut rom| rom.ping())
 }
 
 fn shell(command: &str) -> Command {
@@ -232,52 +232,35 @@ fn shell(command: &str) -> Command {
     }
 }
 
-/// Sends the program, after the DDR blob for one that runs in DRAM.
-fn load(
-    place: Place,
-    image: &[u8],
-    ddr: Option<String>,
-    port: &mut dyn serialport::SerialPort,
-) -> Result<()> {
-    let mut rom = maskrom::MaskRom::open()?;
-    let (code, at) = match place {
-        Place::Sram => (maskrom::CODE_SRAM, SRAM_LOAD),
-        Place::Dram => {
-            let path = ddr
-                .or_else(|| env::var("ROCKCHIP_DDR_BLOB").ok())
-                .unwrap_or_else(|| DEFAULT_DDR_BLOB.into());
-            let blob = std::fs::read(&path).map_err(|e| {
-                format!("DDR blob {path}: {e} (scripts/fetch-ddr-blob.sh downloads it)")
-            })?;
-            let start = Instant::now();
-            if !rom.upload(maskrom::CODE_SRAM, &blob)? {
-                return Err(format!(
-                    "the DDR blob {path} did not return to the boot ROM"
-                ));
-            }
-            eprintln!(
-                "rockchip-run: DRAM set up by {path} in {:.2} s",
-                start.elapsed().as_secs_f64()
-            );
-            // The blob prints at 1.5 Mbaud: noise at the console's rate.
-            port.clear(serialport::ClearBuffer::Input)
-                .map_err(|e| e.to_string())?;
-            (maskrom::CODE_DRAM, DRAM_LOAD)
-        }
-    };
+/// Sends the DDR blob, for a program that runs in DRAM: the boot ROM runs it
+/// and it returns once DRAM works.
+fn set_up_dram(rom: &mut maskrom::MaskRom, ddr: Option<String>) -> Result<()> {
+    let path = ddr
+        .or_else(|| env::var("ROCKCHIP_DDR_BLOB").ok())
+        .unwrap_or_else(|| DEFAULT_DDR_BLOB.into());
+    let blob = std::fs::read(&path)
+        .map_err(|e| format!("DDR blob {path}: {e} (scripts/fetch-ddr-blob.sh downloads it)"))?;
     let start = Instant::now();
-    rom.upload(code, image)?;
+    if !rom.upload(maskrom::CODE_SRAM, &blob)? {
+        return Err(format!(
+            "the DDR blob {path} did not return to the boot ROM"
+        ));
+    }
     eprintln!(
-        "rockchip-run: sent {} bytes in {:.2} s; the boot ROM runs it at {at:#x}",
-        image.len(),
-        start.elapsed().as_secs_f64(),
+        "rockchip-run: DRAM set up by {path} in {:.2} s",
+        start.elapsed().as_secs_f64()
     );
     Ok(())
 }
 
-/// Prints console lines; returns whether a line matched `until`.
-fn console(port: &mut dyn serialport::SerialPort, until: &[String], timeout: Duration) -> bool {
-    let start = Instant::now();
+/// Prints console lines, timed from `start`; returns whether a line matched
+/// `until`.
+fn console(
+    port: &mut dyn serialport::SerialPort,
+    start: Instant,
+    until: &[String],
+    timeout: Duration,
+) -> bool {
     let mut line = Vec::new();
     let mut buf = [0u8; 256];
     while until.is_empty() || start.elapsed() < timeout {
@@ -287,7 +270,7 @@ fn console(port: &mut dyn serialport::SerialPort, until: &[String], timeout: Dur
                 b'\n' => {
                     let text = String::from_utf8_lossy(&line);
                     println!("[{:8.3}] {text}", start.elapsed().as_secs_f64());
-                    if until.iter().any(|u| text.contains(u.as_str())) {
+                    if until.iter().any(|u| matches(&text, u)) {
                         return true;
                     }
                     line.clear();
@@ -300,6 +283,17 @@ fn console(port: &mut dyn serialport::SerialPort, until: &[String], timeout: Dur
     false
 }
 
+/// Whether `text` contains `pattern` not followed by a letter or digit, so
+/// that `tick 2` does not match `tick 20`.
+fn matches(text: &str, pattern: &str) -> bool {
+    text.match_indices(pattern).any(|(i, _)| {
+        !text[i + pattern.len()..]
+            .chars()
+            .next()
+            .is_some_and(char::is_alphanumeric)
+    })
+}
+
 fn run() -> Result<bool> {
     let args = parse_args()?;
     let (place, image) = load_elf(&args.elf)?;
@@ -310,11 +304,33 @@ fn run() -> Result<bool> {
         .open()
         .map_err(|e| format!("{name}: {e}"))?;
     eprintln!("rockchip-run: {} on {name}", args.elf);
-    reach_maskrom(&mut *port)?;
+    reach_maskrom()?;
+    let mut rom = maskrom::MaskRom::open()?;
+    let (code, at) = match place {
+        Place::Sram => (maskrom::CODE_SRAM, SRAM_LOAD),
+        Place::Dram => {
+            set_up_dram(&mut rom, args.ddr)?;
+            (maskrom::CODE_DRAM, DRAM_LOAD)
+        }
+    };
+    // Drop what came before (the DDR blob prints at 1.5 Mbaud: noise here),
+    // then read the console while the program goes over, since one that
+    // never returns starts running before the last transfer gives up.
     port.clear(serialport::ClearBuffer::Input)
         .map_err(|e| e.to_string())?;
-    load(place, &image, args.ddr, &mut *port)?;
-    Ok(console(&mut *port, &args.until, args.timeout))
+    let start = Instant::now();
+    let (until, timeout) = (args.until, args.timeout);
+    let reader = std::thread::spawn(move || console(&mut *port, start, &until, timeout));
+    let returned = rom.upload(code, &image)?;
+    eprintln!(
+        "rockchip-run: sent {} bytes in {:.2} s; the boot ROM runs it at {at:#x}{}",
+        image.len(),
+        start.elapsed().as_secs_f64(),
+        if returned { "; it returned" } else { "" },
+    );
+    reader
+        .join()
+        .map_err(|_| "the console reader panicked".to_string())
 }
 
 fn main() -> ExitCode {
@@ -328,5 +344,23 @@ fn main() -> ExitCode {
             eprintln!("rockchip-run: {e}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches;
+
+    #[test]
+    fn until_needs_the_whole_number() {
+        assert!(matches("tick 2", "tick 2"));
+        assert!(!matches("tick 20", "tick 2"));
+        assert!(matches("tick 20, tick 2.", "tick 2"));
+    }
+
+    #[test]
+    fn until_may_end_in_punctuation_or_space() {
+        assert!(matches("dram: 960 words", "dram:"));
+        assert!(matches("SDIO id c8a1:0082", "SDIO id"));
     }
 }

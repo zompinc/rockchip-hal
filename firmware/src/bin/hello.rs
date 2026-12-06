@@ -35,7 +35,7 @@ fn main() -> ! {
     loop {
         next += 1_000_000;
         while timer::now_us() < next {
-            uart.poll_reset_request();
+            core::hint::spin_loop();
         }
         ticks = ticks.wrapping_add(1);
         writeln!(uart, "tick {ticks}").ok();
@@ -47,6 +47,6 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     let mut uart = Uart2::steal();
     writeln!(uart, "\npanic: {info}").ok();
     loop {
-        uart.poll_reset_request();
+        core::hint::spin_loop();
     }
 }

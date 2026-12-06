@@ -70,7 +70,7 @@ fn main() -> ! {
         }
     }
     loop {
-        uart.poll_reset_request();
+        core::hint::spin_loop();
     }
 }
 
@@ -105,6 +105,6 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     let mut uart = Uart2::steal();
     writeln!(uart, "\npanic: {info}").ok();
     loop {
-        uart.poll_reset_request();
+        core::hint::spin_loop();
     }
 }

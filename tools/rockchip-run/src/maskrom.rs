@@ -33,6 +33,11 @@ const CHUNK: usize = 4096;
 const USB_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the last transfer may wait for the code to return.
 const RETURN_TIMEOUT: Duration = Duration::from_secs(2);
+/// [`MaskRom::ping`]'s program: `b 1f; 1: ret`, so it returns whether the boot
+/// ROM enters it at its first word or, as the RK3566's does, the next.
+const PING: [u8; 8] = [0x01, 0x00, 0x00, 0x14, 0xC0, 0x03, 0x5F, 0xD6];
+/// An idle boot ROM runs [`PING`] and ends the transfer in about 10 ms.
+const PING_TIMEOUT: Duration = Duration::from_millis(500);
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -122,6 +127,20 @@ impl MaskRom {
     /// does. Returns whether it did: `false` means the program is still
     /// running, which is normal for one that never returns.
     pub fn upload(&mut self, kind: u16, code: &[u8]) -> Result<bool> {
+        self.upload_within(kind, code, RETURN_TIMEOUT)
+    }
+
+    /// Whether the boot ROM is ready for code: it runs a program that only
+    /// returns. It stays on USB while a program it called runs, and after a
+    /// reset that left USB powered it takes uploads but runs none, so being
+    /// on USB proves nothing. An idle boot ROM takes further programs after
+    /// this one, as after the DDR blob. A failed transfer means "not ready".
+    pub fn ping(&mut self) -> bool {
+        self.upload_within(CODE_SRAM, &PING, PING_TIMEOUT)
+            .unwrap_or(false)
+    }
+
+    fn upload_within(&mut self, kind: u16, code: &[u8], wait: Duration) -> Result<bool> {
         let (mut data, trailer) = frame(code);
         let last = if trailer {
             vec![0]
@@ -132,7 +151,7 @@ impl MaskRom {
         for chunk in data.chunks(CHUNK) {
             self.send(kind, chunk, USB_TIMEOUT).map_err(describe)?;
         }
-        match self.send(kind, &last, RETURN_TIMEOUT) {
+        match self.send(kind, &last, wait) {
             Ok(()) => Ok(true),
             Err(TransferError::Cancelled) => Ok(false),
             Err(e) => Err(describe(e)),
@@ -168,6 +187,16 @@ fn describe(e: TransferError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ping_is_a_branch_then_ret() {
+        let words: Vec<u32> = PING
+            .chunks(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .collect();
+        // B with imm26 = 1 (one word on), then RET (to x30).
+        assert_eq!(words, [0x1400_0001, 0xD65F_03C0]);
+    }
 
     #[test]
     fn crc_matches_ccitt_false_check_value() {

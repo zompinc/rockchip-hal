@@ -37,8 +37,6 @@ const USR_BUSY: u32 = 1 << 0;
 /// UART2, the console, polled.
 pub struct Uart2 {
     base: usize,
-    /// How many bytes of [`RESET_REQUEST`] have arrived in a row.
-    reset_count: usize,
 }
 
 impl Uart2 {
@@ -61,20 +59,14 @@ impl Uart2 {
         mmio::write(base + IER_DLH, 0);
         // Enable and clear both FIFOs.
         mmio::write(base + FCR, 0b111);
-        Self {
-            base,
-            reset_count: 0,
-        }
+        Self { base }
     }
 
     /// The console as `new` left it, for a panic handler that cannot reach
     /// the program's own `Uart2`.
     #[must_use]
     pub fn steal() -> Self {
-        Self {
-            base: UART2_BASE,
-            reset_count: 0,
-        }
+        Self { base: UART2_BASE }
     }
 
     /// Sends one byte, waiting for room in the transmit FIFO.
@@ -96,27 +88,7 @@ impl Uart2 {
     pub fn flush(&mut self) {
         while mmio::read(self.base + LSR) & LSR_TX_IDLE == 0 {}
     }
-
-    /// Resets the chip if the host has sent [`RESET_REQUEST`], so
-    /// `rockchip-run` can load the next program without a power cycle. Call
-    /// it from the program's main loop; other received bytes are dropped.
-    pub fn poll_reset_request(&mut self) {
-        while let Some(byte) = self.read_byte() {
-            if byte == RESET_REQUEST[0] {
-                self.reset_count += 1;
-                if self.reset_count == RESET_REQUEST.len() {
-                    self.flush();
-                    crate::cru::reset();
-                }
-            } else {
-                self.reset_count = 0;
-            }
-        }
-    }
 }
-
-/// The bytes `rockchip-run` sends to ask a running program to reset the chip.
-pub const RESET_REQUEST: [u8; 3] = [0x04; 3];
 
 impl fmt::Write for Uart2 {
     fn write_str(&mut self, s: &str) -> fmt::Result {

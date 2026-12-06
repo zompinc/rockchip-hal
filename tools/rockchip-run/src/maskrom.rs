@@ -151,8 +151,11 @@ impl MaskRom {
         for chunk in data.chunks(CHUNK) {
             self.send(kind, chunk, USB_TIMEOUT).map_err(describe)?;
         }
+        // A transfer that ends at the time limit has not returned, whatever
+        // it reports: on Windows one whose data all went reports success.
+        let start = std::time::Instant::now();
         match self.send(kind, &last, wait) {
-            Ok(()) => Ok(true),
+            Ok(()) => Ok(start.elapsed() < wait * 9 / 10),
             Err(TransferError::Cancelled) => Ok(false),
             Err(e) => Err(describe(e)),
         }

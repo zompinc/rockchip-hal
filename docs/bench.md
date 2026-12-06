@@ -6,7 +6,7 @@ How this board is wired to the PC and how to reset it. The conventions for shari
 
 | What                           | PC side                                                                                      | Board side                                                    |
 | ------------------------------ | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| Boot ROM (MaskROM)             | USB `2207:350a`, WinUSB driver                                                               | the USB-C port                                                |
+| Boot ROM (MaskROM)             | USB `2207:350a`, WinUSB driver                                                               | the OTG USB-C port                                            |
 | Console, UART2 at 115,200 baud | a 3.3 V USB serial adapter (a CP2102 here); name its port with `ROCKCHIP_PORT` (`COM3` here) | header pins 8 (board TX), 10 (board RX), 6 (GND); no 5 V wire |
 
 Rockchip's `Rockusb` driver package, if installed, binds to the board in place of WinUSB on every new port; remove it with `pnputil /delete-driver`.

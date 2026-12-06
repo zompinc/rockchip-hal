@@ -4,7 +4,7 @@ Checks that need a person at the board.
 
 ## First bench session: hello over MaskROM
 
-The code rests on these assumptions, none yet seen on the board. Each step says what a failure points at.
+Each step says what a failure points at. Results of the first run (2026-12-05) are at the end.
 
 1. With the SD card out, power the board from the PC through the OTG USB-C port. A USB device `2207:350a` appears (Device Manager, or `Get-PnpDevice -PresentOnly | ? InstanceId -match 'VID_2207'`). If it does not, try the other USB-C port: only the OTG one carries MaskROM.
 1. Bind WinUSB to it with Zadig, once.
@@ -16,3 +16,11 @@ The code rests on these assumptions, none yet seen on the board. Each step says 
 1. The hello line reports EL3. Note the counter value on arrival: near zero means `timer::init` started the system counter itself; otherwise the boot ROM had.
 1. Ticks arrive once a second. A clearly different rate means the counter is not 24 MHz.
 1. Run the same command again with the program still ticking. The runner sends the reset request, the board resets into MaskROM (the CRU global reset), and the new run prints its hello line. If not, the reset in `src/cru.rs` did not take.
+
+### Results, 2026-12-05
+
+- Steps 1-5 pass: the board enters MaskROM on USB-C 1 (the port nearest the corner), WinUSB binds with Zadig, and hello prints at EL3 and ticks once a second. With no DDR blob run first, the counter reads 0 on arrival (`timer::init` starts it); after the blob it was already running.
+- The boot ROM loads the program at 0xfdcc1000 but calls 0xfdcc1004, after the slot for a boot image's `RK33` magic; `_start` starts with a branch for that.
+- UART2 is not on the 24 MHz oscillator after reset; `Uart2::new` selects it. The console runs at 115,200 because the bench adapter is an original CP2102.
+- The boot ROM ends the last USB transfer only when the code returns: Rockchip's DDR blob returns, hello never does. It stays on USB as `2207:350a` while a program runs, so a present device does not mean an idle boot ROM.
+- Step 6 fails. The chip resets (`cru::reset` first clears the OTG controller's `DCTL.RunStop`, so the PC sees the board leave), and the boot ROM comes back on USB after more than 5 s, but code it then loads hangs even where every wait has a limit. A power cycle is needed; hibernating the PC does it.

@@ -6,16 +6,16 @@ Bare-metal Rust drivers for the Rockchip RK3566 (4 x Cortex-A55) on the Radxa ZE
 
 ## Status
 
-| Piece                                 | State                            |
-| ------------------------------------- | -------------------------------- |
-| Boot (`_start`, linker script)        | Written, not yet run on hardware |
-| Pin mux, UART2 console, generic timer | Written, not yet run on hardware |
-| Chip reset (CRU)                      | Written, not yet run on hardware |
-| MaskROM loader (`rockchip-run`)       | Written, not yet run on hardware |
-| DRAM (Rockchip DDR blob), MMU, GICv3  | Not started                      |
-| SD/MMC host (SD card and SDIO)        | Not started                      |
-| Wi-Fi and Bluetooth (AIC8800D80)      | Not started                      |
-| USB device (DWC3)                     | Not started                      |
+| Piece                                 | State                          |
+| ------------------------------------- | ------------------------------ |
+| Boot (`_start`, linker script)        | Runs on the board              |
+| Pin mux, UART2 console, generic timer | Runs on the board              |
+| Chip reset (CRU)                      | Resets, but MaskROM then hangs |
+| MaskROM loader (`rockchip-run`)       | Runs on the board              |
+| DRAM (Rockchip DDR blob), MMU, GICv3  | Not started                    |
+| SD/MMC host (SD card and SDIO)        | Not started                    |
+| Wi-Fi and Bluetooth (AIC8800D80)      | Not started                    |
+| USB device (DWC3)                     | Not started                    |
 
 Programs run in the 64 KiB system SRAM for now (up to 52 KiB of program), loaded by the boot ROM in place of Rockchip's DDR init blob and started in AArch64 on core 0 with the MMU off. DRAM comes next, through the DDR blob.
 

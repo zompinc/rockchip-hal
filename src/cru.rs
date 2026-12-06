@@ -29,10 +29,28 @@ pub fn uart2_clock_24m() {
     mmio::write_masked(CLKSEL_CON54, UART2_SEL_MASK, UART2_SEL_XIN24M);
 }
 
+/// `DCTL` of the OTG port's DWC3 controller, the boot ROM's MaskROM device.
+/// Clearing `RUN_STOP` (bit 31) drops the pull-up: the host sees the device
+/// leave. Offsets from Linux's `dwc3/core.h`.
+const USB_OTG_DCTL: usize = 0xFCC0_0000 + 0xC704;
+const DCTL_RUN_STOP: u32 = 1 << 31;
+
+/// Disconnects the boot ROM's USB device, so that the host enumerates the
+/// boot ROM afresh once the chip comes back.
+fn usb_disconnect() {
+    mmio::write(USB_OTG_DCTL, mmio::read(USB_OTG_DCTL) & !DCTL_RUN_STOP);
+    // Long enough for the host to see the device leave: about 30 ms at the
+    // boot ROM's clock, measured. The counter may not be running.
+    for _ in 0..20_000_000 {
+        core::hint::spin_loop();
+    }
+}
+
 /// Resets the whole chip. The boot ROM then starts again; with no SD card
 /// (and no eMMC on the ZERO 3W) it finds nothing to boot and enters MaskROM
 /// mode, where `rockchip-run` can load the next program.
 pub fn reset() -> ! {
+    usb_disconnect();
     mmio::write(GLB_SRST_FST, GLB_SRST_FST_VALUE);
     loop {
         core::hint::spin_loop();

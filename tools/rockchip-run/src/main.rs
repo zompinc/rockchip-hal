@@ -32,7 +32,7 @@ const BAUD: u32 = 115_200;
 /// What a program's `Uart2::poll_reset_request` waits for.
 const RESET_REQUEST: &[u8] = &[0x04; 3];
 /// How long the board takes from a reset to MaskROM showing up on USB.
-const MASKROM_WAIT: Duration = Duration::from_secs(5);
+const MASKROM_WAIT: Duration = Duration::from_secs(15);
 /// The same after a power cycle, which also waits for the supply.
 const POWER_CYCLE_WAIT: Duration = Duration::from_secs(20);
 /// Where the boot ROM loads first-stage code: the system SRAM above its own

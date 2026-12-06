@@ -23,6 +23,8 @@ _start:
     // that starts here.
     b       0f
 0:
+    // The boot ROM calls this from its USB handling: keep its interrupts out.
+    msr     daifset, #0xf
     // The Cortex-A55 numbers its cores in MPIDR's Aff1 (bits 15:8), not Aff0
     // as the A53 does.
     mrs     x0, mpidr_el1

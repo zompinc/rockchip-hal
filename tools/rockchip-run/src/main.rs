@@ -5,6 +5,7 @@
 //! ```text
 //! rockchip-run <elf> [--port PORT] [--until TEXT[|TEXT...]] [--timeout SECONDS]
 //!                    [--ddr BLOB] [--linux DIR [--bl31 ELF]]
+//!                    [--input FILE --input-after TEXT]
 //! rockchip-run --version
 //! ```
 //!
@@ -26,6 +27,10 @@
 //! With `--linux`, the program must be `dram-linux-boot`, which boots Linux from
 //! the files ramroot makes in `DIR`, with Rockchip's BL31 from `--bl31`, else
 //! `rkbin/rk3568_bl31_v1.46.elf` (see `linux.rs`).
+//!
+//! With `--input`, the runner types the file's lines into the console, a
+//! line every two seconds, once a console line contains `--input-after`:
+//! for commands to a shell on the board.
 //!
 //! The console port comes from `--port`, else `ROCKCHIP_PORT`, else the only
 //! USB serial port present. Without `--until` the console runs until Ctrl-C;
@@ -56,6 +61,8 @@ const SRAM_END: u64 = 0xFDCD_0000 - 0x2000;
 /// lets a program use below its 1 MiB stack.
 const DRAM_LOAD: u64 = 0;
 const DRAM_END: u64 = 0x0400_0000 - 0x10_0000;
+/// The pause between lines of `--input`.
+const INPUT_GAP: Duration = Duration::from_secs(2);
 /// The DDR blob's default path, relative to the repository root.
 const DEFAULT_DDR_BLOB: &str = "rkbin/rk3566_ddr_1056MHz_v1.26.bin";
 /// BL31's default path, relative to the repository root.
@@ -78,6 +85,13 @@ struct Args {
     ddr: Option<String>,
     linux: Option<String>,
     bl31: Option<String>,
+    input: Option<Input>,
+}
+
+/// Lines to type into the console, once a line contains `after`.
+struct Input {
+    after: String,
+    lines: Vec<String>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -89,6 +103,8 @@ fn parse_args() -> Result<Args> {
     let mut ddr = None;
     let mut linux = None;
     let mut bl31 = None;
+    let mut input = None;
+    let mut input_after = None;
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
@@ -100,6 +116,8 @@ fn parse_args() -> Result<Args> {
             "--ddr" => ddr = Some(value("--ddr")?),
             "--linux" => linux = Some(value("--linux")?),
             "--bl31" => bl31 = Some(value("--bl31")?),
+            "--input" => input = Some(value("--input")?),
+            "--input-after" => input_after = Some(value("--input-after")?),
             "--until" => until = value("--until")?.split('|').map(String::from).collect(),
             "--timeout" => {
                 let s = value("--timeout")?;
@@ -119,6 +137,18 @@ fn parse_args() -> Result<Args> {
         ddr,
         linux,
         bl31,
+        input: match (input, input_after) {
+            (Some(path), Some(after)) => Some(Input {
+                after,
+                lines: std::fs::read_to_string(&path)
+                    .map_err(|e| format!("{path}: {e}"))?
+                    .lines()
+                    .map(String::from)
+                    .collect(),
+            }),
+            (None, None) => None,
+            _ => return Err("--input and --input-after go together".into()),
+        },
     })
 }
 
@@ -282,6 +312,7 @@ fn console(
     start: Instant,
     until: &[String],
     timeout: Duration,
+    mut input: Option<Input>,
 ) -> bool {
     let mut line = Vec::new();
     let mut buf = [0u8; 256];
@@ -295,6 +326,9 @@ fn console(
                     if until.iter().any(|u| matches(&text, u)) {
                         return true;
                     }
+                    if input.as_ref().is_some_and(|i| text.contains(&i.after)) {
+                        type_lines(port, input.take().map(|i| i.lines));
+                    }
                     line.clear();
                 }
                 b'\r' => {}
@@ -303,6 +337,32 @@ fn console(
         }
     }
     false
+}
+
+/// Types `lines` into the console from another thread, `INPUT_GAP` apart,
+/// so the console keeps being read meanwhile.
+fn type_lines(port: &dyn serialport::SerialPort, lines: Option<Vec<String>>) {
+    let (Some(lines), Ok(mut out)) = (lines, port.try_clone()) else {
+        eprintln!("rockchip-run: cannot type into the console");
+        return;
+    };
+    std::thread::spawn(move || {
+        for l in lines {
+            std::thread::sleep(INPUT_GAP);
+            if out
+                .write_all(
+                    format!(
+                        "{l}
+"
+                    )
+                    .as_bytes(),
+                )
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
 }
 
 /// Whether `text` contains `pattern` not followed by a letter or digit, so
@@ -381,7 +441,8 @@ fn run() -> Result<bool> {
         .map_err(|e| e.to_string())?;
     let start = Instant::now();
     let (until, timeout) = (args.until, args.timeout);
-    let reader = std::thread::spawn(move || console(&mut *port, start, &until, timeout));
+    let input = args.input;
+    let reader = std::thread::spawn(move || console(&mut *port, start, &until, timeout, input));
     let returned = rom.upload(code, &image)?;
     eprintln!(
         "rockchip-run: sent {} bytes in {:.2} s; the boot ROM runs it at {at:#x}{}",

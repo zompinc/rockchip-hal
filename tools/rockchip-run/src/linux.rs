@@ -19,6 +19,9 @@
 //! | `0x0810_0000`  | BL31's parameters                         |
 //! | `0x0820_0000`  | the initramfs                             |
 //! | `0x1000_0000`  | where the stub moves the payload first    |
+//!
+//! Linux gets the DRAM from the kernel up, as Rockchip's U-Boot gives it:
+//! below it are BL31, the SCMI shared memory (`0x10_F000`) and ramoops.
 
 use crate::fdt::{self, Fdt};
 use object::Object;
@@ -126,13 +129,10 @@ pub fn pack(opts: &Options) -> Result<(Vec<u8>, Vec<String>)> {
     let cmdline =
         String::from_utf8(read("cmdline.txt")?).map_err(|_| "cmdline.txt is not UTF-8")?;
     let cmdline = with_baud(cmdline.trim(), opts.baud);
-    // Reserve BL31's DRAM, rounded up to 1 MiB, as U-Boot does for it.
-    let reserve = bl31_end.next_multiple_of(0x10_0000);
     let dtb = patch_dtb(
         &read("board.dtb")?,
         &cmdline,
         (INITRD, initrd_end),
-        reserve,
         opts.baud,
     )?;
     if DTB + dtb.len() as u64 > PARAMS {
@@ -279,18 +279,16 @@ fn kernel_size(gz: &[u8]) -> Result<u64> {
     Ok(u64::from_le_bytes(header[16..24].try_into().unwrap()))
 }
 
-/// The console UART, UART2, and its clock: Linux's 8250 early console
-/// assumes 1.8432 MHz unless told.
-const EARLYCON: &str = "earlycon=uart8250,mmio32,0xfe660000";
-const UART_CLOCK: u32 = 24_000_000;
-/// `/chosen/stdout-path`, which BL31 and the early console may read.
+/// `/chosen/stdout-path`: the console, for whatever reads it.
 const STDOUT: &str = "serial2";
 
-/// The command line with each serial console's rate set to `baud`, and an
-/// early console on UART2 at that rate if there is none, so the kernel
-/// prints from its first lines rather than once its console driver loads.
+/// The command line with each serial console's rate set to `baud`.
+///
+/// No early console: the UART is still at BL31's rate when the kernel
+/// starts, and Linux's 8250 early console on the RK3566's UART prints
+/// garbage at any rate it is given, until the FIQ console takes over.
 fn with_baud(cmdline: &str, baud: u32) -> String {
-    let mut out: Vec<String> = cmdline
+    cmdline
         .split_whitespace()
         .map(|arg| match arg.strip_prefix("console=") {
             Some(c) if c.starts_with("tty") => {
@@ -299,20 +297,16 @@ fn with_baud(cmdline: &str, baud: u32) -> String {
             }
             _ => arg.to_string(),
         })
-        .collect();
-    if !out.iter().any(|a| a.starts_with("earlycon")) {
-        out.push(format!("{EARLYCON},{baud}n8,{UART_CLOCK}"));
-    }
-    out.join(" ")
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
-/// What U-Boot would have added: `/memory`, `/chosen`, a reservation for
-/// BL31, and the console rate for Rockchip's FIQ debugger.
+/// What U-Boot would have added: `/memory`, `/chosen`, and the console
+/// rate for Rockchip's FIQ debugger.
 fn patch_dtb(
     dtb: &[u8],
     cmdline: &str,
     (initrd, initrd_end): (u64, u64),
-    reserve: u64,
     baud: u32,
 ) -> Result<Vec<u8>> {
     let mut fdt = Fdt::parse(dtb).map_err(|e| format!("board.dtb: {e}"))?;
@@ -327,8 +321,10 @@ fn patch_dtb(
     }
     let memory = fdt.node("/memory");
     memory.set("device_type", fdt::string("memory"));
-    memory.set("reg", [two_cells(0), two_cells(DRAM_SIZE)].concat());
-    fdt.reserved.push((0, reserve));
+    memory.set(
+        "reg",
+        [two_cells(KERNEL), two_cells(DRAM_SIZE - KERNEL)].concat(),
+    );
 
     let chosen = fdt.node("/chosen");
     chosen.set("bootargs", fdt::string(cmdline));
@@ -441,11 +437,11 @@ mod tests {
     fn sets_every_serial_console_rate() {
         assert_eq!(
             with_baud("console=ttyFIQ0,1500000 rdinit=/init loglevel=7", 115_200),
-            "console=ttyFIQ0,115200 rdinit=/init loglevel=7 earlycon=uart8250,mmio32,0xfe660000,115200n8,24000000"
+            "console=ttyFIQ0,115200 rdinit=/init loglevel=7"
         );
         assert_eq!(
-            with_baud("console=ttyS2 quiet earlycon", 9600),
-            "console=ttyS2,9600 quiet earlycon"
+            with_baud("console=ttyS2 quiet", 9600),
+            "console=ttyS2,9600 quiet"
         );
     }
 
@@ -520,12 +516,11 @@ mod tests {
             &f.to_bytes(),
             "console=ttyFIQ0,115200",
             (0x100, 0x200),
-            0x20_0000,
             115_200,
         )
         .unwrap();
         let mut back = Fdt::parse(&out).unwrap();
-        assert_eq!(back.reserved, [(0, 0x20_0000)]);
+        assert_eq!(back.reserved, Vec::<(u64, u64)>::new());
         assert_eq!(
             back.node("/fiq-debugger").prop("rockchip,baudrate"),
             Some(&fdt::cells(&[115_200])[..])
@@ -536,7 +531,7 @@ mod tests {
         );
         assert_eq!(
             back.node("/memory").prop("reg"),
-            Some(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0][..])
+            Some(&[0, 0, 0, 0, 0, 0x20, 0, 0, 0, 0, 0, 0, 0x3F, 0xE0, 0, 0][..])
         );
     }
 }

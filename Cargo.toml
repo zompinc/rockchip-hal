@@ -29,6 +29,9 @@ aes = { version = "0.8", optional = true }
 # crates.io, so a pinned commit), which `usb` gives the RK3566's registers,
 # memory and timer.
 ferrix-dwc3 = { git = "https://github.com/ferrix-os/ferrix", rev = "e29336d25a0a1a094218688e708e8c7a57b8664d", optional = true }
+# The `usb-host` feature: ferrix's xHCI host logic (MIT, the same commit),
+# which `usb::host` gives the host port's registers, memory and timer.
+ferrix-usb-host = { git = "https://github.com/ferrix-os/ferrix", rev = "e29336d25a0a1a094218688e708e8c7a57b8664d", optional = true }
 
 [features]
 default = ["rt"]
@@ -43,6 +46,8 @@ critical-section = ["dep:critical-section"]
 wpa = ["dep:sha1", "dep:hmac", "dep:pbkdf2", "dep:aes"]
 # The OTG port in device mode (`usb`), through ferrix's DWC3 driver.
 usb-device = ["dep:ferrix-dwc3"]
+# The host port (`usb::host`), through ferrix's xHCI driver.
+usb-host = ["dep:ferrix-usb-host"]
 
 [lints]
 workspace = true

@@ -35,5 +35,7 @@ pub mod timer;
 pub mod uart;
 #[cfg(feature = "usb-device")]
 pub mod usb;
+#[cfg(feature = "usb-host")]
+pub mod usb_host;
 #[cfg(feature = "wpa")]
 pub mod wpa;

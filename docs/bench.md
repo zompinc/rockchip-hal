@@ -26,3 +26,5 @@ WAKE_HOST=root@router ROCKCHIP_PORT=COM3 scripts/cycle-run.sh run.log \
 ```
 
 The board is back when `rockchip-run` prints `sent ... bytes` and the program's banner follows.
+
+Once Linux has run on the board (`rockchip-run --linux`), the next hibernate leaves the boot ROM unable to run code, even after Linux powered off, and the one after that brings it back: 4 of 4 times on 2026-12-07, against 12 of 12 hibernates working before Linux first ran. The cause is not known; something Linux sets, perhaps in the RK817, outlasts one power cut. `cycle-run.sh` hibernates a second time when the boot ROM is not ready.

@@ -6,6 +6,11 @@
 # session's ~/.claude/bench/*-busy.txt or *-disrupt.txt counts, and marks
 # its own hibernate in rockchip-hal-disrupt.txt until the run ends.
 #
+# After a Linux boot (rockchip-run --linux), the next hibernate leaves the
+# boot ROM unable to run code, and the one after brings it back
+# (docs/bench.md), so when the boot ROM is not ready the script hibernates
+# once more and runs again.
+#
 # The PC must wake itself. WAKE_HOST names an always-on machine reachable
 # by ssh whose WAKE_SCRIPT (default /root/wake-pc.sh) waits for the PC to
 # sleep, sends it a Wake-on-LAN packet, and logs "up again", "giving up" or
@@ -47,15 +52,27 @@ wait_for() {
 wait_for disrupt
 trap 'rm -f "$bench/$me-disrupt.txt"' EXIT
 {
-  date -u -d '+15 min' +%Y-%m-%dT%H:%M:%SZ
-  echo "hibernating the PC to power-cycle the RK3566, then one run"
+  date -u -d '+25 min' +%Y-%m-%dT%H:%M:%SZ
+  echo "hibernating the PC (up to twice) to power-cycle the RK3566, then one run"
 } > "$bench/$me-disrupt.txt"
 wait_for busy
 
 ssh_wake() { timeout 15 ssh -o BatchMode=yes "$WAKE_HOST" "$@" 2>/dev/null; }
-ssh_wake "rm -f $wake_log; setsid $wake_script </dev/null >/dev/null 2>&1 & sleep 1"
-shutdown //h
-until ssh_wake "grep -q 'up again\|giving up\|never went' $wake_log"; do sleep 3; done
-# USB settles after the wake.
-sleep 8
-cargo run --release "$@" > "$log" 2>&1
+
+# Hibernates the PC and waits until it is awake again.
+cycle() {
+  ssh_wake "rm -f $wake_log; setsid $wake_script </dev/null >/dev/null 2>&1 & sleep 1"
+  shutdown //h
+  until ssh_wake "grep -q 'up again\|giving up\|never went' $wake_log"; do sleep 3; done
+  # USB settles after the wake.
+  sleep 8
+}
+
+for attempt in 1 2; do
+  cycle
+  cargo run --release "$@" > "$log" 2>&1
+  status=$?
+  grep -q 'the boot ROM is not ready' "$log" || break
+  echo "$(date -u +%FT%TZ) boot ROM not ready after hibernate $attempt" >> "$log.wait"
+done
+exit $status

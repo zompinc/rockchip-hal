@@ -12,7 +12,7 @@
 //! reset of the whole chip (`cru::reset`, a watchdog) clears the setting and
 //! goes back to the boot ROM.
 //!
-//! The protocol ([`Header`], [`Reply`]) runs over the loader's USB serial
+//! The protocol ([`Header`], [`reply`]) runs over the loader's USB serial
 //! port; `rockchip-run` is the other end. Each command is a 24-byte header,
 //! then for [`WRITE`] its payload; each gets a 16-byte reply.
 

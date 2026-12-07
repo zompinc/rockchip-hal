@@ -3,8 +3,10 @@
 //! `aic8800_fdrv` starts one for hostapd. Then it listens for two minutes,
 //! answering authentication and association requests as hostapd would for
 //! an open network: the station is added to the firmware and its port
-//! opened. Then it leases the phone 192.168.4.2 over DHCP and answers ARP
-//! and ping for its own 192.168.4.1. Ends with `wifi-ap: ...`.
+//! opened. Built with `AP_PASSPHRASE` set, the network is WPA2-Personal
+//! instead, and the port opens after the four-way handshake. Then it leases
+//! the phone 192.168.4.2 over DHCP and answers ARP and ping for its own
+//! 192.168.4.1. Ends with `wifi-ap: ...`.
 //!
 //! Needs the firmware files: `sh scripts/fetch-aic-firmware.sh`, then
 //! `cargo run --release --features aic-firmware --bin dram-wifi-ap`.
@@ -25,6 +27,7 @@ use rockchip_hal::{
     sdmmc::Host,
     timer,
     uart::{CONSOLE_BAUD, Uart2},
+    wpa::{self, Authenticator},
 };
 
 rockchip_hal::entry!(main);
@@ -40,6 +43,10 @@ const CHANNEL: u8 = 11;
 const IP: [u8; 4] = [192, 168, 4, 1];
 /// The address it leases to a phone.
 const LEASE: [u8; 4] = [192, 168, 4, 2];
+
+/// The WPA2 passphrase, from `AP_PASSPHRASE` at build time; without it the
+/// network is open. Kept out of the source, which is public.
+const PASSPHRASE: Option<&str> = option_env!("AP_PASSPHRASE");
 
 /// How long to listen once the access point is up.
 const LISTEN_US: u64 = 120_000_000;
@@ -128,7 +135,74 @@ fn run(host: &mut Host, uart: &mut Uart2) -> Result<(), boot::BootError> {
     )
     .map_err(chip("filter"))?;
 
-    let beacon = wifi::open_beacon(SSID, CHANNEL, mac);
+    let Some((security, capability)) = start_network(&mut aic, uart, vif, mac)? else {
+        return Ok(());
+    };
+    writeln!(
+        uart,
+        "wifi-ap: up as {} on channel {CHANNEL}, {}, {} ms after start",
+        core::str::from_utf8(SSID).unwrap_or("?"),
+        if security.is_some() { "WPA2" } else { "open" },
+        (timer::now_us() - start) / 1000
+    )
+    .ok();
+
+    let mut seen = Seen {
+        security,
+        capability,
+        ..Seen::default()
+    };
+    let listen = timer::now_us();
+    let mut report = listen;
+    while timer::now_us() - listen < LISTEN_US {
+        // A quiet second is no error: the firmware beacons by itself.
+        match aic.poll(1_000_000, |packet| seen.take(uart, packet)) {
+            Ok(()) | Err(aic8800::Error::Timeout) => {}
+            Err(e) => return Err(chip("listen")(e)),
+        }
+        seen.answer(uart, &mut aic, vif, mac)
+            .map_err(chip("answer"))?;
+        seen.resend_message1(uart, &mut aic, vif, mac)
+            .map_err(chip("handshake"))?;
+        if timer::now_us() - report >= 10_000_000 {
+            report = timer::now_us();
+            seen.report(uart, (report - listen) / 1_000_000);
+        }
+    }
+    seen.report(uart, LISTEN_US / 1_000_000);
+    writeln!(uart, "wifi-ap: done").ok();
+    Ok(())
+}
+
+/// The PMK and the group key of a WPA2 network; `None` when it is open.
+type Security = Option<([u8; 32], [u8; 16])>;
+
+/// Starts the network: the beacon, AP start, and on WPA2 the PMK and the
+/// group key. Returns them and the capabilities the beacon advertises, or
+/// `None` if the firmware refused to start.
+fn start_network(
+    aic: &mut Aic8800<'_, '_>,
+    uart: &mut Uart2,
+    vif: u8,
+    mac: [u8; 6],
+) -> Result<Option<(Security, u16)>, boot::BootError> {
+    let chip = |name| move |e| boot::BootError::Chip(name, e);
+    // WPA2: the PMK once (4096 rounds of HMAC-SHA1), and a group key.
+    let security = PASSPHRASE.map(|pass| {
+        let t = timer::now_us();
+        let pmk = wpa::pmk(pass.as_bytes(), SSID);
+        writeln!(
+            uart,
+            "WPA2 PMK derived in {} ms",
+            (timer::now_us() - t) / 1000
+        )
+        .ok();
+        let mut gtk = [0; 16];
+        gtk.copy_from_slice(&random::<32>(b"group key")[..16]);
+        (pmk, gtk)
+    });
+    let rsn = security.map(|_| &wpa::RSN_ELEMENT[..]);
+    let beacon = wifi::beacon(SSID, CHANNEL, mac, rsn);
     aic.request(
         wifi::id::APM_SET_BEACON_IE_REQ,
         wifi::task::APM,
@@ -156,35 +230,25 @@ fn run(host: &mut Host, uart: &mut Uart2) -> Result<(), boot::BootError> {
     .ok();
     if b(0) != 0 {
         writeln!(uart, "wifi-ap: failed: AP start status {}", b(0)).ok();
-        return Ok(());
+        return Ok(None);
     }
-    writeln!(
-        uart,
-        "wifi-ap: up as {} on channel {CHANNEL}, {} ms after start",
-        core::str::from_utf8(SSID).unwrap_or("?"),
-        (timer::now_us() - start) / 1000
-    )
-    .ok();
-
-    let mut seen = Seen::default();
-    let listen = timer::now_us();
-    let mut report = listen;
-    while timer::now_us() - listen < LISTEN_US {
-        // A quiet second is no error: the firmware beacons by itself.
-        match aic.poll(1_000_000, |packet| seen.take(uart, packet)) {
-            Ok(()) | Err(aic8800::Error::Timeout) => {}
-            Err(e) => return Err(chip("listen")(e)),
-        }
-        seen.answer(uart, &mut aic, vif, mac)
-            .map_err(chip("answer"))?;
-        if timer::now_us() - report >= 10_000_000 {
-            report = timer::now_us();
-            seen.report(uart, (report - listen) / 1_000_000);
-        }
+    if let Some((_, gtk)) = security {
+        let cfm = aic
+            .request(
+                wifi::id::MM_KEY_ADD_REQ,
+                wifi::task::MM,
+                &wifi::key_add(vif, None, 1, &gtk),
+                wifi::cfm(wifi::id::MM_KEY_ADD_REQ),
+            )
+            .map_err(chip("group key"))?;
+        writeln!(
+            uart,
+            "group key installed: status {}",
+            cfm.first().copied().unwrap_or(0xFF)
+        )
+        .ok();
     }
-    seen.report(uart, LISTEN_US / 1_000_000);
-    writeln!(uart, "wifi-ap: done").ok();
-    Ok(())
+    Ok(Some((security, beacon.capability())))
 }
 
 /// Frames and messages that came in while listening.
@@ -200,6 +264,22 @@ struct Seen {
     pending: [Option<Request>; 4],
     /// The station's index in the firmware, once added.
     sta: Option<u8>,
+    /// The PMK and group key, on a WPA2 network.
+    security: Security,
+    /// The capabilities the beacon advertises.
+    capability: u16,
+    /// The station's handshake, on a WPA2 network.
+    handshake: Option<Handshake>,
+    /// Whether the station's port is open for data.
+    port_open: bool,
+}
+
+/// A station's handshake in progress, with what message 1 needs resending.
+struct Handshake {
+    auth: Authenticator,
+    station: [u8; 6],
+    sent_at: u64,
+    tries: u32,
 }
 
 /// A request frame kept for its answer.
@@ -271,43 +351,25 @@ impl Seen {
             ip: IP,
             lease: LEASE,
         };
-        for slot in &mut self.pending {
-            let Some(req) = slot.take() else { continue };
+        for i in 0..self.pending.len() {
+            let Some(req) = self.pending[i].take() else {
+                continue;
+            };
             let req = &req.bytes[..req.len];
             let sent = if let Some(f) = wifi::auth_response(req, bssid) {
                 aic.send_frame(vif, 0xFF, &f)?;
                 "authentication response"
-            } else if let Some(f) = wifi::assoc_response(req, bssid, 1) {
-                // As hostapd: the station first, then the answer, then its
-                // port open (an open network has no handshake).
-                let from = wifi::frame_source(req).unwrap_or(&[0; 6]);
-                let rates = wifi::assoc_rates(req);
-                let cfm = aic.request(
-                    wifi::id::ME_STA_ADD_REQ,
-                    wifi::task::ME,
-                    &wifi::sta_add(from, &rates, 1, vif),
-                    wifi::cfm(wifi::id::ME_STA_ADD_REQ),
-                )?;
-                let (sta, status) = (
-                    cfm.first().copied().unwrap_or(0xFF),
-                    cfm.get(1).copied().unwrap_or(0xFF),
-                );
-                writeln!(
-                    uart,
-                    "  station added: index {sta}, status {status}, {} rates",
-                    rates[0]
-                )
-                .ok();
-                self.sta = Some(sta);
-                aic.send_frame(vif, sta, &f)?;
-                aic.request(
-                    wifi::id::ME_SET_CONTROL_PORT_REQ,
-                    wifi::task::ME,
-                    &wifi::open_control_port(sta),
-                    wifi::cfm(wifi::id::ME_SET_CONTROL_PORT_REQ),
-                )?;
-                "association response, port open"
+            } else if let Some(f) = wifi::assoc_response(req, bssid, self.capability, 1) {
+                self.associate(uart, aic, vif, bssid, req, &f)?
+            } else if let Some((_, src, wpa::EAPOL, payload)) = wifi::data_to_ethernet(req) {
+                match self.eapol(uart, aic, vif, bssid, src, payload)? {
+                    Some(sent) => sent,
+                    None => continue,
+                }
             } else if let Some((_, src, ethertype, payload)) = wifi::data_to_ethernet(req) {
+                if !self.port_open {
+                    continue;
+                }
                 let (Some(sta), Some(reply)) = (
                     self.sta,
                     responder.respond(src, ethertype, payload, &mut out),
@@ -331,6 +393,155 @@ impl Seen {
         Ok(())
     }
 
+    /// Adds the station that sent association request `req`, answers it
+    /// with `response`, then opens its port or, on WPA2, starts the
+    /// handshake. Returns what was sent.
+    fn associate(
+        &mut self,
+        uart: &mut Uart2,
+        aic: &mut Aic8800<'_, '_>,
+        vif: u8,
+        bssid: [u8; 6],
+        req: &[u8],
+        response: &[u8],
+    ) -> Result<&'static str, aic8800::Error> {
+        let mut out = [0; 128];
+        // As hostapd: the station first, then the answer, then its
+        // port open; on WPA2, the handshake opens it.
+        let from = wifi::frame_source(req).unwrap_or(&[0; 6]);
+        let rates = wifi::assoc_rates(req);
+        let cfm = aic.request(
+            wifi::id::ME_STA_ADD_REQ,
+            wifi::task::ME,
+            &wifi::sta_add(from, &rates, 1, vif),
+            wifi::cfm(wifi::id::ME_STA_ADD_REQ),
+        )?;
+        let (sta, status) = (
+            cfm.first().copied().unwrap_or(0xFF),
+            cfm.get(1).copied().unwrap_or(0xFF),
+        );
+        writeln!(
+            uart,
+            "  station added: index {sta}, status {status}, {} rates",
+            rates[0]
+        )
+        .ok();
+        self.sta = Some(sta);
+        aic.send_frame(vif, sta, response)?;
+        let sent = if let Some((pmk, gtk)) = self.security {
+            let mut station = [0; 6];
+            station.copy_from_slice(&from[..6]);
+            let mut auth = Authenticator::new(pmk, bssid, station, random(b"nonce"), gtk);
+            let len = auth.message1(&mut out);
+            aic.send_data(vif, sta, station, bssid, wpa::EAPOL, &out[..len])?;
+            self.handshake = Some(Handshake {
+                auth,
+                station,
+                sent_at: timer::now_us(),
+                tries: 1,
+            });
+            "association response, handshake message 1"
+        } else {
+            self.open_port(aic, sta)?;
+            "association response, port open"
+        };
+        Ok(sent)
+    }
+
+    /// Takes the station's EAPOL frame `payload` from `src` through the
+    /// handshake: message 2 gets message 3, message 4 installs the key and
+    /// opens the port. Returns what was sent, or `None` if nothing was.
+    fn eapol(
+        &mut self,
+        uart: &mut Uart2,
+        aic: &mut Aic8800<'_, '_>,
+        vif: u8,
+        bssid: [u8; 6],
+        src: [u8; 6],
+        payload: &[u8],
+    ) -> Result<Option<&'static str>, aic8800::Error> {
+        let mut out = [0; 256];
+        let (Some(sta), Some(h)) = (self.sta, self.handshake.as_mut()) else {
+            return Ok(None);
+        };
+        if src != h.station {
+            return Ok(None);
+        }
+        let sent = if h.auth.awaiting_message2() {
+            match h.auth.on_message2(payload, &mut out) {
+                Ok(len) => {
+                    aic.send_data(vif, sta, src, bssid, wpa::EAPOL, &out[..len])?;
+                    "handshake message 3"
+                }
+                Err(e) => {
+                    writeln!(uart, "  message 2 refused: {e:?}").ok();
+                    return Ok(None);
+                }
+            }
+        } else {
+            match h.auth.on_message4(payload) {
+                Ok(tk) => {
+                    let cfm = aic.request(
+                        wifi::id::MM_KEY_ADD_REQ,
+                        wifi::task::MM,
+                        &wifi::key_add(vif, Some(sta), 0, &tk),
+                        wifi::cfm(wifi::id::MM_KEY_ADD_REQ),
+                    )?;
+                    writeln!(
+                        uart,
+                        "  pairwise key installed: status {}",
+                        cfm.first().copied().unwrap_or(0xFF)
+                    )
+                    .ok();
+                    self.open_port(aic, sta)?;
+                    writeln!(uart, "wifi-ap: station joined with WPA2").ok();
+                    "nothing (handshake done, port open)"
+                }
+                Err(e) => {
+                    writeln!(uart, "  message 4 refused: {e:?}").ok();
+                    return Ok(None);
+                }
+            }
+        };
+        Ok(Some(sent))
+    }
+
+    /// Opens station `sta`'s port for data.
+    fn open_port(&mut self, aic: &mut Aic8800<'_, '_>, sta: u8) -> Result<(), aic8800::Error> {
+        aic.request(
+            wifi::id::ME_SET_CONTROL_PORT_REQ,
+            wifi::task::ME,
+            &wifi::open_control_port(sta),
+            wifi::cfm(wifi::id::ME_SET_CONTROL_PORT_REQ),
+        )?;
+        self.port_open = true;
+        Ok(())
+    }
+
+    /// Sends message 1 again if message 2 has not come within a second,
+    /// up to four times in all, as hostapd does.
+    fn resend_message1(
+        &mut self,
+        uart: &mut Uart2,
+        aic: &mut Aic8800<'_, '_>,
+        vif: u8,
+        bssid: [u8; 6],
+    ) -> Result<(), aic8800::Error> {
+        let (Some(sta), Some(h)) = (self.sta, self.handshake.as_mut()) else {
+            return Ok(());
+        };
+        if !h.auth.awaiting_message2() || h.tries >= 4 || timer::now_us() - h.sent_at < 1_000_000 {
+            return Ok(());
+        }
+        let mut out = [0; 128];
+        let len = h.auth.message1(&mut out);
+        aic.send_data(vif, sta, h.station, bssid, wpa::EAPOL, &out[..len])?;
+        h.sent_at = timer::now_us();
+        h.tries += 1;
+        writeln!(uart, "  resent handshake message 1 (try {})", h.tries).ok();
+        Ok(())
+    }
+
     fn report(&self, uart: &mut Uart2, secs: u64) {
         writeln!(
             uart,
@@ -339,6 +550,21 @@ impl Seen {
         )
         .ok();
     }
+}
+
+/// `N` bytes for a nonce or key, mixed from the timer and `label`.
+///
+/// Not secure: the timer's count when a phone associates is hard to guess
+/// to the microsecond, but it is no substitute for the SoC's hardware
+/// random number generator, which this crate does not drive yet.
+fn random<const N: usize>(label: &[u8]) -> [u8; N] {
+    let t = timer::now_us().to_le_bytes();
+    let mixed = wpa::pmk(&t, label);
+    let mut out = [0; N];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = mixed[i % 32] ^ u8::try_from(i / 32).unwrap_or(0);
+    }
+    out
 }
 
 #[panic_handler]

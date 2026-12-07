@@ -28,6 +28,8 @@ pub mod id {
     pub const MM_RESET_REQ: u16 = 0x0000;
     /// Start the MAC (`mm_start_req`).
     pub const MM_START_REQ: u16 = 0x0002;
+    /// Install a key for a station or the group (`mm_key_add_req`).
+    pub const MM_KEY_ADD_REQ: u16 = 0x0024;
     /// Add an interface (`mm_add_if_req`).
     pub const MM_ADD_IF_REQ: u16 = 0x0006;
     /// Which received frames to pass up (`mm_set_filter_req`).
@@ -219,11 +221,12 @@ pub const fn ap_filter() -> [u8; 4] {
     0x1502_868Cu32.to_le_bytes()
 }
 
-/// A beacon template, built by [`open_beacon`].
+/// A beacon template, built by [`beacon`].
 pub struct Beacon {
-    bytes: [u8; 96],
+    bytes: [u8; BEACON_MAX],
     len: u16,
     tim_offset: u16,
+    protected: bool,
 }
 
 impl Beacon {
@@ -232,29 +235,41 @@ impl Beacon {
     pub fn bytes(&self) -> &[u8] {
         &self.bytes[..usize::from(self.len)]
     }
+
+    /// The capabilities it advertises, which association responses repeat:
+    /// ESS and short preamble, and privacy when the network is protected.
+    #[must_use]
+    pub fn capability(&self) -> u16 {
+        if self.protected { 0x0031 } else { 0x0021 }
+    }
 }
 
+/// The longest beacon [`beacon`] builds.
+const BEACON_MAX: usize = 128;
+
 /// Appends `bytes` to the beacon being built in `b`, of length `n`.
-fn put(b: &mut [u8; 96], n: &mut u16, bytes: &[u8]) {
+fn put(b: &mut [u8; BEACON_MAX], n: &mut u16, bytes: &[u8]) {
     let at = usize::from(*n);
     b[at..at + bytes.len()].copy_from_slice(bytes);
     *n += u16::try_from(bytes.len()).unwrap_or(0);
 }
 
-/// The length of the TIM element [`open_beacon`] writes.
+/// The length of the TIM element [`beacon`] writes.
 const TIM_LEN: u8 = 6;
 /// The beacon interval, time units of 1.024 ms.
 const BEACON_INTERVAL: u16 = 100;
 
-/// The beacon of an open network `ssid` (up to 32 bytes) on 2.4 GHz
-/// `channel`, from `mac`: capabilities ESS and short preamble, the 802.11b
-/// and g rates, the channel, and a TIM with DTIM period 1, which comes last
-/// as the firmware updates it.
+/// The beacon of network `ssid` (up to 32 bytes) on 2.4 GHz `channel`,
+/// from `mac`: the capabilities, the 802.11b and g rates, the channel, a TIM
+/// with DTIM period 1 (which the firmware updates), then `rsn`, the RSN
+/// element, if the network is protected (up to 40 bytes).
 #[must_use]
-pub fn open_beacon(ssid: &[u8], channel: u8, mac: [u8; 6]) -> Beacon {
+pub fn beacon(ssid: &[u8], channel: u8, mac: [u8; 6], rsn: Option<&[u8]>) -> Beacon {
     let ssid = &ssid[..ssid.len().min(32)];
     let ssid_len = u8::try_from(ssid.len()).unwrap_or(32);
-    let mut b = [0; 96];
+    let rsn = rsn.map(|r| &r[..r.len().min(40)]);
+    let capability: u16 = if rsn.is_some() { 0x0031 } else { 0x0021 };
+    let mut b = [0; BEACON_MAX];
     let mut n = 0;
     // Frame control (beacon), duration; to everyone, from and BSSID `mac`;
     // sequence control; the timestamp the firmware fills in.
@@ -264,7 +279,7 @@ pub fn open_beacon(ssid: &[u8], channel: u8, mac: [u8; 6]) -> Beacon {
     put(&mut b, &mut n, &mac);
     put(&mut b, &mut n, &[0; 2 + 8]);
     put(&mut b, &mut n, &BEACON_INTERVAL.to_le_bytes());
-    put(&mut b, &mut n, &0x0021u16.to_le_bytes());
+    put(&mut b, &mut n, &capability.to_le_bytes());
     put(&mut b, &mut n, &[0, ssid_len]);
     put(&mut b, &mut n, ssid);
     // Supported rates, 1, 2, 5.5 and 11 Mbit/s basic.
@@ -276,10 +291,14 @@ pub fn open_beacon(ssid: &[u8], channel: u8, mac: [u8; 6]) -> Beacon {
     put(&mut b, &mut n, &[3, 1, channel]);
     let tim_offset = n;
     put(&mut b, &mut n, &[5, TIM_LEN - 2, 0, 1, 0, 0]);
+    if let Some(rsn) = rsn {
+        put(&mut b, &mut n, rsn);
+    }
     Beacon {
         bytes: b,
         len: n,
         tim_offset,
+        protected: rsn.is_some(),
     }
 }
 
@@ -315,21 +334,30 @@ pub fn auth_response(request: &[u8], bssid: [u8; 6]) -> Option<[u8; 30]> {
 }
 
 /// The association response (success) to association request `request`,
-/// giving the station association id `aid`: capabilities as in the beacon,
-/// and its rates. `None` if `request` is not an association request.
+/// giving the station association id `aid`: `capability` as in the beacon
+/// ([`Beacon::capability`]), and its rates. `None` if `request` is not an
+/// association request.
 #[must_use]
-pub fn assoc_response(request: &[u8], bssid: [u8; 6], aid: u16) -> Option<[u8; 40]> {
+pub fn assoc_response(
+    request: &[u8],
+    bssid: [u8; 6],
+    capability: u16,
+    aid: u16,
+) -> Option<[u8; 40]> {
     if request.first() != Some(&0x00) {
         return None;
     }
     let mut f = [0; 40];
     f[..24].copy_from_slice(&mgmt_header(0x10, frame_source(request)?, bssid));
-    f[24..26].copy_from_slice(&0x0021u16.to_le_bytes());
+    f[24..26].copy_from_slice(&capability.to_le_bytes());
     // Status 0, then the id with its top two bits set, as 802.11 sends it.
     f[28..30].copy_from_slice(&(aid | 0xC000).to_le_bytes());
     f[30..40].copy_from_slice(&[1, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24]);
     Some(f)
 }
+
+/// The LLC/SNAP header that starts a data frame's payload.
+const SNAP: [u8; 6] = [0xAA, 0xAA, 3, 0, 0, 0];
 
 /// A received data frame's Ethernet fields: destination, source, type and
 /// payload.
@@ -337,7 +365,7 @@ pub type Ethernet<'a> = ([u8; 6], [u8; 6], u16, &'a [u8]);
 
 /// The Ethernet fields of data frame `frame`. Handles frames to the access
 /// point (to the distribution system) with or without a quality of service
-/// field, carrying `LLC/SNAP`; `None` for anything else.
+/// field, protected or not, carrying `LLC/SNAP`; `None` for anything else.
 #[must_use]
 pub fn data_to_ethernet(frame: &[u8]) -> Option<Ethernet<'_>> {
     let (fc, flags) = (*frame.first()?, *frame.get(1)?);
@@ -345,11 +373,15 @@ pub fn data_to_ethernet(frame: &[u8]) -> Option<Ethernet<'_>> {
     if fc & 0x0C != 0x08 || flags & 0x03 != 0x01 {
         return None;
     }
-    let header = if fc & 0x80 != 0 { 26 } else { 24 };
+    let mut header = if fc & 0x80 != 0 { 26 } else { 24 };
     let src = frame.get(10..16)?.try_into().ok()?;
     let dest = frame.get(16..22)?.try_into().ok()?;
+    // A protected frame, decrypted, may still carry its 8-byte CCMP header.
+    if flags & 0x40 != 0 && frame.get(header..header + 6)? != SNAP {
+        header += 8;
+    }
     let snap = frame.get(header..header + 8)?;
-    if snap[..6] != [0xAA, 0xAA, 3, 0, 0, 0] {
+    if snap[..6] != SNAP {
         return None;
     }
     let ethertype = u16::from_be_bytes([snap[6], snap[7]]);
@@ -403,6 +435,24 @@ pub const fn open_control_port(sta: u8) -> [u8; 2] {
     [sta, 1]
 }
 
+/// `MM_KEY_ADD_REQ` for CCMP key `key` on interface `vif`: the pairwise
+/// key of station `sta` (key index 0), or with `sta` `None` the group key
+/// at `index`. Offsets: index 0, station 1, key length 4, key 8 (room for
+/// 32 bytes), cipher 40, interface 41, SPP 42, pairwise 43.
+#[must_use]
+pub fn key_add(vif: u8, sta: Option<u8>, index: u8, key: &[u8; 16]) -> [u8; 44] {
+    let mut p = [0; 44];
+    p[0] = if sta.is_some() { 0 } else { index };
+    p[1] = sta.unwrap_or(0xFF);
+    p[4] = 16;
+    p[8..24].copy_from_slice(key);
+    // MAC_CIPHER_CCMP.
+    p[40] = 2;
+    p[41] = vif;
+    p[43] = u8::from(sta.is_some());
+    p
+}
+
 /// `APM_SET_BEACON_IE_REQ` for interface `vif`.
 #[must_use]
 pub fn set_beacon(vif: u8, beacon: &Beacon) -> [u8; 516] {
@@ -414,7 +464,7 @@ pub fn set_beacon(vif: u8, beacon: &Beacon) -> [u8; 516] {
     p
 }
 
-/// `APM_START_REQ` for an open network on interface `vif`, 2.4 GHz
+/// `APM_START_REQ` for the network `beacon` describes on interface `vif`, 2.4 GHz
 /// `channel`, 20 MHz wide, with `beacon` already sent by [`set_beacon`].
 /// Offsets: basic rates 0 (length, then rates), channel 14 (frequency u16,
 /// band, flags, power), centre frequencies 20 and 24, width 28, beacon
@@ -433,6 +483,11 @@ pub fn apm_start(vif: u8, channel: u8, beacon: &Beacon) -> [u8; 52] {
     p[36..38].copy_from_slice(&beacon.len.to_le_bytes());
     p[38..40].copy_from_slice(&beacon.tim_offset.to_le_bytes());
     p[40..42].copy_from_slice(&BEACON_INTERVAL.to_le_bytes());
+    // A protected network: the host runs the handshake over the control
+    // port (`CONTROL_PORT_HOST`) and keys are in use (`WPA_WPA2_IN_USE`).
+    if beacon.protected {
+        p[44..48].copy_from_slice(&0x0009u32.to_le_bytes());
+    }
     p[48..50].copy_from_slice(&0x888Eu16.to_be_bytes());
     p[50] = TIM_LEN;
     p[51] = vif;
@@ -585,12 +640,14 @@ pub fn start_interface(
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
+    use std::vec::Vec;
 
     #[test]
     fn open_beacon_has_ssid_rates_channel_then_tim() {
         let mac = [2, 0, 0, 0, 0, 1];
-        let b = open_beacon(b"ab", 11, mac);
+        let b = beacon(b"ab", 11, mac, None);
         let f = b.bytes();
         assert_eq!(f[..4], [0x80, 0, 0, 0]);
         assert_eq!(f[10..16], mac);
@@ -621,7 +678,7 @@ mod tests {
 
         let mut assoc = [0; 40];
         assoc[10..16].copy_from_slice(&sta);
-        let r = assoc_response(&assoc, bssid, 1).unwrap();
+        let r = assoc_response(&assoc, bssid, 0x0021, 1).unwrap();
         assert_eq!(r[0], 0x10);
         assert_eq!(r[4..10], sta);
         assert_eq!(r[24..32], [0x21, 0, 0, 0, 1, 0xC0, 1, 8]);
@@ -653,11 +710,46 @@ mod tests {
         assert_eq!(src, [0x7E, 0x19, 0x18, 0xD5, 0x47, 0xC8]);
         assert_eq!(ty, 0x0800);
         assert_eq!(payload, [0x45, 0x10]);
+
+        // The same, protected, with the CCMP header left in.
+        let mut p: Vec<u8> = f[..24].to_vec();
+        p[1] |= 0x40;
+        p.extend_from_slice(&[1, 0, 0, 0x20, 0, 0, 0, 0]);
+        p.extend_from_slice(&f[24..]);
+        assert_eq!(data_to_ethernet(&p).unwrap().3, [0x45, 0x10]);
+    }
+
+    #[test]
+    fn protected_beacons_carry_rsn_after_the_tim_and_set_privacy() {
+        let rsn = [48, 2, 1, 0];
+        let b = beacon(b"ab", 11, [0; 6], Some(&rsn));
+        assert_eq!(b.capability(), 0x0031);
+        assert_eq!(b.bytes()[34..36], [0x31, 0]);
+        assert_eq!(b.bytes()[53..], [5, 4, 0, 1, 0, 0, 48, 2, 1, 0]);
+        assert_eq!(usize::from(b.tim_offset), 53);
+        let p = apm_start(0, 11, &b);
+        assert_eq!(p[44..48], [9, 0, 0, 0]);
+        assert_eq!(
+            apm_start(0, 11, &beacon(b"ab", 11, [0; 6], None))[44..48],
+            [0; 4]
+        );
+    }
+
+    #[test]
+    fn key_add_matches_the_crates_layout() {
+        let pairwise = key_add(0, Some(3), 1, &[7; 16]);
+        assert_eq!(pairwise[..2], [0, 3]);
+        assert_eq!(pairwise[4], 16);
+        assert_eq!(pairwise[8..24], [7; 16]);
+        assert_eq!(pairwise[40..44], [2, 0, 0, 1]);
+        let group = key_add(0, None, 1, &[7; 16]);
+        assert_eq!(group[..2], [1, 0xFF]);
+        assert_eq!(group[43], 0);
     }
 
     #[test]
     fn apm_start_fields_land_at_linux_offsets() {
-        let b = open_beacon(b"ab", 11, [0; 6]);
+        let b = beacon(b"ab", 11, [0; 6], None);
         let p = apm_start(3, 11, &b);
         assert_eq!(p[..5], [4, 0x82, 0x84, 0x8B, 0x96]);
         assert_eq!(p[14..16], 2462u16.to_le_bytes());

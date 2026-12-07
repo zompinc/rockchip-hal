@@ -41,6 +41,8 @@ bluetooth = [
   "dep:bt-hci-serial",
   "dep:embassy-sync",
 ]
+# Programs that run WPA2's four-way handshake (dram-wifi-ap).
+wpa = ["rockchip-hal/wpa"]
 
 [[bin]]
 name = "dram-aic-boot"
@@ -52,7 +54,7 @@ required-features = ["aic-firmware"]
 
 [[bin]]
 name = "dram-wifi-ap"
-required-features = ["aic-firmware"]
+required-features = ["aic-firmware", "wpa"]
 
 [[bin]]
 name = "dram-bt-probe"

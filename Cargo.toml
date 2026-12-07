@@ -25,6 +25,10 @@ sha1 = { version = "0.10", default-features = false, optional = true }
 hmac = { version = "0.12", optional = true }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], optional = true }
 aes = { version = "0.8", optional = true }
+# The `usb-device` feature: ferrix's DWC3 device-mode driver (MIT; not on
+# crates.io, so a pinned commit), which `usb` gives the RK3566's registers,
+# memory and timer.
+ferrix-dwc3 = { git = "https://github.com/ferrix-os/ferrix", rev = "e29336d25a0a1a094218688e708e8c7a57b8664d", optional = true }
 
 [features]
 default = ["rt"]
@@ -37,6 +41,8 @@ embedded-io = ["dep:embedded-io", "dep:embedded-io-async"]
 critical-section = ["dep:critical-section"]
 # WPA2-Personal's four-way handshake, access point side (`wpa`).
 wpa = ["dep:sha1", "dep:hmac", "dep:pbkdf2", "dep:aes"]
+# The OTG port in device mode (`usb`), through ferrix's DWC3 driver.
+usb-device = ["dep:ferrix-dwc3"]
 
 [lints]
 workspace = true

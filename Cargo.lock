@@ -281,6 +281,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrix-dwc3"
+version = "0.1.0"
+source = "git+https://github.com/ferrix-os/ferrix?rev=e29336d25a0a1a094218688e708e8c7a57b8664d#e29336d25a0a1a094218688e708e8c7a57b8664d"
+dependencies = [
+ "ferrix-usb-device",
+]
+
+[[package]]
+name = "ferrix-usb-device"
+version = "0.1.0"
+source = "git+https://github.com/ferrix-os/ferrix?rev=e29336d25a0a1a094218688e708e8c7a57b8664d#e29336d25a0a1a094218688e708e8c7a57b8664d"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -616,6 +629,7 @@ dependencies = [
  "critical-section",
  "embedded-io",
  "embedded-io-async",
+ "ferrix-dwc3",
  "hmac",
  "pbkdf2",
  "sha1",

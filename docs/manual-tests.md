@@ -79,3 +79,4 @@ Start each run from a fresh boot ROM (hibernate the PC with `scripts/cycle-run.s
   - Rockchip's BL31 takes the version 1 `bl31_params` (as U-Boot's SPL passes it), and prints at 1,500,000 baud whatever the DTB says.
   - `/memory` from 0 made the SCMI shared memory at `0x10f000` ordinary RAM, and `arm-scmi` failed to map it; from `0x200000`, as Rockchip's U-Boot gives it, SCMI probes.
   - Linux's 8250 early console on UART2 prints garbage at 115,200 (with the 24 MHz clock given), until the FIQ console starts; `rockchip-run` adds none.
+- `dram-usb-serial` (2026-12-07, through `scripts/cycle-run.sh`): stops the boot ROM's USB device in 1 ms, and ferrix's driver is running 53 ms later; bus reset at 183 ms, connected at high speed at 234 ms, configured at 300 ms after start. Windows 11 binds `usbser` and names the port COM20 ("USB Serial Device"); a line written to it comes back. `stop` ends cleanly after two minutes.

@@ -36,6 +36,10 @@ const WATCH_US: u64 = 120_000_000;
 const ADDRESS: u8 = 1;
 /// How many one-second reads the accessory gets to answer.
 const READS: u32 = 10;
+/// How many one-second tries the greeting gets: the device takes it only
+/// once an app has opened the accessory, which may wait for the user to
+/// allow it.
+const SENDS: u32 = 30;
 /// What the board says it is.
 const IDENTITY: Identity<'static> = Identity {
     manufacturer: "Zomp",
@@ -274,7 +278,13 @@ fn accessory<H: Host>(hc: &mut H, uart: &mut Uart2, target: &Target) -> Result<(
         inward.1
     )
     .ok();
-    let sent = hc.bulk(pair, Data::Out(b"hello from rockchip-hal\n"));
+    let mut sent = Err(Error::Timeout);
+    for _ in 0..SENDS {
+        sent = hc.bulk(pair, Data::Out(b"hello from rockchip-hal\n"));
+        if sent != Err(Error::Timeout) {
+            break;
+        }
+    }
     writeln!(uart, "usb-host: accessory: sent {sent:?}").ok();
     let mut buffer = [0u8; 512];
     for _ in 0..READS {

@@ -45,6 +45,8 @@ The ZERO 3W's second USB-C port belongs to a second DWC3, `usbhost` at `0xfd0000
 
 `dram-usb-host` watches the port for two minutes. Whatever is plugged in, it enumerates; an Android device it asks for Android Open Accessory mode (`aoa`): `GET_PROTOCOL`, the identity strings (made by "Zomp", model "rockchip-hal"), then `START`. The device then comes back as `18d1:2d00` or `2d01`, and the program writes a greeting to its bulk OUT endpoint and prints what comes back for 10 s. With no app on the device that takes the accessory, Android offers the repository's URL instead, and nothing answers.
 
+The app is `android/aoa-echo`: it matches the board's identity, opens the accessory and writes back what it reads, prefixed with `echo: `, logging under the tag `AoaEcho`. `scripts/build-aoa-echo.sh` builds it with the SDK's own tools (no Gradle) into `target/aoa-echo/aoa-echo.apk`; install it with `adb install -r`. The first time the board shows up, Android asks whether to open the app for it; the board retries its greeting for 30 s meanwhile.
+
 ```sh
 cargo run --release --features usb --bin dram-usb-host -- --until "usb-host: done|usb-host: failed" --timeout 150
 ```

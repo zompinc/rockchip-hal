@@ -36,8 +36,9 @@ unsafe extern "C" {
     fn _start();
 }
 
-/// How long a reply may take to leave before the loader stops USB anyway.
-const REPLY_PATIENCE_US: u64 = 200_000;
+/// How long the PC may take to read the reply to RUN and close the port
+/// before the loader stops USB anyway.
+const CLOSE_PATIENCE_US: u64 = 500_000;
 
 /// What the bytes from the host are building.
 enum Rx {
@@ -265,15 +266,24 @@ fn main() -> ! {
                 }
                 Action::Run(entry, reply) => {
                     controller.write(DATA_IN, &reply).ok();
-                    let until = timer::now_us() + REPLY_PATIENCE_US;
-                    while controller.pending(DATA_IN) > 0 && timer::now_us() < until {
+                    // Serve the PC until it has the reply and has closed the
+                    // port (dropping DTR, a control request): a request in
+                    // flight keeps the controller from halting.
+                    let until = timer::now_us() + CLOSE_PATIENCE_US;
+                    while (controller.pending(DATA_IN) > 0 || port.dtr()) && timer::now_us() < until
+                    {
                         controller.on_interrupt(&mut port).ok();
                     }
                     // Long enough for the last packet to leave.
                     timer::delay_us(2_000);
                     let stopped = controller.stop();
                     if stopped.is_err() {
-                        writeln!(uart, "loader: USB did not stop: {stopped:?}").ok();
+                        let forced = usb::stop_boot_rom_device();
+                        writeln!(
+                            uart,
+                            "loader: USB did not stop: {stopped:?}; reset: {forced:?}"
+                        )
+                        .ok();
                     }
                     run(entry, &written);
                 }
@@ -297,10 +307,14 @@ fn run(entry: usize, written: &Written) -> ! {
     }
 }
 
+/// Starts the loader again, through the same core reset that programs come
+/// back by: a USB error or a panic must not leave the board off USB, which
+/// only a hibernate would undo. After a pause, so a fault that repeats does
+/// not flood the console.
 fn idle() -> ! {
-    loop {
-        core::hint::spin_loop();
-    }
+    timer::delay_us(1_000_000);
+    Uart2::steal().flush();
+    loader::exit();
 }
 
 #[panic_handler]

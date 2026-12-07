@@ -74,6 +74,8 @@ const DRAM_LOAD: u64 = 0;
 const DRAM_END: u64 = 0x0400_0000 - 0x10_0000;
 /// The pause between lines of `--input`.
 const INPUT_GAP: Duration = Duration::from_secs(2);
+/// How long the loader may take to be back on USB after a program ends.
+const LOADER_RETURN: Duration = Duration::from_secs(3);
 /// How long the loader takes to come up on USB once installed.
 const LOADER_WAIT: Duration = Duration::from_secs(15);
 /// The DDR blob's default path, relative to the repository root.
@@ -492,7 +494,9 @@ fn run() -> Result<bool> {
     eprintln!("rockchip-run: {} on {name}", args.elf);
     let via_loader = if args.no_loader {
         None
-    } else if let Some(p) = loader::find() {
+    } else if let Some(p) = loader::wait(LOADER_RETURN) {
+        // A program that just ended takes this long to be the loader on USB
+        // again: its restart, enumeration and the PC's driver.
         Some(p)
     } else {
         install_loader(&args.elf, args.ddr.clone())?

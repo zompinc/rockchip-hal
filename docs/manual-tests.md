@@ -92,3 +92,5 @@ Start each run from a fresh boot ROM (hibernate the PC with `scripts/cycle-run.s
 ### Results, 2026-12-07
 
 Installed in 0.43-0.63 s; a whole `cargo run` through the loader took 0.54 s. `dram-hello`, `usb-regs`, `dram-usb-serial` (echo on COM21), `dram-rng` and `sdio-id` each ran and came back, with no hibernate between them. Before `leave` cleaned the cache, the run after `dram-usb-serial` hung.
+
+Later the same day, a loop of `dram-rng`, `sdio-id`, `dram-hello` and `usb-regs` lost the loader on its second round: the loader's USB device had not halted before the jump, and the loader that came back could not halt it either. With the loader waiting for the PC to close the port and the soft reset when it still will not halt, 20 rounds (80 returns) all came back; the reset was needed twice. `rockchip-run` also waits up to 3 s for the loader's port, which a program that just ended needs to be back.

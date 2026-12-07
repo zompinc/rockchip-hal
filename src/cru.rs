@@ -118,3 +118,15 @@ pub fn reset() -> ! {
         core::hint::spin_loop();
     }
 }
+
+/// `CRU_CLKGATE_CON8`: bit 8 gates `hclk_secure_flash`, the bus the TRNG
+/// hangs on. `CRU_CLKGATE_CON9`: bits 10 and 11 gate the TRNG's bus and core
+/// clocks (`hclk_trng_ns`, `clk_trng_ns`). From Linux's `clk-rk3568.c`.
+const CLKGATE_CON8: usize = BASE + 0x300 + 8 * 4;
+const CLKGATE_CON9: usize = BASE + 0x300 + 9 * 4;
+
+/// Turns on the clocks of the true random number generator.
+pub fn trng_clocks_on() {
+    mmio::write_masked(CLKGATE_CON8, 1 << 8, 0);
+    mmio::write_masked(CLKGATE_CON9, 1 << 10 | 1 << 11, 0);
+}

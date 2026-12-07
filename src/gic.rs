@@ -63,6 +63,7 @@ const WAKER_CHILDREN_ASLEEP: u32 = 1 << 2;
 /// The priority every interrupt gets: all equal, none preempts another.
 const PRIORITY: u8 = 0x80;
 /// The first INTID that is not an interrupt: 1020-1023 are special.
+#[cfg(feature = "rt")]
 const SPECIAL: u32 = 1020;
 
 /// The handler the FIQ vector calls, as a `fn(u32)` address; 0 for none.

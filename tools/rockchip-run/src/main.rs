@@ -13,7 +13,7 @@
 //! linked at the start of DRAM (`link-dram.x`) goes after Rockchip's DDR init
 //! blob, which the boot ROM runs first to set up DRAM: from `--ddr`, else
 //! `ROCKCHIP_DDR_BLOB`, else `rkbin/rk3566_ddr_1056MHz_v1.26.bin`, where
-//! `scripts/fetch-ddr-blob.sh` puts it.
+//! `scripts/fetch-rkbin.sh` puts it.
 //!
 //! The board must be in MaskROM mode: with no SD card in the Radxa ZERO 3W
 //! (which has no eMMC) the boot ROM finds nothing to boot and goes there. The
@@ -291,7 +291,7 @@ fn set_up_dram(rom: &mut maskrom::MaskRom, ddr: Option<String>) -> Result<()> {
         .or_else(|| env::var("ROCKCHIP_DDR_BLOB").ok())
         .unwrap_or_else(|| DEFAULT_DDR_BLOB.into());
     let blob = std::fs::read(&path)
-        .map_err(|e| format!("DDR blob {path}: {e} (scripts/fetch-ddr-blob.sh downloads it)"))?;
+        .map_err(|e| format!("DDR blob {path}: {e} (scripts/fetch-rkbin.sh downloads it)"))?;
     let start = Instant::now();
     if !rom.upload(maskrom::CODE_SRAM, &blob)? {
         return Err(format!(

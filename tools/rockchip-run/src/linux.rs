@@ -176,7 +176,7 @@ fn bl31(path: &Path) -> Result<Vec<Entry>> {
     use object::read::elf::{ElfFile64, ProgramHeader};
     let data = std::fs::read(path).map_err(|e| {
         format!(
-            "BL31 {}: {e} (scripts/fetch-ddr-blob.sh downloads it)",
+            "BL31 {}: {e} (scripts/fetch-rkbin.sh downloads it)",
             path.display()
         )
     })?;

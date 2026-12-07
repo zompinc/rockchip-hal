@@ -21,7 +21,7 @@ Each step says what a failure points at. Results of the first run (2026-12-05) a
 
 Start each run from a fresh boot ROM (hibernate the PC with `scripts/cycle-run.sh`, see [bench.md](bench.md); replugging does not work, see the 2026-12-06 results), since the reset back into MaskROM does not work yet. With a second USB serial port present, name the console's: `ROCKCHIP_PORT=COM3`.
 
-1. `sh scripts/fetch-ddr-blob.sh`, once.
+1. `sh scripts/fetch-rkbin.sh`, once.
 1. `cargo run --release --bin dram-hello -- --until "dram:"` prints `DRAM set up by ...`, then the hello line with `running at 0x...` (a low address), `OS_REG2`/`3`, and `dram: N words ... read back`.
    - The runner reports that the blob did not return: the blob or the 0x471 path; it returned on 2026-12-05.
    - The program sent but nothing printed: the boot ROM may not load 0x472 code at address 0 (`link-dram.x`), as U-Boot's SPL for the RK3568 is linked.
@@ -73,3 +73,9 @@ Start each run from a fresh boot ROM (hibernate the PC with `scripts/cycle-run.s
 - `dram-rng` (2026-12-07): the TRNG at `0xfe388000` (clocks ungated in `CLKGATE_CON8`/`9`, reset left alone) answers. 256 outputs of 256 bits at Linux's 1000 samples a bit: 1.7 ms each, 50.60% ones (3 standard deviations from half), no repeats, worst bit position 27 of 128 off, byte chi-square 306 against 255 +/- 23 for uniform bytes: usable, mildly biased, as Linux's "unacceptably low quality" for the RK3566 suggests. At 100 samples a bit: 0.18 ms each, chi-square 18145, with visible runs of `00` and `ff`. `dram-wifi-ap` hashes a 1000-sample output with the timer for each nonce and the group key.
 - `dram-wifi-scan` with `mmu::enable(true)` (2026-12-06): the AIC8800 boot to the started Wi-Fi firmware takes 386 ms instead of 922 ms (the firmware upload over SDIO is CPU-bound); RF calibration still takes about 1 s, inside the radio. The scan works as before.
 - `dram-bt-host` with the caches on (2026-12-06, through `scripts/cycle-run.sh`): the module boots in 383 ms and the host is discoverable 0.97 s after start, as before otherwise; `cycle-run.sh` removed its disrupt file afterwards.
+- `rockchip-run --linux` with `dram-linux-boot` (2026-12-07, through `scripts/cycle-run.sh`; ramroot's `radxa-zero3` build of Radxa's rsdk b1, kernel 6.1.84-10-rk2410-nocsf; BL31 `rk3568_bl31_v1.46.elf`): 28.9 MB goes over in 3.6 s; the stub moves it in 29 ms, inflates the 35 MB kernel in 1.9 s (CRC-32 checked) and enters BL31. `RAMROOT ready: radxa-zero3, Linux 6.1.84-10-rk2410-nocsf, CPUs 0-3` and a bash shell on `ttyFIQ0` at 115,200 baud 28 s after the upload starts; 997 MB of memory. `iw dev wlan0 scan` finds 17 networks. ramroot's init attaches Bluetooth (`hciattach` prints `Device setup complete`) but leaves `hci0` down; `hciconfig hci0 up` makes it UP RUNNING, `CC:C8:37:3C:9E:13`. Found on the way:
+  - BL31 hangs before its first output when `x1` holds the kernel's DTB; with `x1` 0 it enters the next stage at EL2 with the DTB's address in `x0`. U-Boot passes its own DTB there.
+  - One of BL31's segments loads at its physical address `0x5a000` and runs at `0xfdcd0000` (the PMU SRAM, BL31 copies it); loading it at the virtual address leaves a hole in BL31, which then hangs.
+  - Rockchip's BL31 takes the version 1 `bl31_params` (as U-Boot's SPL passes it), and prints at 1,500,000 baud whatever the DTB says.
+  - `/memory` from 0 made the SCMI shared memory at `0x10f000` ordinary RAM, and `arm-scmi` failed to map it; from `0x200000`, as Rockchip's U-Boot gives it, SCMI probes.
+  - Linux's 8250 early console on UART2 prints garbage at 115,200 (with the 24 MHz clock given), until the FIQ console starts; `rockchip-run` adds none.

@@ -18,6 +18,7 @@ Bare-metal Rust drivers for the Rockchip RK3566 (4 x Cortex-A55) on the Radxa ZE
 | Wi-Fi (AIC8800D80)                              | Scans; access point, open or WPA2, a phone joins and pings  |
 | Bluetooth (AIC8800D80)                          | Classic host stack; a phone pairs (`dram-bt-host`)          |
 | USB device (DWC3)                               | Not started                                                 |
+| Linux from RAM (`rockchip-run --linux`)         | Boots ramroot's Radxa kernel to a shell; Wi-Fi scans        |
 
 Programs run in the 64 KiB system SRAM (up to 52 KiB of program, `link.x`), loaded by the boot ROM in place of Rockchip's DDR init blob, or in DRAM (`link-dram.x`, programs named `dram-*`), loaded after the blob has set DRAM up. Either way they start in AArch64 on core 0 at EL3 with the MMU off.
 
@@ -58,7 +59,7 @@ cargo run --release --bin hello -- --until "tick 3"
 Programs that run in DRAM need Rockchip's DDR init blob, which the runner sends first. It is closed source under the rkbin license (use and redistribution allowed, disassembly not), so it is not in this repository; fetch it once into `rkbin/`, pinned and hash-checked:
 
 ```sh
-sh scripts/fetch-ddr-blob.sh
+sh scripts/fetch-rkbin.sh
 cargo run --release --bin dram-hello -- --until "dram:"
 ```
 
@@ -74,6 +75,18 @@ AP_PASSPHRASE=<8-63 characters> cargo run --release --features aic-firmware,wpa 
 ```
 
 With `AP_PASSPHRASE` set at build time the network is WPA2-Personal (CCMP), and the board runs the four-way handshake (`wpa` feature); without it, the network is open. The handshake's nonces and group key are hashed from the SoC's random number generator and the timer. That generator is measurably biased on the RK3566 (mainline Linux leaves it disabled), so treat the network as a test network.
+
+### Linux from RAM
+
+`rockchip-run --linux` boots Linux over MaskROM, with nothing on the SD card: the kernel, device tree and initramfs that [ramroot](https://github.com/zompinc/ramroot) makes from Radxa's Debian image (rsdk b1). It sends `dram-linux-boot` with them and Rockchip's BL31 (Arm Trusted Firmware, fetched by `scripts/fetch-rkbin.sh`) appended; `dram-linux-boot` puts each in place and enters BL31, which enters the kernel at EL2. There is no U-Boot, so `rockchip-run` makes the device tree changes U-Boot would: `/memory`, `/chosen` (command line and initramfs), and the console rate.
+
+```sh
+cargo install --git https://github.com/zompinc/ramroot
+ramroot build --board radxa-zero3 <rsdk b1 .img> <dir>
+cargo run --release --bin dram-linux-boot -- --linux <dir> --until "RAMROOT ready" --timeout 120
+```
+
+The console is Rockchip's FIQ debugger on UART2 (`ttyFIQ0`), at 115,200 baud: Radxa's 1,500,000 is past many USB serial adapters, so `rockchip-run` changes it in the command line and the device tree. BL31 still prints its own few lines at 1,500,000. `--input FILE --input-after TEXT` types the file's lines into the console once a line contains `TEXT`, for commands to the shell. The layout in DRAM is in `tools/rockchip-run/src/linux.rs`.
 
 The library is the crate at the root; the programs are the `rockchip-hal-firmware` package in `firmware/`, which stamps their version from git (`version.json`) and prints it at boot.
 

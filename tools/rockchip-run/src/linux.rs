@@ -46,16 +46,20 @@ const DRAM_SIZE: u64 = 0x4000_0000;
 const COPY: u32 = 1;
 const INFLATE: u32 = 2;
 
-/// TF-A's parameter types (`include/export/common/param_header_exp.h`), the
-/// image id it enters next (`BL33_IMAGE_ID`), and `SPSR_EL3` for `EL2h` with
-/// interrupts masked.
+/// TF-A's parameter types and versions
+/// (`include/export/common/param_header_exp.h`), and `SPSR_EL3` for `EL2h`
+/// with interrupts masked. Rockchip's BL31 takes the version 1 list, which
+/// U-Boot's SPL passes it (`bl2_plat_get_bl31_params_default`).
 const PARAM_EP: u8 = 1;
 const PARAM_IMAGE_BINARY: u8 = 2;
-const PARAM_BL_PARAMS: u8 = 5;
-const VERSION_2: u8 = 2;
+const PARAM_BL31: u8 = 3;
+const VERSION_1: u8 = 1;
+const EP_SECURE: u32 = 0;
 const EP_NON_SECURE: u32 = 1;
-const BL33_IMAGE_ID: u32 = 5;
 const SPSR_EL2H_MASKED: u32 = 0x3C9;
+/// Where BL33's entry point information sits in the parameters; its pc is
+/// 8 bytes in. `dram-linux-boot`'s probe changes that pc.
+pub const BL33_EP: u64 = 0xE0;
 
 /// What the stub copies or inflates, from the payload to `dest`.
 struct Entry {
@@ -330,42 +334,50 @@ fn patch_dtb(
     Ok(fdt.to_bytes())
 }
 
-/// TF-A's `bl_params_t`, version 2, listing BL33 only, laid out for
-/// `PARAMS`: the list's header, one node, BL33's image and entry point.
+/// TF-A's `bl31_params_t`, version 1, laid out for `PARAMS`: the list,
+/// then BL31's image, BL32's entry point and image (none: its pc is 0), and
+/// BL33's entry point and image, which is the kernel.
 fn bl_params(kernel: u64, size: u64, dtb: u64) -> Vec<u8> {
-    const NODE: u64 = 0x10;
-    const IMAGE: u64 = 0x40;
-    const EP: u64 = 0x60;
-    let header = |ty: u8, version: u8, size: u16, attr: u32| {
-        let mut h = vec![ty, version];
+    const BL31_IMAGE: u64 = 0x40;
+    const BL32_EP: u64 = 0x60;
+    const BL32_IMAGE: u64 = 0xC0;
+    const BL33_IMAGE: u64 = 0x140;
+    const EP_SIZE: u16 = 88;
+    const IMAGE_SIZE: u16 = 24;
+    let header = |ty: u8, size: u16, attr: u32| {
+        let mut h = vec![ty, VERSION_1];
         h.extend_from_slice(&size.to_le_bytes());
         h.extend_from_slice(&attr.to_le_bytes());
         h
     };
-    let mut out = vec![0u8; 0x100];
+    let mut out = vec![0u8; 0x200];
     let mut put = |at: u64, bytes: &[u8]| {
         let at = usize::try_from(at).expect("an offset in the parameters");
         out[at..at + bytes.len()].copy_from_slice(bytes);
     };
-    // bl_params_t: header, then the first node.
-    put(0, &header(PARAM_BL_PARAMS, VERSION_2, 16, 0));
-    put(8, &(PARAMS + NODE).to_le_bytes());
-    // bl_params_node_t: image id, then pointers to the image and entry
-    // point information and to the next node (none).
-    put(NODE, &BL33_IMAGE_ID.to_le_bytes());
-    put(NODE + 8, &(PARAMS + IMAGE).to_le_bytes());
-    put(NODE + 16, &(PARAMS + EP).to_le_bytes());
-    // image_info_t: header, base, size, maximum size.
-    put(IMAGE, &header(PARAM_IMAGE_BINARY, VERSION_2, 24, 0));
-    put(IMAGE + 8, &kernel.to_le_bytes());
+    // bl31_params_t: header, then pointers to BL31's image, BL32's entry
+    // point and image, BL33's entry point and image.
+    put(0, &header(PARAM_BL31, 48, 0));
+    for (i, at) in [BL31_IMAGE, BL32_EP, BL32_IMAGE, BL33_EP, BL33_IMAGE]
+        .into_iter()
+        .enumerate()
+    {
+        put(8 + 8 * i as u64, &(PARAMS + at).to_le_bytes());
+    }
+    for at in [BL31_IMAGE, BL32_IMAGE] {
+        put(at, &header(PARAM_IMAGE_BINARY, IMAGE_SIZE, 0));
+    }
+    // image_info_t: header, base, size.
+    put(BL33_IMAGE, &header(PARAM_IMAGE_BINARY, IMAGE_SIZE, 0));
+    put(BL33_IMAGE + 8, &kernel.to_le_bytes());
     let size = u32::try_from(size).expect("the kernel is under 4 GiB");
-    put(IMAGE + 16, &size.to_le_bytes());
-    put(IMAGE + 20, &size.to_le_bytes());
-    // entry_point_info_t: header, pc, spsr, then x0-x7 for the kernel.
-    put(EP, &header(PARAM_EP, VERSION_2, 88, EP_NON_SECURE));
-    put(EP + 8, &kernel.to_le_bytes());
-    put(EP + 16, &SPSR_EL2H_MASKED.to_le_bytes());
-    put(EP + 24, &dtb.to_le_bytes());
+    put(BL33_IMAGE + 16, &size.to_le_bytes());
+    // entry_point_info_t: header, pc, spsr, then x0-x7.
+    put(BL32_EP, &header(PARAM_EP, EP_SIZE, EP_SECURE));
+    put(BL33_EP, &header(PARAM_EP, EP_SIZE, EP_NON_SECURE));
+    put(BL33_EP + 8, &kernel.to_le_bytes());
+    put(BL33_EP + 16, &SPSR_EL2H_MASKED.to_le_bytes());
+    put(BL33_EP + 24, &dtb.to_le_bytes());
     out
 }
 
@@ -443,14 +455,18 @@ mod tests {
     #[test]
     fn lays_out_bl_params_as_tf_a_reads_them() {
         let p = bl_params(KERNEL, 0x100_0000, DTB);
-        let u64_at = |i: usize| u64::from_le_bytes(p[i..i + 8].try_into().unwrap());
-        assert_eq!(p[..2], [PARAM_BL_PARAMS, VERSION_2]);
-        assert_eq!(u64_at(8), PARAMS + 0x10);
-        assert_eq!(u32::from_le_bytes(p[0x10..0x14].try_into().unwrap()), 5);
-        assert_eq!(u64_at(0x28), 0, "one node");
-        assert_eq!(u64_at(0x60 + 8), KERNEL, "pc");
-        assert_eq!(u64_at(0x60 + 24), DTB, "x0");
-        assert_eq!(p[0x60 + 4..0x60 + 8], [1, 0, 0, 0], "non-secure");
+        let u64_at = |i: u64| {
+            let i = usize::try_from(i).unwrap();
+            u64::from_le_bytes(p[i..i + 8].try_into().unwrap())
+        };
+        assert_eq!(p[..2], [PARAM_BL31, VERSION_1]);
+        assert_eq!(u64_at(8 + 3 * 8), PARAMS + BL33_EP, "bl33_ep_info");
+        assert_eq!(u64_at(0x60 + 8), 0, "no BL32");
+        assert_eq!(p[usize::try_from(BL33_EP).unwrap()], PARAM_EP);
+        assert_eq!(u64_at(BL33_EP + 8), KERNEL, "pc");
+        assert_eq!(u64_at(BL33_EP + 16) & 0xFFFF_FFFF, 0x3C9, "spsr");
+        assert_eq!(u64_at(BL33_EP + 24), DTB, "x0");
+        assert_eq!(u64_at(BL33_EP) >> 32, 1, "non-secure");
     }
 
     #[test]

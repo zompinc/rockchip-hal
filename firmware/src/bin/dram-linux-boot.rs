@@ -77,6 +77,11 @@ fn main() -> ! {
     match unpack(&mut uart) {
         Ok((entry, args)) => {
             if option_env!("LINUX_BOOT_PROBE").is_some() {
+                writeln!(
+                    uart,
+                    "dram-linux-boot: BL31 enters the probe, not the kernel"
+                )
+                .ok();
                 probe_instead_of_kernel(args[0]);
             }
             writeln!(
@@ -250,8 +255,9 @@ fn crc32(data: &[u8]) -> u32 {
 /// build with `LINUX_BOOT_PROBE` set: whether BL31 hands over at all.
 #[allow(unsafe_code)]
 fn probe_instead_of_kernel(params: u64) {
-    // The entry point's pc, in the parameters rockchip-run laid out.
-    let pc = usize::try_from(params).unwrap_or(0) + 0x68;
+    // BL33's pc, in the parameters rockchip-run laid out (`BL33_EP` there,
+    // plus 8).
+    let pc = usize::try_from(params).unwrap_or(0) + 0xE8;
     // SAFETY: the parameters are DRAM this program wrote and nothing else
     // uses yet; cleaned again below.
     unsafe {

@@ -18,7 +18,7 @@ use miniz_oxide::inflate::{
 };
 use rockchip_hal::{
     mmu, timer,
-    uart::{CONSOLE_BAUD, Uart2},
+    uart::{CONSOLE_BAUD, UART2_BASE, Uart2},
 };
 
 rockchip_hal::entry!(main);
@@ -76,6 +76,9 @@ fn main() -> ! {
     .ok();
     match unpack(&mut uart) {
         Ok((entry, args)) => {
+            if option_env!("LINUX_BOOT_PROBE").is_some() {
+                probe_instead_of_kernel(args[0]);
+            }
             writeln!(
                 uart,
                 "dram-linux-boot: entering BL31 at {entry:#x}, x0 {:#x}",
@@ -241,6 +244,95 @@ fn crc32(data: &[u8]) -> u32 {
     !data.iter().fold(!0u32, |c, &b| {
         TABLE[((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8)
     })
+}
+
+/// Points BL31's next stage at [`bl33_probe`] instead of the kernel, for a
+/// build with `LINUX_BOOT_PROBE` set: whether BL31 hands over at all.
+#[allow(unsafe_code)]
+fn probe_instead_of_kernel(params: u64) {
+    // The entry point's pc, in the parameters rockchip-run laid out.
+    let pc = usize::try_from(params).unwrap_or(0) + 0x68;
+    // SAFETY: the parameters are DRAM this program wrote and nothing else
+    // uses yet; cleaned again below.
+    unsafe {
+        core::ptr::write_volatile(
+            pc as *mut u64,
+            bl33_probe as unsafe extern "C" fn() as usize as u64,
+        );
+    }
+    mmu::clean_to_poc(pc, 8);
+}
+
+// BL31 enters here, at EL2 with the MMU off and no stack, with the DTB's
+// address in x0: set a stack below this program's own, then report.
+#[allow(unsafe_code)]
+mod probe_entry {
+    core::arch::global_asm!(
+        ".global bl33_probe",
+        "bl33_probe:",
+        "mov x19, x0",
+        "ldr x1, =0x03E00000",
+        "mov sp, x1",
+        "mov x0, x19",
+        "b bl33_report",
+    );
+}
+
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn bl33_probe();
+}
+
+/// Prints, a byte at a time with no formatting (the MMU is off, so every
+/// access is to Device memory), the level BL31 entered at, `x0`, and the
+/// divisor BL31 left in UART2, then stops.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+extern "C" fn bl33_report(x0: u64) -> ! {
+    const LCR: usize = UART2_BASE + 0x0C;
+    let read = |at: usize| {
+        // SAFETY: a UART2 register.
+        unsafe { core::ptr::read_volatile(at as *const u32) }
+    };
+    let write = |at: usize, v: u32| {
+        // SAFETY: a UART2 register.
+        unsafe { core::ptr::write_volatile(at as *mut u32, v) }
+    };
+    let lcr = read(LCR);
+    write(LCR, lcr | 0x80);
+    let divisor = read(UART2_BASE) | read(UART2_BASE + 4) << 8;
+    write(LCR, lcr);
+    let el: u64;
+    // SAFETY: reads a system register.
+    #[allow(unsafe_code)]
+    unsafe {
+        core::arch::asm!("mrs {}, CurrentEL", out(reg) el, options(nomem, nostack));
+    };
+    let mut uart = Uart2::new(CONSOLE_BAUD);
+    for (label, value) in [
+        (
+            "
+bl33-probe: EL ",
+            el >> 2,
+        ),
+        (" x0 ", x0),
+        (" divisor ", u64::from(divisor)),
+    ] {
+        for &b in label.as_bytes() {
+            uart.write_byte(b);
+        }
+        for shift in (0..16).rev() {
+            let nibble = (value >> (4 * shift)) & 0xF;
+            uart.write_byte(b"0123456789abcdef"[usize::try_from(nibble).unwrap_or(0)]);
+        }
+    }
+    for &b in b"
+bl33-probe: done
+"
+    {
+        uart.write_byte(b);
+    }
+    halt()
 }
 
 fn halt() -> ! {

@@ -186,6 +186,8 @@ pub fn clean_to_poc(start: usize, len: usize) {
 /// `entry` must be code that expects the MMU and caches off, and everything
 /// it reads must have been cleaned with [`clean_to_poc`]. Nothing after the
 /// MMU is off touches the stack, whose cached lines are not written back.
+// Explicit registers, which rustc checks on every target: the board only.
+#[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
 pub unsafe fn leave(entry: usize, args: [u64; 4]) -> ! {
     // SAFETY: the caller's contract. The code runs from DRAM or the SRAM,

@@ -1,22 +1,28 @@
 //! The host port (the ZERO 3W's second USB-C port) as a USB 2 host, through
 //! ferrix's xHCI driver ([`rockchip_hal::usb_host`]): starts the controller,
-//! watches its root ports for 60 s, and enumerates whatever is plugged in:
-//! its device descriptor, then the Android Open Accessory `GET_PROTOCOL`
-//! request, which an Android device answers with the AOA version it speaks.
+//! watches its root ports for 120 s, and enumerates whatever is plugged in.
+//! An Android device it asks to become an Android Open Accessory peer
+//! ([`rockchip_hal::aoa`]); when the device comes back in accessory mode, it
+//! writes a greeting to its bulk OUT endpoint and prints what the app on the
+//! other end writes back for 10 s.
 
 #![no_std]
 #![no_main]
 
 use core::fmt::Write;
 use rockchip_hal::{
+    aoa::{self, Identity},
     loader, mmu, timer,
     uart::{CONSOLE_BAUD, Uart2},
     usb_host::{
         self, Timer, Uncached, Xhci,
         ferrix_usb_host::{
             Parts,
-            host::{Data, Error, Host, Place, RootReset},
-            usb::{DEVICE, DeviceDescriptor, Setup, Speed, is_control_packet},
+            host::{Data, Endpoint, Error, Host, Place, RootReset, Target},
+            usb::{
+                CONFIGURATION, Configuration, DEVICE, DeviceDescriptor, Setup, Speed,
+                is_control_packet,
+            },
             xhci::{Controller, area_bytes},
         },
     },
@@ -25,17 +31,31 @@ use rockchip_hal::{
 rockchip_hal::entry!(main);
 
 /// How long to watch the ports.
-const WATCH_US: u64 = 60_000_000;
+const WATCH_US: u64 = 120_000_000;
 /// The address the device gets.
 const ADDRESS: u8 = 1;
-/// AOA's `GET_PROTOCOL`: vendor, device to host, two bytes of version.
-const AOA_GET_PROTOCOL: Setup = Setup {
-    request_type: 0xC0,
-    request: 51,
-    value: 0,
-    index: 0,
-    length: 2,
+/// How many one-second reads the accessory gets to answer.
+const READS: u32 = 10;
+/// What the board says it is.
+const IDENTITY: Identity<'static> = Identity {
+    manufacturer: "Zomp",
+    model: "rockchip-hal",
+    description: "rockchip-hal on a Radxa ZERO 3W",
+    version: env!("FIRMWARE_VERSION"),
+    uri: "https://github.com/zompinc/rockchip-hal",
+    serial: "0",
 };
+
+/// A ferrix setup packet for an AOA request with `length` bytes of data.
+fn setup(r: aoa::Request, length: usize) -> Setup {
+    Setup {
+        request_type: r.request_type,
+        request: r.request,
+        value: r.value,
+        index: r.index,
+        length: u16::try_from(length).unwrap_or(u16::MAX),
+    }
+}
 
 fn main() -> ! {
     timer::init();
@@ -145,27 +165,133 @@ fn enumerate<H: Host>(hc: &mut H, uart: &mut Uart2, port: u32, speed: Speed) -> 
         &Setup::get_descriptor(DEVICE, 0, 0, 18),
         Data::In(&mut bytes),
     )?;
-    match DeviceDescriptor::parse(&bytes[..got]) {
-        Some(d) => writeln!(
+    let Some(d) = DeviceDescriptor::parse(&bytes[..got]) else {
+        writeln!(
             uart,
-            "usb-host: port {port}: {speed:?} device {:04x}:{:04x}, class {:#04x}, control packets {}",
-            d.vendor, d.product, d.class, d.max_packet
-        ),
-        None => writeln!(uart, "usb-host: port {port}: descriptor {:02x?}", &bytes[..got]),
-    }
+            "usb-host: port {port}: descriptor {:02x?}",
+            &bytes[..got]
+        )
+        .ok();
+        hc.release(&target);
+        return Ok(());
+    };
+    writeln!(
+        uart,
+        "usb-host: port {port}: {speed:?} device {:04x}:{:04x}, class {:#04x}, control packets {}",
+        d.vendor, d.product, d.class, d.max_packet
+    )
     .ok();
-    let mut version = [0u8; 2];
-    match hc.control(&target, &AOA_GET_PROTOCOL, Data::In(&mut version)) {
-        Ok(2) => writeln!(
-            uart,
-            "usb-host: port {port}: AOA version {}",
-            u16::from_le_bytes(version)
-        ),
-        Ok(n) => writeln!(uart, "usb-host: port {port}: AOA answered {n} bytes"),
-        Err(e) => writeln!(uart, "usb-host: port {port}: no AOA: {e:?}"),
-    }
-    .ok();
+    let result = if aoa::is_accessory(d.vendor, d.product) {
+        accessory(hc, uart, &target)
+    } else {
+        ask_for_accessory_mode(hc, uart, &target)
+    };
     hc.release(&target);
+    result
+}
+
+/// Asks the device which AOA version it speaks; if any, sends the identity
+/// and starts accessory mode, after which it leaves the bus and comes back.
+fn ask_for_accessory_mode<H: Host>(
+    hc: &mut H,
+    uart: &mut Uart2,
+    target: &Target,
+) -> Result<(), Error> {
+    let mut version = [0u8; 2];
+    match hc.control(target, &setup(aoa::GET_PROTOCOL, 2), Data::In(&mut version)) {
+        Ok(2) if u16::from_le_bytes(version) >= 1 => {}
+        Ok(n) => {
+            writeln!(uart, "usb-host: no AOA: answered {n} bytes {version:02x?}").ok();
+            return Ok(());
+        }
+        Err(e) => {
+            writeln!(uart, "usb-host: no AOA: {e:?}").ok();
+            return Ok(());
+        }
+    }
+    writeln!(
+        uart,
+        "usb-host: AOA version {}",
+        u16::from_le_bytes(version)
+    )
+    .ok();
+    let mut buffer = [0u8; 128];
+    for (index, text) in IDENTITY.strings() {
+        let (request, n) = aoa::send_string(index, text, &mut buffer).ok_or(Error::TooLong)?;
+        hc.control(target, &setup(request, n), Data::Out(&buffer[..n]))?;
+    }
+    hc.control(target, &setup(aoa::START, 0), Data::None)?;
+    writeln!(
+        uart,
+        "usb-host: accessory mode started; the device comes back as one"
+    )
+    .ok();
+    Ok(())
+}
+
+/// Talks to a device in accessory mode: configures it, writes a greeting to
+/// its bulk OUT endpoint and prints what comes back.
+fn accessory<H: Host>(hc: &mut H, uart: &mut Uart2, target: &Target) -> Result<(), Error> {
+    let mut bytes = [0u8; 256];
+    let got = hc.control(
+        target,
+        &Setup::get_descriptor(CONFIGURATION, 0, 0, 9),
+        Data::In(&mut bytes[..9]),
+    )?;
+    let total = Configuration::total_length(&bytes[..got])
+        .map_or(9, usize::from)
+        .min(bytes.len());
+    let got = hc.control(
+        target,
+        &Setup::get_descriptor(CONFIGURATION, 0, 0, u16::try_from(total).unwrap_or(9)),
+        Data::In(&mut bytes[..total]),
+    )?;
+    let configuration = Configuration::parse(&bytes[..got]).ok_or(Error::Unsupported)?;
+    let Some((inward, outward)) = configuration
+        .interfaces()
+        .iter()
+        .find_map(|i| Some((i.bulk_in?, i.bulk_out?)))
+    else {
+        writeln!(uart, "usb-host: accessory: no bulk pair").ok();
+        return Ok(());
+    };
+    hc.control(
+        target,
+        &Setup::set_configuration(configuration.value),
+        Data::None,
+    )?;
+    let endpoint = |(number, max_packet): (u8, u16)| Endpoint {
+        number,
+        max_packet,
+        interval: 0,
+    };
+    let pair = hc.open_bulk(target, &endpoint(inward), &endpoint(outward))?;
+    writeln!(
+        uart,
+        "usb-host: accessory: bulk IN {:#04x}, OUT {:#04x}, {} byte packets",
+        inward.0 | 0x80,
+        outward.0,
+        inward.1
+    )
+    .ok();
+    let sent = hc.bulk(pair, Data::Out(b"hello from rockchip-hal\n"));
+    writeln!(uart, "usb-host: accessory: sent {sent:?}").ok();
+    let mut buffer = [0u8; 512];
+    for _ in 0..READS {
+        match hc.bulk(pair, Data::In(&mut buffer)) {
+            Ok(n) => {
+                let text = core::str::from_utf8(&buffer[..n]).unwrap_or("(not UTF-8)");
+                writeln!(uart, "usb-host: accessory: got {n} bytes: {text}").ok();
+            }
+            Err(Error::Timeout) => {}
+            Err(e) => {
+                writeln!(uart, "usb-host: accessory: read failed: {e:?}").ok();
+                break;
+            }
+        }
+    }
+    hc.close_bulk(pair);
+    writeln!(uart, "usb-host: accessory: done").ok();
     Ok(())
 }
 

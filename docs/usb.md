@@ -36,3 +36,17 @@ cargo run --release --features usb --bin dram-usb-serial -- --until "usb-serial:
 The PC sees `1209:0010` ("rockchip-hal console", made by "Zomp"): a composite device whose one function is a CDC-ACM serial port, which Windows binds to its own `usbser` driver. `1209:0010` is one of [pid.codes](https://pid.codes)' test IDs, free for any project to use while it develops; a product would need an ID of its own. The function is `usb::serial::SerialPort`, adapted from ferrix's, whose chapter 9 handling it reuses. The program echoes what the port receives for two minutes, then stops the controller. Windows lists the port as "USB Serial Device (COMn)"; the board's console stays on UART2.
 
 After a run of `dram-usb-serial`, the next hibernate once left the boot ROM unable to run code, as after a Linux boot; the second brought it back (once, 2026-12-07).
+
+## The host port and Android Open Accessory
+
+The ZERO 3W's second USB-C port belongs to a second DWC3, `usbhost` at `0xfd000000`, which Linux runs in host mode over USB2 PHY 0's host port and, for USB 3, combo PHY 0. The boot ROM leaves it powered (the pipe domain), clocked (`CRU_CLKGATE_CON10`) and out of reset, but in device mode (`GCTL` `0x30c12004`), with its USB 3 port on (`PIPE_GRF + 0x144` `0x1100`). The PHY's host port is already as Linux sets it (`USB2PHY_GRF + 0x04` `0x1d2`, suspend controlled by the controller). `usb-host-regs` prints all this, reading the controller only once its power, clocks and reset allow it.
+
+`usb_host::power_up` turns the USB 3 port off (`0x0181`, as Linux does on the OTG controller) and resets the core into host mode; the xHCI driver is ferrix's (`ferrix-usb-host`, MIT, the same pinned commit as the device driver), with one USB 2 root port. It does no cache maintenance, so its memory (416 KiB here) is the 2 MiB of DRAM below the resident loader that `mmu::enable` maps uncached (`dram::UNCACHED`).
+
+`dram-usb-host` watches the port for two minutes. Whatever is plugged in, it enumerates; an Android device it asks for Android Open Accessory mode (`aoa`): `GET_PROTOCOL`, the identity strings (made by "Zomp", model "rockchip-hal"), then `START`. The device then comes back as `18d1:2d00` or `2d01`, and the program writes a greeting to its bulk OUT endpoint and prints what comes back for 10 s. With no app on the device that takes the accessory, Android offers the repository's URL instead, and nothing answers.
+
+```sh
+cargo run --release --features usb --bin dram-usb-host -- --until "usb-host: done|usb-host: failed" --timeout 150
+```
+
+The board runs from the PC's USB port. The device tree names no switchable regulator for the host port, so its VBUS is likely the same 5 V, and a phone that charges from it would add its draw to the PC port's; not measured.

@@ -260,20 +260,45 @@ fn crc32(data: &[u8]) -> u32 {
     })
 }
 
+/// Where the probe runs from: a copy of this program, as BL31 may make the
+/// bottom of DRAM, where it lives and so does this program, secure-only.
+const PROBE_COPY: usize = 0x0900_0000;
+
 /// Points BL31's next stage at [`bl33_probe`] instead of the kernel, for a
-/// build with `LINUX_BOOT_PROBE` set: whether BL31 hands over at all.
+/// build with `LINUX_BOOT_PROBE` set: whether BL31 hands over at all. The
+/// probe runs from a copy of this program at [`PROBE_COPY`]; its code is
+/// position-independent apart from constants, so a page-aligned copy runs.
 #[allow(unsafe_code)]
 fn probe_instead_of_kernel(params: u64) {
+    let end = core::ptr::addr_of!(__bss_end) as usize;
+    // SAFETY: copies this program's image, from address 0, to DRAM below
+    // the DTB that nothing uses. In assembly, because a Rust copy from
+    // address 0 would be a null-pointer copy. `end` is 16-byte aligned
+    // (`link-dram.x`).
+    unsafe {
+        core::arch::asm!(
+            "2:",
+            "ldp {a}, {b}, [{src}], #16",
+            "stp {a}, {b}, [{dst}], #16",
+            "subs {n}, {n}, #16",
+            "b.hi 2b",
+            src = inout(reg) 0usize => _,
+            dst = inout(reg) PROBE_COPY => _,
+            n = inout(reg) end => _,
+            a = out(reg) _,
+            b = out(reg) _,
+            options(nostack),
+        );
+    }
+    mmu::clean_to_poc(PROBE_COPY, end);
     // BL33's pc, in the parameters rockchip-run laid out (`BL33_EP` there,
     // plus 8).
     let pc = usize::try_from(params).unwrap_or(0) + 0xE8;
+    let probe = PROBE_COPY + bl33_probe as unsafe extern "C" fn() as usize;
     // SAFETY: the parameters are DRAM this program wrote and nothing else
     // uses yet; cleaned again below.
     unsafe {
-        core::ptr::write_volatile(
-            pc as *mut u64,
-            bl33_probe as unsafe extern "C" fn() as usize as u64,
-        );
+        core::ptr::write_volatile(pc as *mut u64, probe as u64);
     }
     mmu::clean_to_poc(pc, 8);
 }

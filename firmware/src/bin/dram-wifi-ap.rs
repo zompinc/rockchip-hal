@@ -23,6 +23,7 @@ use rockchip_hal::{
     },
     gpio::Pin,
     grf, mmu, net,
+    rng::Trng,
     sdio::Card,
     sdmmc::Host,
     timer,
@@ -552,14 +553,19 @@ impl Seen {
     }
 }
 
-/// `N` bytes for a nonce or key, mixed from the timer and `label`.
+/// `N` bytes for a nonce or key: 256 bits from the TRNG and the timer's
+/// count, mixed with `label` through PBKDF2-HMAC-SHA1.
 ///
-/// Not secure: the timer's count when a phone associates is hard to guess
-/// to the microsecond, but it is no substitute for the SoC's hardware
-/// random number generator, which this crate does not drive yet.
+/// The RK3566's TRNG is biased (see `docs/manual-tests.md`), so its output
+/// only seeds the hash; if it fails, the timer alone does, which is not
+/// secure.
 fn random<const N: usize>(label: &[u8]) -> [u8; N] {
-    let t = timer::now_us().to_le_bytes();
-    let mixed = wpa::pmk(&t, label);
+    let mut seed = [0; 40];
+    seed[..8].copy_from_slice(&timer::now_us().to_le_bytes());
+    if let Ok(bits) = Trng::new().generate() {
+        seed[8..].copy_from_slice(&bits);
+    }
+    let mixed = wpa::pmk(&seed, label);
     let mut out = [0; N];
     for (i, b) in out.iter_mut().enumerate() {
         *b = mixed[i % 32] ^ u8::try_from(i / 32).unwrap_or(0);

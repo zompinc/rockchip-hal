@@ -62,6 +62,11 @@ pub mod id {
     pub const ME_CONFIG_REQ: u16 = 0x1400;
     /// The channels to use (`me_chan_config_req`).
     pub const ME_CHAN_CONFIG_REQ: u16 = 0x1402;
+    /// Open or close a station's port for data (`me_set_control_port_req`).
+    pub const ME_SET_CONTROL_PORT_REQ: u16 = 0x1404;
+    /// Tell the firmware about a station that associated with an access
+    /// point (`me_sta_add_req`); the confirm carries its index and status.
+    pub const ME_STA_ADD_REQ: u16 = 0x1407;
     /// Start an access point (`apm_start_req`); the confirm carries status,
     /// interface, channel context and broadcast station indices.
     pub const APM_START_REQ: u16 = 0x1C00;
@@ -326,6 +331,53 @@ pub fn assoc_response(request: &[u8], bssid: [u8; 6], aid: u16) -> Option<[u8; 4
     Some(f)
 }
 
+/// The rates in association request `request` (Supported Rates, then
+/// Extended Supported Rates), up to 12, in `ME_STA_ADD_REQ`'s rate set
+/// form: the count, then the rates.
+#[must_use]
+pub fn assoc_rates(request: &[u8]) -> [u8; 13] {
+    let mut set = [0; 13];
+    let mut n = 0;
+    // Capabilities and listen interval come before the elements.
+    let mut ies = request.get(28..).unwrap_or(&[]);
+    while let [id, len, rest @ ..] = ies {
+        let len = usize::from(*len);
+        let Some(body) = rest.get(..len) else { break };
+        if *id == 1 || *id == 50 {
+            for &rate in body {
+                if n < 12 {
+                    set[1 + n] = rate;
+                    n += 1;
+                }
+            }
+        }
+        ies = &rest[len..];
+    }
+    set[0] = u8::try_from(n).unwrap_or(12);
+    set
+}
+
+/// `ME_STA_ADD_REQ` for a station `mac` with association id `aid` on
+/// interface `vif`, legacy rates only (`rates` from [`assoc_rates`]): no
+/// HT, VHT or HE capabilities and no quality of service, as the beacon offers none.
+/// Offsets: MAC 0, rates 6, HT 20, VHT 52, HE 64, flags 120, id 124,
+/// U-APSD 126, max service period 127, opmode 128, interface 129, TDLS 130.
+#[must_use]
+pub fn sta_add(mac: &[u8], rates: &[u8; 13], aid: u16, vif: u8) -> [u8; 136] {
+    let mut p = [0; 136];
+    p[..6].copy_from_slice(&mac[..6]);
+    p[6..19].copy_from_slice(rates);
+    p[124..126].copy_from_slice(&aid.to_le_bytes());
+    p[129] = vif;
+    p
+}
+
+/// `ME_SET_CONTROL_PORT_REQ`: opens station `sta`'s port for data.
+#[must_use]
+pub const fn open_control_port(sta: u8) -> [u8; 2] {
+    [sta, 1]
+}
+
 /// `APM_SET_BEACON_IE_REQ` for interface `vif`.
 #[must_use]
 pub fn set_beacon(vif: u8, beacon: &Beacon) -> [u8; 516] {
@@ -548,6 +600,19 @@ mod tests {
         assert_eq!(r[0], 0x10);
         assert_eq!(r[4..10], sta);
         assert_eq!(r[24..32], [0x21, 0, 0, 0, 1, 0xC0, 1, 8]);
+    }
+
+    #[test]
+    fn assoc_rates_join_both_rate_elements() {
+        let mut req = [0; 28].to_vec();
+        req.extend_from_slice(&[0, 2, b'a', b'b']);
+        req.extend_from_slice(&[1, 4, 0x82, 0x84, 0x8B, 0x96]);
+        req.extend_from_slice(&[50, 2, 0x0C, 0x12]);
+        let r = assoc_rates(&req);
+        assert_eq!(r[..7], [6, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12]);
+        let p = sta_add(&[1, 2, 3, 4, 5, 6], &r, 1, 0);
+        assert_eq!(p[..8], [1, 2, 3, 4, 5, 6, 6, 0x82]);
+        assert_eq!(p[124..130], [1, 0, 0, 0, 0, 0]);
     }
 
     #[test]

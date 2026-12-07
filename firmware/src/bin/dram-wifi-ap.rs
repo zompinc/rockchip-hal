@@ -2,8 +2,8 @@
 //! starts an open access point, `rockchip-hal` on channel 11, the way Linux's
 //! `aic8800_fdrv` starts one for hostapd. Then it listens for two minutes,
 //! answering authentication and association requests as hostapd would for
-//! an open network and printing what comes next. The firmware does not
-//! know the station yet, so a phone associates but cannot send data. Ends with `wifi-ap: ...`.
+//! an open network and printing what comes next: the station is added to the
+//! firmware and its port opened, so data frames from it come up. Ends with `wifi-ap: ...`.
 //!
 //! Needs the firmware files: `sh scripts/fetch-aic-firmware.sh`, then
 //! `cargo run --release --features aic-firmware --bin dram-wifi-ap`.
@@ -197,7 +197,7 @@ struct Seen {
 /// A request frame kept for its answer.
 #[derive(Clone, Copy)]
 struct Request {
-    bytes: [u8; 64],
+    bytes: [u8; 256],
     len: usize,
 }
 
@@ -211,10 +211,14 @@ impl Seen {
                     0x40 => (&mut self.probes, "probe request", false),
                     0xB0 => (&mut self.auths, "authentication", true),
                     0x00 => (&mut self.assocs, "association request", true),
-                    0x08 | 0x88 => (&mut self.data, "data", false),
+                    f if f & 0x0C == 0x08 => (&mut self.data, "data", false),
                     _ => (&mut self.other_frames, "frame", false),
                 };
                 *count += 1;
+                if fc & 0x0C == 0x08 && *count <= 3 {
+                    let n = frame.len().min(48);
+                    writeln!(uart, "  data bytes: {:02x?}", &frame[..n]).ok();
+                }
                 if *count <= 6 {
                     writeln!(
                         uart,
@@ -224,8 +228,8 @@ impl Seen {
                     .ok();
                 }
                 if answer {
-                    let len = frame.len().min(64);
-                    let mut bytes = [0; 64];
+                    let len = frame.len().min(256);
+                    let mut bytes = [0; 256];
                     bytes[..len].copy_from_slice(&frame[..len]);
                     if let Some(slot) = self.pending.iter_mut().find(|p| p.is_none()) {
                         *slot = Some(Request { bytes, len });
@@ -260,8 +264,34 @@ impl Seen {
                 aic.send_frame(vif, 0xFF, &f)?;
                 "authentication response"
             } else if let Some(f) = wifi::assoc_response(req, bssid, 1) {
-                aic.send_frame(vif, 0xFF, &f)?;
-                "association response"
+                // As hostapd: the station first, then the answer, then its
+                // port open (an open network has no handshake).
+                let from = wifi::frame_source(req).unwrap_or(&[0; 6]);
+                let rates = wifi::assoc_rates(req);
+                let cfm = aic.request(
+                    wifi::id::ME_STA_ADD_REQ,
+                    wifi::task::ME,
+                    &wifi::sta_add(from, &rates, 1, vif),
+                    wifi::cfm(wifi::id::ME_STA_ADD_REQ),
+                )?;
+                let (sta, status) = (
+                    cfm.first().copied().unwrap_or(0xFF),
+                    cfm.get(1).copied().unwrap_or(0xFF),
+                );
+                writeln!(
+                    uart,
+                    "  station added: index {sta}, status {status}, {} rates",
+                    rates[0]
+                )
+                .ok();
+                aic.send_frame(vif, sta, &f)?;
+                aic.request(
+                    wifi::id::ME_SET_CONTROL_PORT_REQ,
+                    wifi::task::ME,
+                    &wifi::open_control_port(sta),
+                    wifi::cfm(wifi::id::ME_SET_CONTROL_PORT_REQ),
+                )?;
+                "association response, port open"
             } else {
                 "nothing (not open-system)"
             };

@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! rockchip-run <elf> [--port PORT] [--until TEXT[|TEXT...]] [--timeout SECONDS]
-//!                    [--ddr BLOB]
+//!                    [--ddr BLOB] [--linux DIR [--bl31 ELF]]
 //! rockchip-run --version
 //! ```
 //!
@@ -23,11 +23,17 @@
 //! chip from software does not help: the boot ROM comes back on USB but runs
 //! nothing (`docs/manual-tests.md`).
 //!
+//! With `--linux`, the program must be `linux-boot`, which boots Linux from
+//! the files ramroot makes in `DIR`, with Rockchip's BL31 from `--bl31`, else
+//! `rkbin/rk3568_bl31_v1.46.elf` (see `linux.rs`).
+//!
 //! The console port comes from `--port`, else `ROCKCHIP_PORT`, else the only
 //! USB serial port present. Without `--until` the console runs until Ctrl-C;
 //! with it, the runner exits 0 on the first line containing one of the texts
 //! and 1 if `--timeout` (default 30 s) passes first.
 
+mod fdt;
+mod linux;
 mod maskrom;
 
 use object::{Object, ObjectSegment};
@@ -52,6 +58,8 @@ const DRAM_LOAD: u64 = 0;
 const DRAM_END: u64 = 0x0400_0000 - 0x10_0000;
 /// The DDR blob's default path, relative to the repository root.
 const DEFAULT_DDR_BLOB: &str = "rkbin/rk3566_ddr_1056MHz_v1.26.bin";
+/// BL31's default path, relative to the repository root.
+const DEFAULT_BL31: &str = "rkbin/rk3568_bl31_v1.46.elf";
 
 /// Where a program runs.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,6 +76,8 @@ struct Args {
     until: Vec<String>,
     timeout: Duration,
     ddr: Option<String>,
+    linux: Option<String>,
+    bl31: Option<String>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -77,6 +87,8 @@ fn parse_args() -> Result<Args> {
     let mut until = Vec::new();
     let mut timeout = Duration::from_secs(30);
     let mut ddr = None;
+    let mut linux = None;
+    let mut bl31 = None;
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
@@ -86,6 +98,8 @@ fn parse_args() -> Result<Args> {
             }
             "--port" => port = Some(value("--port")?),
             "--ddr" => ddr = Some(value("--ddr")?),
+            "--linux" => linux = Some(value("--linux")?),
+            "--bl31" => bl31 = Some(value("--bl31")?),
             "--until" => until = value("--until")?.split('|').map(String::from).collect(),
             "--timeout" => {
                 let s = value("--timeout")?;
@@ -103,14 +117,22 @@ fn parse_args() -> Result<Args> {
         until,
         timeout,
         ddr,
+        linux,
+        bl31,
     })
 }
 
 /// A program's loadable segments laid out from its first address, as
-/// `objcopy -O binary` makes them, and where it runs.
-fn load_elf(path: &str) -> Result<(Place, Vec<u8>)> {
+/// `objcopy -O binary` makes them, where it runs, and how many bytes it
+/// takes in memory, `.bss` included.
+fn load_elf(path: &str) -> Result<(Place, Vec<u8>, u64)> {
     let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let file = object::File::parse(&*data).map_err(|e| format!("{path}: {e}"))?;
+    let mem_end = file
+        .segments()
+        .map(|s| s.address() + s.size())
+        .max()
+        .unwrap_or(0);
     let segments: Vec<_> = file
         .segments()
         .filter_map(|s| {
@@ -153,7 +175,7 @@ fn load_elf(path: &str) -> Result<(Place, Vec<u8>)> {
         let off = usize::try_from(addr - base).map_err(too_big)?;
         image[off..off + bytes.len()].copy_from_slice(bytes);
     }
-    Ok((place, image))
+    Ok((place, image, mem_end - base))
 }
 
 fn pick_port(explicit: Option<String>) -> Result<String> {
@@ -294,9 +316,48 @@ fn matches(text: &str, pattern: &str) -> bool {
     })
 }
 
+/// Appends the Linux payload after the program's memory, where `linux-boot`
+/// looks for it.
+fn append_linux(
+    image: &mut Vec<u8>,
+    place: Place,
+    mem_size: u64,
+    dir: &str,
+    bl31: Option<&str>,
+) -> Result<()> {
+    if place != Place::Dram {
+        return Err("--linux needs a program in DRAM (linux-boot)".into());
+    }
+    let (payload, parts) = linux::pack(&linux::Options {
+        dir: std::path::Path::new(dir),
+        bl31: std::path::Path::new(bl31.unwrap_or(DEFAULT_BL31)),
+        baud: BAUD,
+    })?;
+    let at = mem_size.next_multiple_of(linux::PAYLOAD_ALIGN);
+    image.resize(usize::try_from(at).map_err(|e| e.to_string())?, 0);
+    image.extend(payload);
+    if image.len() as u64 > DRAM_END {
+        return Err(format!(
+            "the program and Linux take {:#x} bytes, past {DRAM_END:#x}",
+            image.len()
+        ));
+    }
+    for p in parts {
+        eprintln!("rockchip-run: {p}");
+    }
+    eprintln!(
+        "rockchip-run: Linux payload at {at:#x}, {} bytes in all",
+        image.len()
+    );
+    Ok(())
+}
+
 fn run() -> Result<bool> {
     let args = parse_args()?;
-    let (place, image) = load_elf(&args.elf)?;
+    let (place, mut image, mem_size) = load_elf(&args.elf)?;
+    if let Some(dir) = &args.linux {
+        append_linux(&mut image, place, mem_size, dir, args.bl31.as_deref())?;
+    }
     let name = pick_port(args.port)?;
     // Open the console first, so nothing the program prints is lost.
     let mut port = serialport::new(&name, BAUD)

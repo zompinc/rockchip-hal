@@ -50,25 +50,30 @@ jobs:
           cargo fmt --check
           (cd tools/rockchip-run && cargo fmt --check)
 
-      # On the board's target (the default in .cargo/config.toml). Only the
-      # library and the programs: nothing here runs on the host, and the
-      # bare-metal target has no test harness.
+      # On the board's target (the default in .cargo/config.toml): the
+      # library with its default, fewest and all features, and the programs.
       - name: Clippy
         run: |
           cargo clippy --release -p rockchip-hal --lib -- -D warnings
           cargo clippy --release -p rockchip-hal --lib --no-default-features -- -D warnings
+          cargo clippy --release -p rockchip-hal --lib --all-features -- -D warnings
           cargo clippy --release -p rockchip-hal-firmware --bins -- -D warnings
           (cd tools/rockchip-run && cargo clippy --all-targets -- -D warnings)
 
-      # The host tool's tests; the bare-metal crate has no test harness.
+      # The host tool's tests, and the library's unit tests (message layouts,
+      # the network responder, WPA2 against the standards' vectors) on the
+      # host, as the bare-metal target has no test harness. Without `rt`,
+      # whose boot code only links for the board.
       - name: Test
-        run: (cd tools/rockchip-run && cargo test)
+        run: |
+          cargo test -p rockchip-hal --lib --no-default-features --features wpa --target x86_64-unknown-linux-gnu
+          (cd tools/rockchip-run && cargo test)
 
       - name: Docs
         env:
           RUSTDOCFLAGS: -D warnings
         run: |
-          cargo doc --no-deps -p rockchip-hal
+          cargo doc --no-deps -p rockchip-hal --all-features
           (cd tools/rockchip-run && cargo doc --no-deps)
 
       - name: Build programs

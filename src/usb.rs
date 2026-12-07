@@ -32,6 +32,12 @@ const DCTL: usize = 0xc704;
 const DSTS: usize = 0xc70c;
 /// `DCTL`: run.
 const DCTL_RUN_STOP: u32 = 1 << 31;
+/// `DCTL`: the device core's soft reset, cleared by the core when done.
+const DCTL_CSFTRST: u32 = 1 << 30;
+/// `GCTL`: bits 13:12 the port's role, 2 for device.
+const GCTL: usize = 0xc110;
+const GCTL_PRTCAPDIR_MASK: u32 = 3 << 12;
+const GCTL_PRTCAP_DEVICE: u32 = 2 << 12;
 /// `DSTS`: the device controller has halted.
 const DSTS_DEVCTRLHLT: u32 = 1 << 22;
 /// `GEVNTCOUNT`: bytes of events waiting.
@@ -53,17 +59,39 @@ impl Registers for Dwc3 {
     }
 }
 
-/// Stops the device the boot ROM runs on the controller: clears the run
-/// bit, takes the events it writes meanwhile (it does not halt with events
-/// counted; they go to the boot ROM's buffer in SRAM, unread) and waits for
-/// the halt. Does nothing if it is already halted.
+/// Stops the device the boot ROM, or an earlier program, runs on the
+/// controller: clears the run bit, takes the events it writes meanwhile (it
+/// does not halt with events counted; they go to the boot ROM's buffer in
+/// SRAM, unread) and waits for the halt. Does nothing if it is already
+/// halted.
+///
+/// A device whose transfers nobody ended may not halt at all (the resident
+/// loader's, once, with a request from the PC in flight). Then the device
+/// core is soft-reset (`DCTL.CSFTRST`), which leaves it halted, and put back
+/// in device mode; the PC sees the device leave.
 ///
 /// # Errors
 ///
-/// `DSTS` if the controller did not halt.
+/// `DSTS` if the controller did not halt even after the reset.
 pub fn stop_boot_rom_device() -> Result<(), u32> {
     let control = mmio::read(BASE + DCTL);
     mmio::write(BASE + DCTL, control & !DCTL_RUN_STOP);
+    if wait_for_halt().is_ok() {
+        return Ok(());
+    }
+    let gctl = mmio::read(BASE + GCTL);
+    mmio::write(BASE + DCTL, DCTL_CSFTRST);
+    let until = timer::now_us() + HALT_PATIENCE_US;
+    while mmio::read(BASE + DCTL) & DCTL_CSFTRST != 0 && timer::now_us() < until {}
+    mmio::write(
+        BASE + GCTL,
+        (gctl & !GCTL_PRTCAPDIR_MASK) | GCTL_PRTCAP_DEVICE,
+    );
+    wait_for_halt()
+}
+
+/// Takes events and waits for `DSTS` to say the device halted.
+fn wait_for_halt() -> Result<(), u32> {
     let until = timer::now_us() + HALT_PATIENCE_US;
     loop {
         let waiting = mmio::read(BASE + GEVNTCOUNT) & GEVNTCOUNT_MASK;

@@ -19,6 +19,12 @@ embedded-io-async = { version = "0.7", optional = true }
 # The `critical-section` feature: this crate provides the implementation,
 # which embassy-sync (under bt-hci-serial) needs.
 critical-section = { version = "1.2", optional = true, features = ["restore-state-u64"] }
+# The `wpa` feature: the WPA2 handshake's hashes and cipher (PMK from the
+# passphrase, the key hierarchy, MICs, the group key's AES key wrap).
+sha1 = { version = "0.10", default-features = false, optional = true }
+hmac = { version = "0.12", optional = true }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], optional = true }
+aes = { version = "0.8", optional = true }
 
 [features]
 default = ["rt"]
@@ -29,6 +35,8 @@ embedded-io = ["dep:embedded-io", "dep:embedded-io-async"]
 # A `critical-section` implementation that masks interrupts on the calling
 # core: enough for programs that run on one core.
 critical-section = ["dep:critical-section"]
+# WPA2-Personal's four-way handshake, access point side (`wpa`).
+wpa = ["dep:sha1", "dep:hmac", "dep:pbkdf2", "dep:aes"]
 
 [lints]
 workspace = true

@@ -31,3 +31,5 @@ pub mod sdio;
 pub mod sdmmc;
 pub mod timer;
 pub mod uart;
+#[cfg(feature = "wpa")]
+pub mod wpa;

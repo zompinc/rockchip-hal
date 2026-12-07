@@ -1,5 +1,6 @@
 //! The running firmware's Wi-Fi messages: what Linux's `aic8800_fdrv`
-//! sends for a D80 from start-up to a first scan, as a station on 2.4 GHz.
+//! sends for a D80 from start-up to a first scan as a station on 2.4 GHz,
+//! and to an open access point's first beacon.
 //!
 //! The parameter structures are the driver's C structs with natural
 //! alignment, little-endian; the byte offsets below come from them.
@@ -17,6 +18,8 @@ pub mod task {
     pub const SCANU: u16 = 4;
     /// Management entity.
     pub const ME: u16 = 5;
+    /// Access point management.
+    pub const APM: u16 = 7;
 }
 
 /// Message ids, as `task << 10 | index`.
@@ -27,6 +30,8 @@ pub mod id {
     pub const MM_START_REQ: u16 = 0x0002;
     /// Add an interface (`mm_add_if_req`).
     pub const MM_ADD_IF_REQ: u16 = 0x0006;
+    /// Which received frames to pass up (`mm_set_filter_req`).
+    pub const MM_SET_FILTER_REQ: u16 = 0x000E;
     /// Per channel during a scan: frequency u16, noise dBm i8, then time on
     /// the channel and time it was busy, ms, u32 at bytes 4 and 8.
     pub const MM_CHANNEL_SURVEY_IND: u16 = 0x004F;
@@ -57,6 +62,21 @@ pub mod id {
     pub const ME_CONFIG_REQ: u16 = 0x1400;
     /// The channels to use (`me_chan_config_req`).
     pub const ME_CHAN_CONFIG_REQ: u16 = 0x1402;
+    /// Start an access point (`apm_start_req`); the confirm carries status,
+    /// interface, channel context and broadcast station indices.
+    pub const APM_START_REQ: u16 = 0x1C00;
+    /// The beacon template, whole (`apm_set_bcn_ie_req`): over SDIO it
+    /// takes the place of `apm_start_req`'s host-memory beacon address.
+    pub const APM_SET_BEACON_IE_REQ: u16 = 0x1C08;
+}
+
+/// An interface's role, `mm_add_if_req`'s type (`mac_vif_type`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// A station, which scans and joins networks.
+    Station = 0,
+    /// An access point, which sends beacons.
+    AccessPoint = 2,
 }
 
 /// The 2.4 GHz channels 1-13: 2412 to 2472 MHz.
@@ -178,11 +198,119 @@ pub fn mm_start() -> [u8; 72] {
     p
 }
 
-/// `MM_ADD_IF_REQ` for a station with address `mac`.
+/// `MM_ADD_IF_REQ` for an interface in `role` with address `mac`.
 #[must_use]
-pub fn add_station(mac: [u8; 6]) -> [u8; 10] {
+pub fn add_interface(role: Role, mac: [u8; 6]) -> [u8; 10] {
     let mut p = [0; 10];
+    p[0] = role as u8;
     p[2..8].copy_from_slice(&mac);
+    p
+}
+
+/// `MM_SET_FILTER_REQ`: the receive filter Linux's `configure_filter` sets
+/// for an access point.
+#[must_use]
+pub const fn ap_filter() -> [u8; 4] {
+    0x1502_868Cu32.to_le_bytes()
+}
+
+/// A beacon template, built by [`open_beacon`].
+pub struct Beacon {
+    bytes: [u8; 96],
+    len: u16,
+    tim_offset: u16,
+}
+
+impl Beacon {
+    /// The frame.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+}
+
+/// Appends `bytes` to the beacon being built in `b`, of length `n`.
+fn put(b: &mut [u8; 96], n: &mut u16, bytes: &[u8]) {
+    let at = usize::from(*n);
+    b[at..at + bytes.len()].copy_from_slice(bytes);
+    *n += u16::try_from(bytes.len()).unwrap_or(0);
+}
+
+/// The length of the TIM element [`open_beacon`] writes.
+const TIM_LEN: u8 = 6;
+/// The beacon interval, time units of 1.024 ms.
+const BEACON_INTERVAL: u16 = 100;
+
+/// The beacon of an open network `ssid` (up to 32 bytes) on 2.4 GHz
+/// `channel`, from `mac`: capabilities ESS and short preamble, the 802.11b
+/// and g rates, the channel, and a TIM with DTIM period 1, which comes last
+/// as the firmware updates it.
+#[must_use]
+pub fn open_beacon(ssid: &[u8], channel: u8, mac: [u8; 6]) -> Beacon {
+    let ssid = &ssid[..ssid.len().min(32)];
+    let ssid_len = u8::try_from(ssid.len()).unwrap_or(32);
+    let mut b = [0; 96];
+    let mut n = 0;
+    // Frame control (beacon), duration; to everyone, from and BSSID `mac`;
+    // sequence control; the timestamp the firmware fills in.
+    put(&mut b, &mut n, &[0x80, 0, 0, 0]);
+    put(&mut b, &mut n, &[0xFF; 6]);
+    put(&mut b, &mut n, &mac);
+    put(&mut b, &mut n, &mac);
+    put(&mut b, &mut n, &[0; 2 + 8]);
+    put(&mut b, &mut n, &BEACON_INTERVAL.to_le_bytes());
+    put(&mut b, &mut n, &0x0021u16.to_le_bytes());
+    put(&mut b, &mut n, &[0, ssid_len]);
+    put(&mut b, &mut n, ssid);
+    // Supported rates, 1, 2, 5.5 and 11 Mbit/s basic.
+    put(
+        &mut b,
+        &mut n,
+        &[1, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24],
+    );
+    put(&mut b, &mut n, &[3, 1, channel]);
+    let tim_offset = n;
+    put(&mut b, &mut n, &[5, TIM_LEN - 2, 0, 1, 0, 0]);
+    Beacon {
+        bytes: b,
+        len: n,
+        tim_offset,
+    }
+}
+
+/// `APM_SET_BEACON_IE_REQ` for interface `vif`.
+#[must_use]
+pub fn set_beacon(vif: u8, beacon: &Beacon) -> [u8; 516] {
+    let bytes = beacon.bytes();
+    let mut p = [0; 516];
+    p[0] = vif;
+    p[2..4].copy_from_slice(&beacon.len.to_le_bytes());
+    p[4..4 + bytes.len()].copy_from_slice(bytes);
+    p
+}
+
+/// `APM_START_REQ` for an open network on interface `vif`, 2.4 GHz
+/// `channel`, 20 MHz wide, with `beacon` already sent by [`set_beacon`].
+/// Offsets: basic rates 0 (length, then rates), channel 14 (frequency u16,
+/// band, flags, power), centre frequencies 20 and 24, width 28, beacon
+/// address 32 (unused over SDIO), length 36, TIM offset 38, interval 40,
+/// flags 44, control port Ethertype 48 (big-endian, as cfg80211 passes
+/// it), TIM length 50, interface 51.
+#[must_use]
+pub fn apm_start(vif: u8, channel: u8, beacon: &Beacon) -> [u8; 52] {
+    let freq = 2407 + 5 * u16::from(channel);
+    let mut p = [0; 52];
+    p[0] = 4;
+    p[1..5].copy_from_slice(&[0x82, 0x84, 0x8B, 0x96]);
+    p[14..16].copy_from_slice(&freq.to_le_bytes());
+    p[18] = TX_POWER;
+    p[20..24].copy_from_slice(&u32::from(freq).to_le_bytes());
+    p[36..38].copy_from_slice(&beacon.len.to_le_bytes());
+    p[38..40].copy_from_slice(&beacon.tim_offset.to_le_bytes());
+    p[40..42].copy_from_slice(&BEACON_INTERVAL.to_le_bytes());
+    p[48..50].copy_from_slice(&0x888Eu16.to_be_bytes());
+    p[50] = TIM_LEN;
+    p[51] = vif;
     p
 }
 
@@ -258,16 +386,17 @@ pub fn scan_result(params: &[u8]) -> Option<ScanResult<'_>> {
     })
 }
 
-/// Brings the firmware from just started to a station interface, as Linux
-/// does: stack start, RF calibration, MAC address, reset, configuration,
-/// channels, MAC start, interface. Returns the interface index and the MAC
-/// address. `progress` gets a note at each step.
+/// Brings the firmware from just started to an interface in `role`, as
+/// Linux does: stack start, RF calibration, MAC address, reset,
+/// configuration, channels, MAC start, interface. Returns the interface
+/// index and the MAC address. `progress` gets a note at each step.
 ///
 /// # Errors
 ///
 /// The chip's, with the step that failed.
-pub fn start_station(
+pub fn start_interface(
     chip: &mut Aic8800<'_, '_>,
+    role: Role,
     mut progress: impl FnMut(&str),
 ) -> Result<(u8, [u8; 6]), (&'static str, Error)> {
     let mut req = |name: &'static str, id: u16, dest: u16, params: &[u8]| {
@@ -321,7 +450,7 @@ pub fn start_station(
         "add interface",
         id::MM_ADD_IF_REQ,
         task::MM,
-        &add_station(mac),
+        &add_interface(role, mac),
     )?;
     if added[0] != 0 {
         return Err(("add interface", Error::Malformed));
@@ -332,6 +461,39 @@ pub fn start_station(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_beacon_has_ssid_rates_channel_then_tim() {
+        let mac = [2, 0, 0, 0, 0, 1];
+        let b = open_beacon(b"ab", 11, mac);
+        let f = b.bytes();
+        assert_eq!(f[..4], [0x80, 0, 0, 0]);
+        assert_eq!(f[10..16], mac);
+        assert_eq!(f[16..22], mac);
+        // Interval 100, capabilities 0x0021, then the SSID element.
+        assert_eq!(f[32..38], [100, 0, 0x21, 0, 0, 2]);
+        assert_eq!(f[38..40], *b"ab");
+        assert_eq!(f[40..42], [1, 8]);
+        assert_eq!(f[50..53], [3, 1, 11]);
+        assert_eq!(usize::from(b.tim_offset), 53);
+        assert_eq!(f[53..], [5, 4, 0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn apm_start_fields_land_at_linux_offsets() {
+        let b = open_beacon(b"ab", 11, [0; 6]);
+        let p = apm_start(3, 11, &b);
+        assert_eq!(p[..5], [4, 0x82, 0x84, 0x8B, 0x96]);
+        assert_eq!(p[14..16], 2462u16.to_le_bytes());
+        assert_eq!(p[20..24], 2462u32.to_le_bytes());
+        assert_eq!(p[36..38], 59u16.to_le_bytes());
+        assert_eq!(p[38..40], 53u16.to_le_bytes());
+        assert_eq!(p[40..42], 100u16.to_le_bytes());
+        assert_eq!(p[48..52], [0x88, 0x8E, 6, 3]);
+        let s = set_beacon(3, &b);
+        assert_eq!(s[..4], [3, 0, 59, 0]);
+        assert_eq!(s[4..63], *b.bytes());
+    }
 
     #[test]
     fn scan_request_lists_channels_1_to_13() {

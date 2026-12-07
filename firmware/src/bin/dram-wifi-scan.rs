@@ -112,7 +112,7 @@ fn run(host: &mut Host, uart: &mut Uart2) -> Result<(), boot::BootError> {
         .map_err(|e| chip("wake")(e.into()))?;
     timer::delay_us(5_000);
 
-    let (vif, mac) = wifi::start_station(&mut aic, |step| {
+    let (vif, mac) = wifi::start_interface(&mut aic, wifi::Role::Station, |step| {
         writeln!(uart, "  {:6} ms {step}", (timer::now_us() - start) / 1000).ok();
     })
     .map_err(|(step, e)| boot::BootError::Chip(step, e))?;

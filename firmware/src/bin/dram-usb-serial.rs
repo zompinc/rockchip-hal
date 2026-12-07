@@ -1,7 +1,8 @@
-//! The OTG port as a USB serial port (CDC-ACM) that echoes what it receives:
-//! takes the controller over from the boot ROM's device, runs ferrix's
-//! DWC3 driver and serial port function on it for two minutes, and logs
-//! each step and event on the console.
+//! The OTG port as a USB serial port (CDC-ACM, `1209:0010`, "rockchip-hal
+//! console") that echoes what it receives: takes the controller over from
+//! the boot ROM's device, runs ferrix's DWC3 driver with this crate's
+//! serial port function on it for two minutes, and logs each step and event
+//! on the console.
 
 #![no_std]
 #![no_main]
@@ -12,11 +13,8 @@ use rockchip_hal::{
     uart::{CONSOLE_BAUD, Uart2},
     usb::{
         self, DmaArea, Dwc3, Timer,
-        ferrix_dwc3::{
-            Controller, Parts,
-            layout::AREA_BYTES,
-            usb_device::acm::{DATA_IN, DATA_OUT, SerialPort},
-        },
+        ferrix_dwc3::{Controller, Parts, layout::AREA_BYTES},
+        serial::{DATA_IN, DATA_OUT, SerialPort},
     },
 };
 

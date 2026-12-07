@@ -33,4 +33,6 @@ From `usb-regs` (the boot ROM's state, nothing written) and Linux's debugfs (`us
 cargo run --release --features usb --bin dram-usb-serial -- --until "usb-serial: done|usb-serial: failed" --timeout 150
 ```
 
-The PC sees `1209:0001` ("Ferrix console", ferrix's pid.codes test ID): a composite device with a CDC-ACM port, which Windows binds to its own `usbser` driver, and an ADB interface. The program echoes what the port receives for two minutes, then stops the controller. Windows lists the port as "USB Serial Device (COMn)"; the board's console stays on UART2.
+The PC sees `1209:0010` ("rockchip-hal console", made by "Zomp"): a composite device whose one function is a CDC-ACM serial port, which Windows binds to its own `usbser` driver. `1209:0010` is one of [pid.codes](https://pid.codes)' test IDs, free for any project to use while it develops; a product would need an ID of its own. The function is `usb::serial::SerialPort`, adapted from ferrix's, whose chapter 9 handling it reuses. The program echoes what the port receives for two minutes, then stops the controller. Windows lists the port as "USB Serial Device (COMn)"; the board's console stays on UART2.
+
+After a run of `dram-usb-serial`, the next hibernate once left the boot ROM unable to run code, as after a Linux boot; the second brought it back (once, 2026-12-07).

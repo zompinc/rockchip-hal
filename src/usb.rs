@@ -15,11 +15,14 @@
 //! leave, and the program's device arrive. `docs/usb.md` has the registers
 //! Linux and the boot ROM leave.
 
+#[cfg(target_arch = "aarch64")]
 use core::arch::asm;
 pub use ferrix_dwc3;
 use ferrix_dwc3::{Clock, Dma, Registers};
 
 use crate::{mmio, mmu, timer};
+
+pub mod serial;
 
 /// The controller's registers.
 const BASE: usize = 0xfcc0_0000;
@@ -100,10 +103,17 @@ impl DmaArea {
 }
 
 /// A full-system data barrier.
+#[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
 fn dsb() {
     // SAFETY: a barrier.
     unsafe { asm!("dsb sy", options(nostack)) };
+}
+
+/// On the PC, for the unit tests: a fence stands in for the barrier.
+#[cfg(not(target_arch = "aarch64"))]
+fn dsb() {
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 impl Dma for DmaArea {

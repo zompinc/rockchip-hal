@@ -16,7 +16,7 @@ Rockchip's `Rockusb` driver package, if installed, binds to the board in place o
 Of the methods in `zomp-bench`, only the last works for this board today (details in [manual-tests.md](manual-tests.md)):
 
 1. In software (`cru::reset`, an RK817 restart): the boot ROM comes back on USB, but hangs.
-1. Replugging the board, any port or hub: the boot ROM hangs during Windows' enumeration.
+1. Replugging the board, any port or hub: the boot ROM hangs during Windows' enumeration. Replugging the console adapter with it, so nothing powers the board for 10 s, does not help either: twice on 2026-12-07, after a Linux boot, the boot ROM came back on USB unable to run code. So the console adapter does not keep the board half powered, and a switched hub port cutting power alone is unlikely to do better than a replug. The two replugs did clear whatever Linux leaves behind: the hibernate after them worked the first time.
 1. Port power or the board's power alone: not tried yet.
 1. **Hibernating the PC works,** with the board on the port it was enumerated on first. The PC must wake itself: [`scripts/cycle-run.sh`](../scripts/cycle-run.sh) asks an always-on machine (`WAKE_HOST`) to send Wake-on-LAN, hibernates, waits for the wake, then runs one program. It follows the bench files in `zomp-bench` before hibernating.
 

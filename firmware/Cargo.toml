@@ -71,3 +71,7 @@ required-features = ["aic-firmware", "bluetooth"]
 [[bin]]
 name = "dram-usb-serial"
 required-features = ["usb"]
+
+[[bin]]
+name = "dram-loader"
+required-features = ["usb"]

@@ -5,7 +5,8 @@
 //!
 //! It also picks each program's linker script: `link-dram.x` for a program
 //! named `dram-*`, which `rockchip-run` loads into DRAM after Rockchip's DDR
-//! init blob, and `link.x`, for the system SRAM, for the rest.
+//! init blob, `link-loader.x` for the resident loader (`dram-loader`), at
+//! the top of DRAM, and `link.x`, for the system SRAM, for the rest.
 
 use std::{fs, process::Command};
 
@@ -44,7 +45,9 @@ fn link_scripts() {
         let Some(name) = path.file_stem().and_then(|n| n.to_str()) else {
             continue;
         };
-        let script = if name.starts_with("dram-") {
+        let script = if name == "dram-loader" {
+            "link-loader.x"
+        } else if name.starts_with("dram-") {
             "link-dram.x"
         } else {
             "link.x"

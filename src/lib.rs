@@ -21,6 +21,7 @@ pub mod gic;
 pub mod gpio;
 pub mod grf;
 pub mod i2c;
+pub mod loader;
 mod mmio;
 pub mod mmu;
 pub mod net;

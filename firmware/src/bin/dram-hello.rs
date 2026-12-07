@@ -44,7 +44,7 @@ fn main() -> ! {
         Ok(words) => writeln!(
             uart,
             "dram: {words} words from {CHECK_FROM:#x} to {:#x} read back in {ms} ms",
-            dram::BASE + dram::SIZE
+            dram::PROGRAM_END
         ),
         Err(addr) => writeln!(uart, "dram: FAILED at {addr:#x}"),
     }

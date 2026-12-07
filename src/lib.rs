@@ -25,6 +25,7 @@ mod mmio;
 pub mod mmu;
 pub mod net;
 pub mod rk817;
+pub mod rng;
 #[cfg(feature = "rt")]
 pub mod rt;
 pub mod sdio;

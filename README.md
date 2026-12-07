@@ -73,7 +73,7 @@ sh scripts/fetch-aic-firmware.sh
 AP_PASSPHRASE=<8-63 characters> cargo run --release --features aic-firmware,wpa --bin dram-wifi-ap -- --until "wifi-ap: done" --timeout 300
 ```
 
-With `AP_PASSPHRASE` set at build time the network is WPA2-Personal (CCMP), and the board runs the four-way handshake (`wpa` feature); without it, the network is open. The handshake's nonces and group key come from the timer for now, not a hardware random number generator, so treat the network as a test network.
+With `AP_PASSPHRASE` set at build time the network is WPA2-Personal (CCMP), and the board runs the four-way handshake (`wpa` feature); without it, the network is open. The handshake's nonces and group key are hashed from the SoC's random number generator and the timer. That generator is measurably biased on the RK3566 (mainline Linux leaves it disabled), so treat the network as a test network.
 
 The library is the crate at the root; the programs are the `rockchip-hal-firmware` package in `firmware/`, which stamps their version from git (`version.json`) and prints it at boot.
 

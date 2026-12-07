@@ -93,5 +93,5 @@ The library is the crate at the root; the programs are the `rockchip-hal-firmwar
 The library's unit tests run on the PC, without the runtime and its assembly:
 
 ```sh
-cargo test -p rockchip-hal --lib --no-default-features --features wpa --target x86_64-pc-windows-msvc
+cargo test -p rockchip-hal --lib --no-default-features --features wpa,usb-device --target x86_64-pc-windows-msvc
 ```

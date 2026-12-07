@@ -67,7 +67,7 @@ jobs:
       # whose boot code only links for the board.
       - name: Test
         run: |
-          cargo test -p rockchip-hal --lib --no-default-features --features wpa --target x86_64-unknown-linux-gnu
+          cargo test -p rockchip-hal --lib --no-default-features --features wpa,usb-device --target x86_64-unknown-linux-gnu
           (cd tools/rockchip-run && cargo test)
 
       - name: Docs

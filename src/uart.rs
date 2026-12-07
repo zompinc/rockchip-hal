@@ -211,15 +211,37 @@ impl Uart1 {
 
 #[cfg(feature = "embedded-io")]
 mod io {
-    //! UART1's halves as `embedded-io-async` byte streams, polled: a read
-    //! that finds nothing yields to the executor and tries again on its next
-    //! poll, so this needs an executor that polls again, such as
-    //! `embassy_futures::block_on`.
+    //! UART1's halves as `embedded-io-async` byte streams. By default a
+    //! read that finds nothing wakes itself at once, so the executor polls
+    //! again: this works under any executor, busily. After
+    //! [`Uart1Rx::use_interrupt`] it arms UART1's receive interrupt instead,
+    //! and [`uart1_interrupt`] wakes it, so `exec::block_on` can sleep.
 
     use core::future::poll_fn;
+    use core::sync::atomic::{AtomicBool, Ordering};
     use core::task::Poll;
 
     use super::{LineError, Regs, UART1_BASE, Uart1};
+    use crate::{exec::WakerSlot, gic, mmio};
+
+    /// `IER`: received data available, which with the FIFOs on also covers
+    /// a character timeout (bit 0), and line status errors (bit 2).
+    const IER_RX: u32 = 1 << 0;
+    const IER_LINE_STATUS: u32 = 1 << 2;
+
+    /// The reading task, woken by [`uart1_interrupt`].
+    static RX_WAKER: WakerSlot = WakerSlot::new();
+    /// Set by [`Uart1Rx::use_interrupt`].
+    static INTERRUPT_DRIVEN: AtomicBool = AtomicBool::new(false);
+
+    /// UART1's interrupt handler: call it from the GIC handler for
+    /// [`gic::UART1`]. The interrupt is level-triggered, so it switches the
+    /// receive interrupts off until the next read finds the FIFO empty
+    /// again, then wakes the reader.
+    pub fn uart1_interrupt() {
+        mmio::write(UART1_BASE + super::IER_DLH, 0);
+        RX_WAKER.wake();
+    }
 
     /// UART1's receiving half.
     pub struct Uart1Rx {
@@ -242,6 +264,17 @@ mod io {
                     regs: Regs { base: UART1_BASE },
                 },
             )
+        }
+    }
+
+    impl Uart1Rx {
+        /// Wait for received bytes with UART1's interrupt rather than by
+        /// polling. Needs the GIC set up (`gic::init`) with a handler that
+        /// calls [`uart1_interrupt`] for [`gic::UART1`], and interrupts
+        /// unmasked.
+        pub fn use_interrupt(&mut self) {
+            INTERRUPT_DRIVEN.store(true, Ordering::Release);
+            gic::enable(gic::UART1);
         }
     }
 
@@ -280,6 +313,13 @@ mod io {
                 }
                 if n > 0 {
                     Poll::Ready(Ok(n))
+                } else if INTERRUPT_DRIVEN.load(Ordering::Acquire) {
+                    // Register first: a byte that arrives before the
+                    // interrupt is armed still raises it, as it is level
+                    // triggered.
+                    RX_WAKER.register(cx.waker());
+                    mmio::write(UART1_BASE + super::IER_DLH, IER_RX | IER_LINE_STATUS);
+                    Poll::Pending
                 } else {
                     cx.waker().wake_by_ref();
                     Poll::Pending
@@ -311,4 +351,4 @@ mod io {
 }
 
 #[cfg(feature = "embedded-io")]
-pub use io::{Uart1Rx, Uart1Tx};
+pub use io::{Uart1Rx, Uart1Tx, uart1_interrupt};

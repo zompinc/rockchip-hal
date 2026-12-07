@@ -3,7 +3,9 @@
 //! as `rockchip-hal`, it pairs (Just Works), serves wireless Android Auto's
 //! RFCOMM record (channel 8) and echoes what arrives on it, as rpi-hal's and
 //! sunxi-hal's hosts do. Link keys live in RAM, so a reset forgets bonds.
-//! Prints `bt-host: ready at ...` once the controller is up.
+//! Prints `bt-host: ready at ...` once the controller is up. Between HCI
+//! packets the core sleeps until UART1's receive interrupt; the poll counts
+//! in the log show how often it woke.
 //!
 //! `cargo run --release --features aic-firmware,bluetooth --bin dram-bt-host`
 //! (fetch the firmware first: `sh scripts/fetch-aic-firmware.sh`).
@@ -25,8 +27,8 @@ use bt_hci_serial::SerialTransport;
 use core::fmt::Write;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use rockchip_hal::{
-    mmu, timer,
-    uart::{CONSOLE_BAUD, Uart1, Uart2},
+    exec, gic, mmu, timer,
+    uart::{self, CONSOLE_BAUD, Uart1, Uart2},
 };
 
 #[path = "common/aic.rs"]
@@ -60,7 +62,14 @@ fn main() -> ! {
         halt();
     }
 
-    let (rx, tx) = Uart1::new(aic::HCI_BAUD).split();
+    if let Err(gic::Stuck(step)) = gic::init() {
+        writeln!(uart, "bt-host: failed: GIC stuck at {step}").ok();
+        halt();
+    }
+    gic::set_handler(on_interrupt);
+    let (mut rx, tx) = Uart1::new(aic::HCI_BAUD).split();
+    rx.use_interrupt();
+    gic::unmask();
     let transport: SerialTransport<NoopRawMutex, _, _> = SerialTransport::new(
         Traced::<_, _, 32>::new(rx, Direction::ControllerToHost, &HciLog),
         Traced::<_, _, 32>::new(tx, Direction::HostToController, &HciLog),
@@ -91,9 +100,9 @@ fn main() -> ! {
 
     let mut handler = Echo(Uart2::steal());
     let requests = Requests::new();
-    // UART1 reads that find nothing yield, and block_on polls again: no
-    // executor or interrupts needed.
-    let error = embassy_futures::block_on(host::run(
+    // A UART1 read that finds nothing arms the receive interrupt, and
+    // block_on sleeps until it fires.
+    let error = exec::block_on(host::run(
         &hci,
         &mut stack,
         &config,
@@ -102,6 +111,12 @@ fn main() -> ! {
     ));
     writeln!(uart, "bt-host: failed: controller stopped: {error:?}").ok();
     halt();
+}
+
+fn on_interrupt(intid: u32) {
+    if intid == gic::UART1 {
+        uart::uart1_interrupt();
+    }
 }
 
 fn halt() -> ! {
@@ -134,7 +149,7 @@ impl Handler for Echo {
         let a = info.bd_addr.raw();
         writeln!(
             self.0,
-            "bt-host: ready at {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, ACL buffers {} x {} bytes",
+            "bt-host: ready at {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, ACL buffers {} x {} bytes, {} polls",
             a[5],
             a[4],
             a[3],
@@ -142,7 +157,8 @@ impl Handler for Echo {
             a[1],
             a[0],
             info.total_num_acl_data_packets,
-            info.acl_data_packet_length
+            info.acl_data_packet_length,
+            exec::polls()
         )
         .ok();
     }
@@ -156,7 +172,7 @@ impl Handler for Echo {
     }
 
     fn notice(&mut self, notice: Notice) {
-        writeln!(self.0, "{notice:?}").ok();
+        writeln!(self.0, "{notice:?} ({} polls)", exec::polls()).ok();
     }
 
     fn rfcomm_opened(&mut self, dlc: Dlc, _tx: &mut RfcommTx<'_>) {

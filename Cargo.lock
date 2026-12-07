@@ -511,7 +511,6 @@ dependencies = [
  "bt-classic",
  "bt-hci",
  "bt-hci-serial",
- "embassy-futures",
  "embassy-sync",
  "nerdbank-gitversioning",
  "rockchip-hal",

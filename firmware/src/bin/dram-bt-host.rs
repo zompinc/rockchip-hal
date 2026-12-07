@@ -120,9 +120,9 @@ fn on_interrupt(intid: u32) {
 }
 
 fn halt() -> ! {
-    loop {
-        core::hint::spin_loop();
-    }
+    // Back to the resident loader, if there is one.
+    Uart2::steal().flush();
+    rockchip_hal::loader::exit();
 }
 
 /// Logs each HCI packet's first bytes: `>` to the controller, `<` from it.

@@ -41,9 +41,9 @@ fn main() -> ! {
             writeln!(uart, "aic-rev: failed at {step}: {e:?}").ok();
         }
     }
-    loop {
-        core::hint::spin_loop();
-    }
+    // Back to the resident loader, if there is one.
+    Uart2::steal().flush();
+    rockchip_hal::loader::exit();
 }
 
 fn run(host: &mut Host, uart: &mut Uart2) -> Result<(), (&'static str, aic8800::Error)> {
@@ -82,7 +82,7 @@ fn run(host: &mut Host, uart: &mut Uart2) -> Result<(), (&'static str, aic8800::
 fn panic(info: &core::panic::PanicInfo) -> ! {
     let mut uart = Uart2::steal();
     writeln!(uart, "\npanic: {info}").ok();
-    loop {
-        core::hint::spin_loop();
-    }
+    // Back to the resident loader, if there is one.
+    Uart2::steal().flush();
+    rockchip_hal::loader::exit();
 }

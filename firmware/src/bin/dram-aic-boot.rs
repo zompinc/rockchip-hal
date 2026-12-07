@@ -62,9 +62,9 @@ fn main() -> ! {
     if let Err(e) = run(&mut host, &mut uart) {
         writeln!(uart, "aic-boot: failed: {e:?}").ok();
     }
-    loop {
-        core::hint::spin_loop();
-    }
+    // Back to the resident loader, if there is one.
+    Uart2::steal().flush();
+    rockchip_hal::loader::exit();
 }
 
 fn run(host: &mut Host, uart: &mut Uart2) -> Result<(), boot::BootError> {
@@ -123,7 +123,7 @@ fn run(host: &mut Host, uart: &mut Uart2) -> Result<(), boot::BootError> {
 fn panic(info: &core::panic::PanicInfo) -> ! {
     let mut uart = Uart2::steal();
     writeln!(uart, "\npanic: {info}").ok();
-    loop {
-        core::hint::spin_loop();
-    }
+    // Back to the resident loader, if there is one.
+    Uart2::steal().flush();
+    rockchip_hal::loader::exit();
 }

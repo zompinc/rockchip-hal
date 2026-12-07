@@ -1,4 +1,4 @@
-//! Packs a Linux boot for `linux-boot`, the stub in `firmware/`: the files
+//! Packs a Linux boot for `dram-linux-boot`, the stub in `firmware/`: the files
 //! ramroot makes (`Image.gz`, `board.dtb`, `initramfs.cpio.gz`,
 //! `cmdline.txt`) and Rockchip's BL31 (TF-A), laid out in DRAM by a table
 //! the stub follows.

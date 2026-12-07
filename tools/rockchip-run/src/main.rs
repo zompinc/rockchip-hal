@@ -23,7 +23,7 @@
 //! chip from software does not help: the boot ROM comes back on USB but runs
 //! nothing (`docs/manual-tests.md`).
 //!
-//! With `--linux`, the program must be `linux-boot`, which boots Linux from
+//! With `--linux`, the program must be `dram-linux-boot`, which boots Linux from
 //! the files ramroot makes in `DIR`, with Rockchip's BL31 from `--bl31`, else
 //! `rkbin/rk3568_bl31_v1.46.elf` (see `linux.rs`).
 //!
@@ -316,7 +316,7 @@ fn matches(text: &str, pattern: &str) -> bool {
     })
 }
 
-/// Appends the Linux payload after the program's memory, where `linux-boot`
+/// Appends the Linux payload after the program's memory, where `dram-linux-boot`
 /// looks for it.
 fn append_linux(
     image: &mut Vec<u8>,
@@ -326,7 +326,7 @@ fn append_linux(
     bl31: Option<&str>,
 ) -> Result<()> {
     if place != Place::Dram {
-        return Err("--linux needs a program in DRAM (linux-boot)".into());
+        return Err("--linux needs a program in DRAM (dram-linux-boot)".into());
     }
     let (payload, parts) = linux::pack(&linux::Options {
         dir: std::path::Path::new(dir),

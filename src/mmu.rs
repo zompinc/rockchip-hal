@@ -157,6 +157,69 @@ pub fn enable(map_dram: bool) {
     }
 }
 
+/// Cleans and invalidates `len` bytes from `start` to the point of
+/// coherency, so code that runs with the caches off (or another master)
+/// sees what this core wrote through them.
+#[allow(unsafe_code)]
+pub fn clean_to_poc(start: usize, len: usize) {
+    let ctr: u64;
+    // SAFETY: reads a system register.
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
+    // CTR_EL0.DminLine, bits 19:16: log2 of the smallest data line in words.
+    let line = 4usize << ((ctr >> 16) & 0xF);
+    let mut addr = start & !(line - 1);
+    while addr < start + len {
+        // SAFETY: cache maintenance by address changes no memory contents.
+        unsafe { asm!("dc civac, {}", in(reg) addr, options(nostack)) };
+        addr += line;
+    }
+    // SAFETY: a barrier.
+    unsafe { asm!("dsb sy", options(nostack)) };
+}
+
+/// Turns the MMU and caches off and jumps to `entry` at EL3 with `args` in
+/// `x0`-`x3` and interrupts masked, as a boot loader hands over to the next
+/// stage, such as Arm Trusted Firmware's BL31.
+///
+/// # Safety
+///
+/// `entry` must be code that expects the MMU and caches off, and everything
+/// it reads must have been cleaned with [`clean_to_poc`]. Nothing after the
+/// MMU is off touches the stack, whose cached lines are not written back.
+// Explicit registers, which rustc checks on every target: the board only.
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+pub unsafe fn leave(entry: usize, args: [u64; 4]) -> ! {
+    // SAFETY: the caller's contract. The code runs from DRAM or the SRAM,
+    // mapped to themselves, so it continues at the same addresses once
+    // translation is off; the registers hold everything it needs.
+    unsafe {
+        // No outputs are allowed with `noreturn`, so the scratch register
+        // (x6) comes in as an input it overwrites: nothing runs after.
+        asm!(
+            "msr daifset, #0xf",
+            "dsb sy",
+            "mrs x6, sctlr_el3",
+            "bic x6, x6, x4",
+            "msr sctlr_el3, x6",
+            "isb",
+            "ic iallu",
+            "tlbi alle3",
+            "dsb sy",
+            "isb",
+            "br x5",
+            in("x0") args[0],
+            in("x1") args[1],
+            in("x2") args[2],
+            in("x3") args[3],
+            in("x4") SCTLR_M_C_I,
+            in("x5") entry,
+            in("x6") 0u64,
+            options(noreturn, nostack),
+        );
+    }
+}
+
 /// Whether the MMU is on (`SCTLR_EL3.M`).
 #[must_use]
 #[allow(unsafe_code)]

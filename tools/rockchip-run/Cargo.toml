@@ -11,6 +11,8 @@ repository = "https://github.com/zompinc/rockchip-hal"
 publish = false
 
 [dependencies]
+# Reads the kernel's header from ramroot's Image.gz, for --linux.
+flate2 = "1.1"
 # USB access to the boot ROM's MaskROM device, in pure Rust (WinUSB on Windows).
 nusb = "0.2.9"
 # Reads the ELF cargo built, to lay out its segments as a raw image.

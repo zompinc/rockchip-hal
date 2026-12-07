@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! rockchip-run <elf> [--port PORT] [--until TEXT[|TEXT...]] [--timeout SECONDS]
-//!                    [--ddr BLOB]
+//!                    [--ddr BLOB] [--linux DIR [--bl31 ELF]]
+//!                    [--input FILE --input-after TEXT]
 //! rockchip-run --version
 //! ```
 //!
@@ -12,7 +13,7 @@
 //! linked at the start of DRAM (`link-dram.x`) goes after Rockchip's DDR init
 //! blob, which the boot ROM runs first to set up DRAM: from `--ddr`, else
 //! `ROCKCHIP_DDR_BLOB`, else `rkbin/rk3566_ddr_1056MHz_v1.26.bin`, where
-//! `scripts/fetch-ddr-blob.sh` puts it.
+//! `scripts/fetch-rkbin.sh` puts it.
 //!
 //! The board must be in MaskROM mode: with no SD card in the Radxa ZERO 3W
 //! (which has no eMMC) the boot ROM finds nothing to boot and goes there. The
@@ -23,11 +24,21 @@
 //! chip from software does not help: the boot ROM comes back on USB but runs
 //! nothing (`docs/manual-tests.md`).
 //!
+//! With `--linux`, the program must be `dram-linux-boot`, which boots Linux from
+//! the files ramroot makes in `DIR`, with Rockchip's BL31 from `--bl31`, else
+//! `rkbin/rk3568_bl31_v1.46.elf` (see `linux.rs`).
+//!
+//! With `--input`, the runner types the file's lines into the console, a
+//! line every two seconds, once a console line contains `--input-after`:
+//! for commands to a shell on the board.
+//!
 //! The console port comes from `--port`, else `ROCKCHIP_PORT`, else the only
 //! USB serial port present. Without `--until` the console runs until Ctrl-C;
 //! with it, the runner exits 0 on the first line containing one of the texts
 //! and 1 if `--timeout` (default 30 s) passes first.
 
+mod fdt;
+mod linux;
 mod maskrom;
 
 use object::{Object, ObjectSegment};
@@ -50,8 +61,12 @@ const SRAM_END: u64 = 0xFDCD_0000 - 0x2000;
 /// lets a program use below its 1 MiB stack.
 const DRAM_LOAD: u64 = 0;
 const DRAM_END: u64 = 0x0400_0000 - 0x10_0000;
+/// The pause between lines of `--input`.
+const INPUT_GAP: Duration = Duration::from_secs(2);
 /// The DDR blob's default path, relative to the repository root.
 const DEFAULT_DDR_BLOB: &str = "rkbin/rk3566_ddr_1056MHz_v1.26.bin";
+/// BL31's default path, relative to the repository root.
+const DEFAULT_BL31: &str = "rkbin/rk3568_bl31_v1.46.elf";
 
 /// Where a program runs.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,6 +83,15 @@ struct Args {
     until: Vec<String>,
     timeout: Duration,
     ddr: Option<String>,
+    linux: Option<String>,
+    bl31: Option<String>,
+    input: Option<Input>,
+}
+
+/// Lines to type into the console, once a line contains `after`.
+struct Input {
+    after: String,
+    lines: Vec<String>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -77,6 +101,10 @@ fn parse_args() -> Result<Args> {
     let mut until = Vec::new();
     let mut timeout = Duration::from_secs(30);
     let mut ddr = None;
+    let mut linux = None;
+    let mut bl31 = None;
+    let mut input = None;
+    let mut input_after = None;
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
@@ -86,6 +114,10 @@ fn parse_args() -> Result<Args> {
             }
             "--port" => port = Some(value("--port")?),
             "--ddr" => ddr = Some(value("--ddr")?),
+            "--linux" => linux = Some(value("--linux")?),
+            "--bl31" => bl31 = Some(value("--bl31")?),
+            "--input" => input = Some(value("--input")?),
+            "--input-after" => input_after = Some(value("--input-after")?),
             "--until" => until = value("--until")?.split('|').map(String::from).collect(),
             "--timeout" => {
                 let s = value("--timeout")?;
@@ -103,14 +135,34 @@ fn parse_args() -> Result<Args> {
         until,
         timeout,
         ddr,
+        linux,
+        bl31,
+        input: match (input, input_after) {
+            (Some(path), Some(after)) => Some(Input {
+                after,
+                lines: std::fs::read_to_string(&path)
+                    .map_err(|e| format!("{path}: {e}"))?
+                    .lines()
+                    .map(String::from)
+                    .collect(),
+            }),
+            (None, None) => None,
+            _ => return Err("--input and --input-after go together".into()),
+        },
     })
 }
 
 /// A program's loadable segments laid out from its first address, as
-/// `objcopy -O binary` makes them, and where it runs.
-fn load_elf(path: &str) -> Result<(Place, Vec<u8>)> {
+/// `objcopy -O binary` makes them, where it runs, and how many bytes it
+/// takes in memory, `.bss` included.
+fn load_elf(path: &str) -> Result<(Place, Vec<u8>, u64)> {
     let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let file = object::File::parse(&*data).map_err(|e| format!("{path}: {e}"))?;
+    let mem_end = file
+        .segments()
+        .map(|s| s.address() + s.size())
+        .max()
+        .unwrap_or(0);
     let segments: Vec<_> = file
         .segments()
         .filter_map(|s| {
@@ -153,7 +205,7 @@ fn load_elf(path: &str) -> Result<(Place, Vec<u8>)> {
         let off = usize::try_from(addr - base).map_err(too_big)?;
         image[off..off + bytes.len()].copy_from_slice(bytes);
     }
-    Ok((place, image))
+    Ok((place, image, mem_end - base))
 }
 
 fn pick_port(explicit: Option<String>) -> Result<String> {
@@ -239,7 +291,7 @@ fn set_up_dram(rom: &mut maskrom::MaskRom, ddr: Option<String>) -> Result<()> {
         .or_else(|| env::var("ROCKCHIP_DDR_BLOB").ok())
         .unwrap_or_else(|| DEFAULT_DDR_BLOB.into());
     let blob = std::fs::read(&path)
-        .map_err(|e| format!("DDR blob {path}: {e} (scripts/fetch-ddr-blob.sh downloads it)"))?;
+        .map_err(|e| format!("DDR blob {path}: {e} (scripts/fetch-rkbin.sh downloads it)"))?;
     let start = Instant::now();
     if !rom.upload(maskrom::CODE_SRAM, &blob)? {
         return Err(format!(
@@ -260,6 +312,7 @@ fn console(
     start: Instant,
     until: &[String],
     timeout: Duration,
+    mut input: Option<Input>,
 ) -> bool {
     let mut line = Vec::new();
     let mut buf = [0u8; 256];
@@ -273,6 +326,9 @@ fn console(
                     if until.iter().any(|u| matches(&text, u)) {
                         return true;
                     }
+                    if input.as_ref().is_some_and(|i| text.contains(&i.after)) {
+                        type_lines(port, input.take().map(|i| i.lines));
+                    }
                     line.clear();
                 }
                 b'\r' => {}
@@ -281,6 +337,32 @@ fn console(
         }
     }
     false
+}
+
+/// Types `lines` into the console from another thread, `INPUT_GAP` apart,
+/// so the console keeps being read meanwhile.
+fn type_lines(port: &dyn serialport::SerialPort, lines: Option<Vec<String>>) {
+    let (Some(lines), Ok(mut out)) = (lines, port.try_clone()) else {
+        eprintln!("rockchip-run: cannot type into the console");
+        return;
+    };
+    std::thread::spawn(move || {
+        for l in lines {
+            std::thread::sleep(INPUT_GAP);
+            if out
+                .write_all(
+                    format!(
+                        "{l}
+"
+                    )
+                    .as_bytes(),
+                )
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
 }
 
 /// Whether `text` contains `pattern` not followed by a letter or digit, so
@@ -294,9 +376,48 @@ fn matches(text: &str, pattern: &str) -> bool {
     })
 }
 
+/// Appends the Linux payload after the program's memory, where `dram-linux-boot`
+/// looks for it.
+fn append_linux(
+    image: &mut Vec<u8>,
+    place: Place,
+    mem_size: u64,
+    dir: &str,
+    bl31: Option<&str>,
+) -> Result<()> {
+    if place != Place::Dram {
+        return Err("--linux needs a program in DRAM (dram-linux-boot)".into());
+    }
+    let (payload, parts) = linux::pack(&linux::Options {
+        dir: std::path::Path::new(dir),
+        bl31: std::path::Path::new(bl31.unwrap_or(DEFAULT_BL31)),
+        baud: BAUD,
+    })?;
+    let at = mem_size.next_multiple_of(linux::PAYLOAD_ALIGN);
+    image.resize(usize::try_from(at).map_err(|e| e.to_string())?, 0);
+    image.extend(payload);
+    if image.len() as u64 > DRAM_END {
+        return Err(format!(
+            "the program and Linux take {:#x} bytes, past {DRAM_END:#x}",
+            image.len()
+        ));
+    }
+    for p in parts {
+        eprintln!("rockchip-run: {p}");
+    }
+    eprintln!(
+        "rockchip-run: Linux payload at {at:#x}, {} bytes in all",
+        image.len()
+    );
+    Ok(())
+}
+
 fn run() -> Result<bool> {
     let args = parse_args()?;
-    let (place, image) = load_elf(&args.elf)?;
+    let (place, mut image, mem_size) = load_elf(&args.elf)?;
+    if let Some(dir) = &args.linux {
+        append_linux(&mut image, place, mem_size, dir, args.bl31.as_deref())?;
+    }
     let name = pick_port(args.port)?;
     // Open the console first, so nothing the program prints is lost.
     let mut port = serialport::new(&name, BAUD)
@@ -320,7 +441,8 @@ fn run() -> Result<bool> {
         .map_err(|e| e.to_string())?;
     let start = Instant::now();
     let (until, timeout) = (args.until, args.timeout);
-    let reader = std::thread::spawn(move || console(&mut *port, start, &until, timeout));
+    let input = args.input;
+    let reader = std::thread::spawn(move || console(&mut *port, start, &until, timeout, input));
     let returned = rom.upload(code, &image)?;
     eprintln!(
         "rockchip-run: sent {} bytes in {:.2} s; the boot ROM runs it at {at:#x}{}",

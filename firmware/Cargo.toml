@@ -12,6 +12,8 @@ publish = false
 
 [dependencies]
 rockchip-hal = { path = ".." }
+# Inflates the kernel in linux-boot; its core decompressor needs no allocator.
+miniz_oxide = { version = "0.9", default-features = false }
 # The Bluetooth host programs: the bt-classic host stack (not on crates.io
 # yet; the rev rpi-hal and sunxi-hal use), bt-hci's controller types and its
 # H4 transport over UART1, and embassy-sync for the transport's lock.

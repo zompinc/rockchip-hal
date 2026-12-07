@@ -177,9 +177,10 @@ pub fn clean_to_poc(start: usize, len: usize) {
     unsafe { asm!("dsb sy", options(nostack)) };
 }
 
-/// Turns the MMU and caches off and jumps to `entry` at EL3 with `args` in
-/// `x0`-`x3` and interrupts masked, as a boot loader hands over to the next
-/// stage, such as Arm Trusted Firmware's BL31.
+/// Turns the MMU and caches off, cleans and invalidates the whole data cache
+/// (so nothing cached outlives the hand-over), and jumps to `entry` at EL3
+/// with `args` in `x0`-`x3` and interrupts masked, as a boot loader hands
+/// over to the next stage, such as Arm Trusted Firmware's BL31.
 ///
 /// # Safety
 ///
@@ -203,6 +204,50 @@ pub unsafe fn leave(entry: usize, args: [u64; 4]) -> ! {
             "bic x6, x6, x4",
             "msr sctlr_el3, x6",
             "isb",
+            // With the data cache off, clean and invalidate all of it by
+            // set and way, every level to the point of coherency: lines
+            // this program or an earlier one dirtied would otherwise shadow
+            // what the next one writes with its caches off, its page tables
+            // among them. The loop is the Arm Architecture Reference
+            // Manual's: CLIDR for the levels, CCSIDR for each one's lines,
+            // ways and sets.
+            "mrs x7, clidr_el1",
+            "ubfx x8, x7, #24, #3",
+            "lsl x8, x8, #1",
+            "cbz x8, 7f",
+            "mov x9, #0",
+            "2:",
+            "add x10, x9, x9, lsr #1",
+            "lsr x11, x7, x10",
+            "and x11, x11, #7",
+            "cmp x11, #2",
+            "b.lt 6f",
+            "msr csselr_el1, x9",
+            "isb",
+            "mrs x11, ccsidr_el1",
+            "and x12, x11, #7",
+            "add x12, x12, #4",
+            "ubfx x13, x11, #3, #10",
+            "clz w14, w13",
+            "ubfx x15, x11, #13, #15",
+            "3:",
+            "mov x16, x13",
+            "4:",
+            "lsl x17, x16, x14",
+            "orr x17, x17, x9",
+            "lsl x6, x15, x12",
+            "orr x17, x17, x6",
+            "dc cisw, x17",
+            "subs x16, x16, #1",
+            "b.ge 4b",
+            "subs x15, x15, #1",
+            "b.ge 3b",
+            "6:",
+            "add x9, x9, #2",
+            "cmp x8, x9",
+            "b.gt 2b",
+            "7:",
+            "dsb sy",
             "ic iallu",
             "tlbi alle3",
             "dsb sy",
@@ -215,6 +260,17 @@ pub unsafe fn leave(entry: usize, args: [u64; 4]) -> ! {
             in("x4") SCTLR_M_C_I,
             in("x5") entry,
             in("x6") 0u64,
+            in("x7") 0u64,
+            in("x8") 0u64,
+            in("x9") 0u64,
+            in("x10") 0u64,
+            in("x11") 0u64,
+            in("x12") 0u64,
+            in("x13") 0u64,
+            in("x14") 0u64,
+            in("x15") 0u64,
+            in("x16") 0u64,
+            in("x17") 0u64,
             options(noreturn, nostack),
         );
     }

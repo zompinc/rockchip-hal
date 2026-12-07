@@ -12,8 +12,7 @@
 
 use core::fmt::Write;
 use rockchip_hal::{
-    gpio::Pin,
-    grf, mmu, timer,
+    mmu, timer,
     uart::{CONSOLE_BAUD, Uart1, Uart2},
 };
 
@@ -21,9 +20,6 @@ use rockchip_hal::{
 mod aic;
 
 rockchip_hal::entry!(main);
-
-/// `GPIO3_D2`, the antenna select (see `grf::antenna_select`).
-const ANTENNA_SELECT: Pin = Pin::new(3, 26);
 
 /// How long to wait for a command's reply. Some controllers take over a
 /// second for some commands.
@@ -187,13 +183,7 @@ fn probe(hci: &mut Hci, uart: &mut Uart2) -> Result<(), HciError> {
 
     // Results with RSSI.
     hci.call(WRITE_INQUIRY_MODE, &[1])?;
-    // Which level of the antenna select pin hears the neighbours?
-    grf::antenna_select();
-    for high in [true, false] {
-        ANTENNA_SELECT.set_output(high);
-        writeln!(uart, "GPIO3_D2 {}:", if high { "high" } else { "low" }).ok();
-        inquiry(hci, uart)?;
-    }
+    inquiry(hci, uart)?;
     Ok(())
 }
 

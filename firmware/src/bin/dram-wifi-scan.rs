@@ -25,9 +25,6 @@ use rockchip_hal::{
 
 rockchip_hal::entry!(main);
 
-/// `GPIO3_D2`, the antenna select (see `grf::antenna_select`).
-const ANTENNA_SELECT: Pin = Pin::new(3, 26);
-
 /// How long a scan may take: 13 channels, active, well under this.
 const SCAN_TIMEOUT_US: u64 = 10_000_000;
 
@@ -129,22 +126,8 @@ fn run(host: &mut Host, uart: &mut Uart2) -> Result<(), boot::BootError> {
         wifi::cfm(wifi::id::MM_SET_COEX_REQ),
     )
     .map_err(chip("coexistence"))?;
-    // Experiment: which level of the antenna select pin hears the
-    // neighbours?
-    grf::antenna_select();
-    for (high, name) in [(true, "GPIO3_D2 high"), (false, "GPIO3_D2 low")] {
-        ANTENNA_SELECT.set_output(high);
-        timer::delay_us(1_000);
-        let (v0, v1) = grf::io_voltage_select();
-        writeln!(
-            uart,
-            "GPIO3_D2 driven {}, reads {}; IO_VSEL0 {v0:#06x}, IO_VSEL1 {v1:#06x}",
-            u8::from(high),
-            u8::from(ANTENNA_SELECT.is_high())
-        )
-        .ok();
-        scan(&mut aic, uart, vif, name)?;
-    }
+    grf::on_board_antenna();
+    scan(&mut aic, uart, vif, "on-board antenna")?;
     writeln!(uart, "wifi-scan: done").ok();
     Ok(())
 }

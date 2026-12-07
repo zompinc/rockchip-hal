@@ -43,6 +43,7 @@ const FIRMWARE: Firmware<'static> = Firmware {
 pub fn bring_up(uart: &mut Uart2) -> Result<(), boot::BootError> {
     grf::wifi_reg_on();
     grf::bt_reg_on();
+    grf::on_board_antenna();
     WL_REG_ON.set_output(false);
     BT_REG_ON.set_output(false);
     timer::delay_us(50_000);

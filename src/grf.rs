@@ -95,11 +95,19 @@ pub fn uart1_m0() {
 /// `GRF_GPIO3D_IOMUX_L`: functions of `GPIO3_D0` to `D3`.
 const GRF_GPIO3D_IOMUX_L: usize = GRF_BASE + 0x58;
 
-/// Makes `GPIO3_D2` a GPIO: on the ZERO 3W it picks the Wi-Fi module's
-/// antenna, on-board or the U.FL socket (Radxa's
-/// `radxa-zero3-external-antenna` overlay).
+/// Makes `GPIO3_D3` a GPIO: on the ZERO 3W it picks the Wi-Fi module's
+/// antenna. Radxa's Linux holds it low as `board-antenna` (active low), the
+/// on-board antenna; high selects the U.FL socket.
 pub fn antenna_select() {
-    mmio::write_masked(GRF_GPIO3D_IOMUX_L, 0x0700, 0);
+    mmio::write_masked(GRF_GPIO3D_IOMUX_L, 0x7000, 0);
+}
+
+/// Switches the Wi-Fi module to the on-board antenna, as Linux does. At
+/// its reset level the pin selects the U.FL socket, and with nothing
+/// plugged in there the radio hears almost nothing.
+pub fn on_board_antenna() {
+    antenna_select();
+    crate::gpio::Pin::new(3, 27).set_output(false);
 }
 
 /// The I/O domain voltage selections, `PMU_GRF_IO_VSEL0` and `VSEL1`: bit n

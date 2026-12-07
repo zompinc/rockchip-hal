@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! rockchip-run <elf> [--port PORT] [--until TEXT[|TEXT...]] [--timeout SECONDS]
-//!                    [--ddr BLOB] [--linux DIR [--bl31 ELF]]
+//!                    [--ddr BLOB] [--linux DIR [--bl31 ELF]] [--no-loader]
 //!                    [--input FILE --input-after TEXT]
 //! rockchip-run --version
 //! ```
@@ -24,6 +24,15 @@
 //! chip from software does not help: the boot ROM comes back on USB but runs
 //! nothing (`docs/manual-tests.md`).
 //!
+//! The resident loader (`dram-loader`, `docs/loader.md`) spares the boot
+//! ROM: if its USB serial port is present, the runner sends the program
+//! through it. If not, and the boot ROM is ready, the runner installs it
+//! first, when `dram-loader` and `dram-linux-boot` are built beside the
+//! program (`cargo build --release --features usb --bins`), and goes on
+//! through it; otherwise, or with `--no-loader`, the boot ROM runs the
+//! program as before. A program goes back to the loader by calling
+//! `loader::exit`.
+//!
 //! With `--linux`, the program must be `dram-linux-boot`, which boots Linux from
 //! the files ramroot makes in `DIR`, with Rockchip's BL31 from `--bl31`, else
 //! `rkbin/rk3568_bl31_v1.46.elf` (see `linux.rs`).
@@ -39,11 +48,13 @@
 
 mod fdt;
 mod linux;
+mod loader;
 mod maskrom;
 
 use object::{Object, ObjectSegment};
 use std::{
     env,
+    path::Path,
     process::{Command, ExitCode},
     time::{Duration, Instant},
 };
@@ -63,6 +74,8 @@ const DRAM_LOAD: u64 = 0;
 const DRAM_END: u64 = 0x0400_0000 - 0x10_0000;
 /// The pause between lines of `--input`.
 const INPUT_GAP: Duration = Duration::from_secs(2);
+/// How long the loader takes to come up on USB once installed.
+const LOADER_WAIT: Duration = Duration::from_secs(15);
 /// The DDR blob's default path, relative to the repository root.
 const DEFAULT_DDR_BLOB: &str = "rkbin/rk3566_ddr_1056MHz_v1.26.bin";
 /// BL31's default path, relative to the repository root.
@@ -86,6 +99,7 @@ struct Args {
     linux: Option<String>,
     bl31: Option<String>,
     input: Option<Input>,
+    no_loader: bool,
 }
 
 /// Lines to type into the console, once a line contains `after`.
@@ -105,6 +119,7 @@ fn parse_args() -> Result<Args> {
     let mut bl31 = None;
     let mut input = None;
     let mut input_after = None;
+    let mut no_loader = false;
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
@@ -113,6 +128,7 @@ fn parse_args() -> Result<Args> {
                 std::process::exit(0);
             }
             "--port" => port = Some(value("--port")?),
+            "--no-loader" => no_loader = true,
             "--ddr" => ddr = Some(value("--ddr")?),
             "--linux" => linux = Some(value("--linux")?),
             "--bl31" => bl31 = Some(value("--bl31")?),
@@ -149,6 +165,7 @@ fn parse_args() -> Result<Args> {
             (None, None) => None,
             _ => return Err("--input and --input-after go together".into()),
         },
+        no_loader,
     })
 }
 
@@ -156,6 +173,31 @@ fn parse_args() -> Result<Args> {
 /// `objcopy -O binary` makes them, where it runs, and how many bytes it
 /// takes in memory, `.bss` included.
 fn load_elf(path: &str) -> Result<(Place, Vec<u8>, u64)> {
+    let (base, image, mem_size, entry) = read_elf(path)?;
+    let end = base + image.len() as u64;
+    // The boot ROM picks the address and jumps to the start, so the program
+    // must start exactly there.
+    let place = match base {
+        SRAM_LOAD if end <= SRAM_END => Place::Sram,
+        DRAM_LOAD if end <= DRAM_END => Place::Dram,
+        _ => {
+            return Err(format!(
+                "{path}: occupies {base:#x}..{end:#x}; it must start at {SRAM_LOAD:#x} and \
+                 end by {SRAM_END:#x} (link.x), or start at {DRAM_LOAD:#x} and end by \
+                 {DRAM_END:#x} (link-dram.x)"
+            ));
+        }
+    };
+    if entry != base {
+        return Err(format!("{path}: entry {entry:#x}, not its start {base:#x}"));
+    }
+    Ok((place, image, mem_size))
+}
+
+/// A program's image from its first address, as `objcopy -O binary` makes
+/// it; that address; the bytes it takes in memory, `.bss` included; and its
+/// entry.
+fn read_elf(path: &str) -> Result<(u64, Vec<u8>, u64, u64)> {
     let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let file = object::File::parse(&*data).map_err(|e| format!("{path}: {e}"))?;
     let mem_end = file
@@ -180,32 +222,13 @@ fn load_elf(path: &str) -> Result<(Place, Vec<u8>, u64)> {
         .map(|(a, b)| a + b.len() as u64)
         .max()
         .unwrap_or(base);
-    // The boot ROM picks the address and jumps to the start, so the program
-    // must start exactly there.
-    let place = match base {
-        SRAM_LOAD if end <= SRAM_END => Place::Sram,
-        DRAM_LOAD if end <= DRAM_END => Place::Dram,
-        _ => {
-            return Err(format!(
-                "{path}: occupies {base:#x}..{end:#x}; it must start at {SRAM_LOAD:#x} and \
-                 end by {SRAM_END:#x} (link.x), or start at {DRAM_LOAD:#x} and end by \
-                 {DRAM_END:#x} (link-dram.x)"
-            ));
-        }
-    };
-    if file.entry() != base {
-        return Err(format!(
-            "{path}: entry {:#x}, not its start {base:#x}",
-            file.entry()
-        ));
-    }
     let too_big = |_| format!("{path}: image too large");
     let mut image = vec![0u8; usize::try_from(end - base).map_err(too_big)?];
     for (addr, bytes) in segments {
         let off = usize::try_from(addr - base).map_err(too_big)?;
         image[off..off + bytes.len()].copy_from_slice(bytes);
     }
-    Ok((place, image, mem_end - base))
+    Ok((base, image, mem_end - base, file.entry()))
 }
 
 fn pick_port(explicit: Option<String>) -> Result<String> {
@@ -216,6 +239,7 @@ fn pick_port(explicit: Option<String>) -> Result<String> {
     let usb: Vec<_> = ports
         .into_iter()
         .filter(|p| matches!(p.port_type, serialport::SerialPortType::UsbPort(_)))
+        .filter(|p| !loader::is_board(p))
         .map(|p| p.port_name)
         .collect();
     match usb.as_slice() {
@@ -393,15 +417,7 @@ fn append_linux(
         bl31: std::path::Path::new(bl31.unwrap_or(DEFAULT_BL31)),
         baud: BAUD,
     })?;
-    let at = mem_size.next_multiple_of(linux::PAYLOAD_ALIGN);
-    image.resize(usize::try_from(at).map_err(|e| e.to_string())?, 0);
-    image.extend(payload);
-    if image.len() as u64 > DRAM_END {
-        return Err(format!(
-            "the program and Linux take {:#x} bytes, past {DRAM_END:#x}",
-            image.len()
-        ));
-    }
+    let at = append_payload(image, mem_size, payload)?;
     for p in parts {
         eprintln!("rockchip-run: {p}");
     }
@@ -410,6 +426,55 @@ fn append_linux(
         image.len()
     );
     Ok(())
+}
+
+/// Appends `payload` after `dram-linux-boot`'s memory, where it looks for
+/// it; returns where it starts.
+fn append_payload(image: &mut Vec<u8>, mem_size: u64, payload: Vec<u8>) -> Result<u64> {
+    let at = mem_size.next_multiple_of(linux::PAYLOAD_ALIGN);
+    image.resize(usize::try_from(at).map_err(|e| e.to_string())?, 0);
+    image.extend(payload);
+    if image.len() as u64 > DRAM_END {
+        return Err(format!(
+            "dram-linux-boot and its payload take {:#x} bytes, past {DRAM_END:#x}",
+            image.len()
+        ));
+    }
+    Ok(at)
+}
+
+/// Installs the resident loader through the boot ROM, if it and
+/// `dram-linux-boot` are built beside `elf`: the DDR blob, then
+/// `dram-linux-boot` with the loader as its payload, which it copies to the
+/// top of DRAM and starts. Returns the loader's port, or `None` if they are
+/// not built.
+fn install_loader(elf: &str, ddr: Option<String>) -> Result<Option<String>> {
+    let dir = Path::new(elf).parent().unwrap_or(Path::new("."));
+    let (loader_elf, stub_elf) = (dir.join("dram-loader"), dir.join("dram-linux-boot"));
+    if !loader_elf.is_file() || !stub_elf.is_file() {
+        eprintln!(
+            "rockchip-run: no loader beside the program (cargo build --release --features usb \
+             --bins builds it); the boot ROM runs it"
+        );
+        return Ok(None);
+    }
+    let path = |p: &Path| p.to_string_lossy().into_owned();
+    let (_, mut stub, stub_mem) = load_elf(&path(&stub_elf))?;
+    let (base, image, mem, entry) = read_elf(&path(&loader_elf))?;
+    let payload = linux::copy_and_run(base, image, mem, entry);
+    append_payload(&mut stub, stub_mem, payload)?;
+    reach_maskrom()?;
+    let mut rom = maskrom::MaskRom::open()?;
+    set_up_dram(&mut rom, ddr)?;
+    let start = Instant::now();
+    rom.upload(maskrom::CODE_DRAM, &stub)?;
+    let port = loader::wait(LOADER_WAIT)
+        .ok_or("the loader did not come up on USB; its console output is on the board's UART2")?;
+    eprintln!(
+        "rockchip-run: loader installed at {base:#x} in {:.2} s, on {port}",
+        start.elapsed().as_secs_f64()
+    );
+    Ok(Some(port))
 }
 
 fn run() -> Result<bool> {
@@ -425,6 +490,37 @@ fn run() -> Result<bool> {
         .open()
         .map_err(|e| format!("{name}: {e}"))?;
     eprintln!("rockchip-run: {} on {name}", args.elf);
+    let via_loader = if args.no_loader {
+        None
+    } else if let Some(p) = loader::find() {
+        Some(p)
+    } else {
+        install_loader(&args.elf, args.ddr.clone())?
+    };
+    if let Some(loader_port) = via_loader {
+        let at = match place {
+            Place::Sram => SRAM_LOAD,
+            Place::Dram => DRAM_LOAD,
+        };
+        port.clear(serialport::ClearBuffer::Input)
+            .map_err(|e| e.to_string())?;
+        let start = Instant::now();
+        let (until, timeout) = (args.until, args.timeout);
+        let input = args.input;
+        let reader = std::thread::spawn(move || console(&mut *port, start, &until, timeout, input));
+        let mut loader = loader::Loader::open(&loader_port)?;
+        loader.write(at, &image)?;
+        loader.run(at)?;
+        eprintln!(
+            "rockchip-run: sent {} bytes through the loader on {loader_port} in {:.2} s; it \
+             runs at {at:#x}",
+            image.len(),
+            start.elapsed().as_secs_f64(),
+        );
+        return reader
+            .join()
+            .map_err(|_| "the console reader panicked".to_string());
+    }
     reach_maskrom()?;
     let mut rom = maskrom::MaskRom::open()?;
     let (code, at) = match place {
@@ -443,7 +539,17 @@ fn run() -> Result<bool> {
     let (until, timeout) = (args.until, args.timeout);
     let input = args.input;
     let reader = std::thread::spawn(move || console(&mut *port, start, &until, timeout, input));
-    let returned = rom.upload(code, &image)?;
+    let returned = match rom.upload(code, &image) {
+        Ok(r) => r,
+        // A program in the SRAM runs while its transfer is still open, so a
+        // failure at the end (it reset the chip, say) is not the program's:
+        // keep reading the console.
+        Err(e) if place == Place::Sram => {
+            eprintln!("rockchip-run: {e}; reading the console on");
+            false
+        }
+        Err(e) => return Err(e),
+    };
     eprintln!(
         "rockchip-run: sent {} bytes in {:.2} s; the boot ROM runs it at {at:#x}{}",
         image.len(),

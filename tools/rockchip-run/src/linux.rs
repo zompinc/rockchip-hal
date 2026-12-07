@@ -399,6 +399,24 @@ fn bl_params(kernel: u64, size: u64, dtb: u64) -> Vec<u8> {
 /// count x { kind u32, crc u32, dest u64, offset u64, len u64, dest_len u64 }
 /// data...
 /// ```
+/// The payload that has `dram-linux-boot` copy one image, `data`, to `dest`
+/// (zero-filling it to `mem_len` bytes) and jump to `entry`: how the
+/// resident loader is installed.
+pub fn copy_and_run(dest: u64, data: Vec<u8>, mem_len: u64, entry: u64) -> Vec<u8> {
+    table(
+        entry,
+        [0; 4],
+        &[Entry {
+            kind: COPY,
+            dest,
+            data,
+            dest_len: mem_len,
+            crc: 0,
+            what: "loader".into(),
+        }],
+    )
+}
+
 fn table(entry: u64, args: [u64; 4], entries: &[Entry]) -> Vec<u8> {
     const HEAD: usize = 8 * 8;
     const ENTRY: usize = 40;

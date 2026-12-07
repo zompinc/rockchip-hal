@@ -8,7 +8,7 @@
 
 use core::fmt::Write;
 use rockchip_hal::{
-    timer,
+    loader, timer,
     uart::{CONSOLE_BAUD, Uart2},
 };
 
@@ -82,16 +82,15 @@ fn main() -> ! {
     dump(&mut uart, "USB2PHY_GRF", USB2PHY_GRF, 0, 0x100);
     dump(&mut uart, "PIPE_GRF", PIPE_GRF, 0, 0x200);
     writeln!(uart, "usb-regs: done").ok();
-    loop {
-        core::hint::spin_loop();
-    }
+    // Back to the resident loader, if there is one.
+    uart.flush();
+    loader::exit();
 }
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     let mut uart = Uart2::steal();
     writeln!(uart, "\npanic: {info}").ok();
-    loop {
-        core::hint::spin_loop();
-    }
+    uart.flush();
+    loader::exit();
 }

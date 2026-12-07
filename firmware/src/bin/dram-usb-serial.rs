@@ -9,7 +9,7 @@
 
 use core::fmt::Write;
 use rockchip_hal::{
-    mmu, timer,
+    loader, mmu, timer,
     uart::{CONSOLE_BAUD, Uart2},
     usb::{
         self, DmaArea, Dwc3, Timer,
@@ -122,10 +122,11 @@ fn main() -> ! {
     idle();
 }
 
+/// Back to the resident loader, if there is one, once the console has
+/// printed everything.
 fn idle() -> ! {
-    loop {
-        core::hint::spin_loop();
-    }
+    Uart2::steal().flush();
+    loader::exit();
 }
 
 #[panic_handler]

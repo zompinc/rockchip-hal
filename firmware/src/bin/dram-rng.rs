@@ -91,9 +91,9 @@ fn measure(uart: &mut Uart2, samples: u32) -> Result<(), rockchip_hal::rng::Time
 }
 
 fn halt() -> ! {
-    loop {
-        core::hint::spin_loop();
-    }
+    // Back to the resident loader, if there is one.
+    Uart2::steal().flush();
+    rockchip_hal::loader::exit();
 }
 
 #[panic_handler]

@@ -52,9 +52,9 @@ fn main() -> ! {
         }
     };
     writeln!(uart, "bt-probe: {}", if ok { "done" } else { "failed" }).ok();
-    loop {
-        core::hint::spin_loop();
-    }
+    // Back to the resident loader, if there is one.
+    Uart2::steal().flush();
+    rockchip_hal::loader::exit();
 }
 
 #[derive(Debug)]
@@ -241,7 +241,7 @@ fn inquiry(hci: &mut Hci, uart: &mut Uart2) -> Result<(), HciError> {
 fn panic(info: &core::panic::PanicInfo) -> ! {
     let mut uart = Uart2::steal();
     writeln!(uart, "\npanic: {info}").ok();
-    loop {
-        core::hint::spin_loop();
-    }
+    // Back to the resident loader, if there is one.
+    Uart2::steal().flush();
+    rockchip_hal::loader::exit();
 }

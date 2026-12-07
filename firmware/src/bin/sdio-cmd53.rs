@@ -50,9 +50,9 @@ fn main() -> ! {
         Ok((passed, total)) => writeln!(uart, "cmd53: {passed} of {total} passed").ok(),
         Err((step, e)) => writeln!(uart, "cmd53: stopped at {step}: {e:?}").ok(),
     };
-    loop {
-        core::hint::spin_loop();
-    }
+    // Back to the resident loader, if there is one.
+    Uart2::steal().flush();
+    rockchip_hal::loader::exit();
 }
 
 /// Runs every check, going on past failed ones. Returns how many passed of
@@ -128,7 +128,7 @@ fn run(host: &mut Host, uart: &mut Uart2) -> Result<(usize, usize), (&'static st
 fn panic(info: &core::panic::PanicInfo) -> ! {
     let mut uart = Uart2::steal();
     writeln!(uart, "\npanic: {info}").ok();
-    loop {
-        core::hint::spin_loop();
-    }
+    // Back to the resident loader, if there is one.
+    Uart2::steal().flush();
+    rockchip_hal::loader::exit();
 }

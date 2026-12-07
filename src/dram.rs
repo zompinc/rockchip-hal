@@ -7,6 +7,9 @@ use crate::{grf::PMU_GRF_BASE, mmio};
 pub const BASE: usize = 0;
 /// The DRAM on the 1 GB Radxa ZERO 3W.
 pub const SIZE: usize = 1 << 30;
+/// The end of the DRAM programs may use: the resident loader is above
+/// ([`crate::loader::BASE`]).
+pub const PROGRAM_END: usize = crate::loader::BASE;
 
 /// `PMU_GRF_OS_REG0` to `11`: scratch registers that survive a reset. The DDR
 /// blob describes the DRAM it found in `OS_REG2` and `OS_REG3`, which U-Boot's
@@ -22,8 +25,9 @@ pub fn os_reg(n: usize) -> u32 {
 }
 
 /// Writes a word unique to its address every `step` bytes from `start` to the
-/// end of DRAM, then reads them all back. Returns how many words matched, or
-/// the first address that did not. Everything from `start` on is lost.
+/// end of the DRAM programs may use ([`PROGRAM_END`]), then reads them all
+/// back. Returns how many words matched, or the first address that did not.
+/// Everything from `start` on is lost.
 ///
 /// # Errors
 ///
@@ -38,7 +42,7 @@ pub fn check(start: usize, step: usize) -> Result<usize, usize> {
         "unaligned DRAM check"
     );
     assert!(
-        (BASE..BASE + SIZE).contains(&start),
+        (BASE..PROGRAM_END).contains(&start),
         "DRAM check outside DRAM"
     );
     // DRAM ends below 4 GiB, so the address fits in a word.
@@ -47,11 +51,11 @@ pub fn check(start: usize, step: usize) -> Result<usize, usize> {
         reason = "DRAM addresses fit in 32 bits"
     )]
     let pattern = |addr: usize| (addr as u32) ^ 0xA5A5_5A5A;
-    for addr in (start..BASE + SIZE).step_by(step) {
+    for addr in (start..PROGRAM_END).step_by(step) {
         mmio::write(addr, pattern(addr));
     }
     let mut good = 0;
-    for addr in (start..BASE + SIZE).step_by(step) {
+    for addr in (start..PROGRAM_END).step_by(step) {
         if mmio::read(addr) != pattern(addr) {
             return Err(addr);
         }

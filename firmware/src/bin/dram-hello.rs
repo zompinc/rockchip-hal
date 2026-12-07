@@ -7,7 +7,7 @@
 
 use core::fmt::Write;
 use rockchip_hal::{
-    dram, timer,
+    dram, loader, timer,
     uart::{CONSOLE_BAUD, Uart2},
 };
 
@@ -44,22 +44,21 @@ fn main() -> ! {
         Ok(words) => writeln!(
             uart,
             "dram: {words} words from {CHECK_FROM:#x} to {:#x} read back in {ms} ms",
-            dram::BASE + dram::SIZE
+            dram::PROGRAM_END
         ),
         Err(addr) => writeln!(uart, "dram: FAILED at {addr:#x}"),
     }
     .ok();
 
-    loop {
-        core::hint::spin_loop();
-    }
+    // Back to the resident loader, if there is one.
+    uart.flush();
+    loader::exit();
 }
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     let mut uart = Uart2::steal();
     writeln!(uart, "\npanic: {info}").ok();
-    loop {
-        core::hint::spin_loop();
-    }
+    uart.flush();
+    loader::exit();
 }

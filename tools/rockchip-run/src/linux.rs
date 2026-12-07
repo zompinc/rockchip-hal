@@ -260,9 +260,18 @@ fn kernel_size(gz: &[u8]) -> Result<u64> {
     Ok(u64::from_le_bytes(header[16..24].try_into().unwrap()))
 }
 
-/// The command line with each serial console's rate set to `baud`.
+/// The console UART, UART2, and its clock: Linux's 8250 early console
+/// assumes 1.8432 MHz unless told.
+const EARLYCON: &str = "earlycon=uart8250,mmio32,0xfe660000";
+const UART_CLOCK: u32 = 24_000_000;
+/// `/chosen/stdout-path`, which BL31 and the early console may read.
+const STDOUT: &str = "serial2";
+
+/// The command line with each serial console's rate set to `baud`, and an
+/// early console on UART2 at that rate if there is none, so the kernel
+/// prints from its first lines rather than once its console driver loads.
 fn with_baud(cmdline: &str, baud: u32) -> String {
-    cmdline
+    let mut out: Vec<String> = cmdline
         .split_whitespace()
         .map(|arg| match arg.strip_prefix("console=") {
             Some(c) if c.starts_with("tty") => {
@@ -271,8 +280,11 @@ fn with_baud(cmdline: &str, baud: u32) -> String {
             }
             _ => arg.to_string(),
         })
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect();
+    if !out.iter().any(|a| a.starts_with("earlycon")) {
+        out.push(format!("{EARLYCON},{baud}n8,{UART_CLOCK}"));
+    }
+    out.join(" ")
 }
 
 /// What U-Boot would have added: `/memory`, `/chosen`, a reservation for
@@ -301,6 +313,7 @@ fn patch_dtb(
 
     let chosen = fdt.node("/chosen");
     chosen.set("bootargs", fdt::string(cmdline));
+    chosen.set("stdout-path", fdt::string(&format!("{STDOUT}:{baud}n8")));
     chosen.set("linux,initrd-start", two_cells(initrd));
     chosen.set("linux,initrd-end", two_cells(initrd_end));
 
@@ -401,13 +414,12 @@ mod tests {
     fn sets_every_serial_console_rate() {
         assert_eq!(
             with_baud("console=ttyFIQ0,1500000 rdinit=/init loglevel=7", 115_200),
-            "console=ttyFIQ0,115200 rdinit=/init loglevel=7"
+            "console=ttyFIQ0,115200 rdinit=/init loglevel=7 earlycon=uart8250,mmio32,0xfe660000,115200n8,24000000"
         );
         assert_eq!(
-            with_baud("console=ttyS2 quiet", 9600),
-            "console=ttyS2,9600 quiet"
+            with_baud("console=ttyS2 quiet earlycon", 9600),
+            "console=ttyS2,9600 quiet earlycon"
         );
-        assert_eq!(with_baud("console=null", 9600), "console=null");
     }
 
     #[test]

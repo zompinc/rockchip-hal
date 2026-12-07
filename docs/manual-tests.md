@@ -81,3 +81,14 @@ Start each run from a fresh boot ROM (hibernate the PC with `scripts/cycle-run.s
   - Linux's 8250 early console on UART2 prints garbage at 115,200 (with the 24 MHz clock given), until the FIQ console starts; `rockchip-run` adds none.
 - `dram-usb-serial` (2026-12-07, through `scripts/cycle-run.sh`): stops the boot ROM's USB device in 1 ms, and ferrix's driver is running 53 ms later; bus reset at 183 ms, connected at high speed at 234 ms, configured at 300 ms after start. Windows 11 binds `usbser` and names the port COM20 ("USB Serial Device"); a line written to it comes back. `stop` ends cleanly after two minutes.
 - `dram-usb-serial` with its own `SerialPort` (2026-12-07): Windows 11 sees `1209:0010` as a composite device with only the serial port, binds `usbser` (COM21) and a line comes back; configured 324 ms after start. The first hibernate afterwards left the boot ROM unable to run code; the second brought it back.
+
+## The resident loader
+
+1. `cargo build --release --features usb --bins`, then from a fresh boot ROM (one hibernate) `cargo run --release --bin dram-hello -- --until "dram:"`. The runner prints `loader installed at 0x3f000000 ... on COMn`, then `sent ... bytes through the loader`, and the hello line follows.
+   - `the loader did not come up on USB`: the loader's banner and errors are on the console; `USB did not halt` points at `usb::stop_boot_rom_device`.
+1. Run it again, then `usb-regs` and `dram-usb-serial` (whose port echoes a line), with no hibernate between them. Each prints `sent ... through the loader`, and the console shows the loader's banner after each program ends.
+   - The run after one program hangs: something that program left in the caches or the USB controller. `mmu::leave` cleans the whole data cache, which fixed exactly that after `dram-usb-serial`.
+
+### Results, 2026-12-07
+
+Installed in 0.43-0.63 s; a whole `cargo run` through the loader took 0.54 s. `dram-hello`, `usb-regs`, `dram-usb-serial` (echo on COM21), `dram-rng` and `sdio-id` each ran and came back, with no hibernate between them. Before `leave` cleaned the cache, the run after `dram-usb-serial` hung.

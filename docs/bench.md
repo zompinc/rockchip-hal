@@ -13,6 +13,8 @@ Rockchip's `Rockusb` driver package, if installed, binds to the board in place o
 
 ## Resetting
 
+Programs that end or panic go back to the resident loader ([loader.md](loader.md)), so only the first run after a power-up needs the boot ROM, and with it a hibernate. A program that hangs, resets the chip or boots Linux still needs one.
+
 Of the methods in `zomp-bench`, only the last works for this board today (details in [manual-tests.md](manual-tests.md)):
 
 1. In software (`cru::reset`, an RK817 restart): the boot ROM comes back on USB, but hangs.
@@ -25,6 +27,6 @@ WAKE_HOST=root@router ROCKCHIP_PORT=COM3 scripts/cycle-run.sh run.log \
   --bin irq-tick -- --until "irq-tick: done|irq-tick: failed" --timeout 30
 ```
 
-The board is back when `rockchip-run` prints `sent ... bytes` and the program's banner follows.
+The board is back when `rockchip-run` prints `sent ... bytes` and the program's banner follows. A plain `cargo run` (`rockchip-run`) then installs the loader on its own when `dram-loader` is built (`cargo build --release --features usb --bins`).
 
 Once Linux has run on the board (`rockchip-run --linux`), the next hibernate leaves the boot ROM unable to run code, even after Linux powered off, and the one after that brings it back: 4 of 4 times on 2026-12-07, against 12 of 12 hibernates working before Linux first ran. The cause is not known; something Linux sets, perhaps in the RK817, outlasts one power cut. `cycle-run.sh` hibernates a second time when the boot ROM is not ready.

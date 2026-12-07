@@ -151,8 +151,10 @@ pub fn pack(opts: &Options) -> Result<(Vec<u8>, Vec<String>)> {
         .map(|e| format!("{:#010x}: {}", e.dest, e.what))
         .chain([format!("command line: {cmdline}")])
         .collect();
-    // BL31 takes its parameters in x0 and the platform's (a DTB) in x1.
-    Ok((table(bl31_entry, [PARAMS, DTB, 0, 0], &entries), what))
+    // BL31 takes its parameters in x0. x1 may carry the platform's, which
+    // U-Boot makes its own DTB; given the kernel's, Rockchip's BL31 hangs
+    // before its first output, so it gets none.
+    Ok((table(bl31_entry, [PARAMS, 0, 0, 0], &entries), what))
 }
 
 fn copy(dest: u64, data: Vec<u8>, what: String) -> Entry {

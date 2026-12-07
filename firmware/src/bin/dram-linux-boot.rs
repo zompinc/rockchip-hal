@@ -76,12 +76,7 @@ fn main() -> ! {
     .ok();
     match unpack(&mut uart) {
         Ok((entry, args)) => {
-            let (mut entry, mut args) = (entry, args);
-            // BL31 without the DTB in x1, to test whether it chokes on it.
-            if option_env!("LINUX_BOOT_NO_FDT").is_some() {
-                writeln!(uart, "dram-linux-boot: x1 0, not the DTB").ok();
-                args[1] = 0;
-            }
+            let mut entry = entry;
             match option_env!("LINUX_BOOT_PROBE") {
                 // Skips BL31: tests the hand-over and the probe themselves.
                 Some("direct") => {

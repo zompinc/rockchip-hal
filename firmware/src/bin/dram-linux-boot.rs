@@ -76,13 +76,22 @@ fn main() -> ! {
     .ok();
     match unpack(&mut uart) {
         Ok((entry, args)) => {
-            if option_env!("LINUX_BOOT_PROBE").is_some() {
-                writeln!(
-                    uart,
-                    "dram-linux-boot: BL31 enters the probe, not the kernel"
-                )
-                .ok();
-                probe_instead_of_kernel(args[0]);
+            let mut entry = entry;
+            match option_env!("LINUX_BOOT_PROBE") {
+                // Skips BL31: tests the hand-over and the probe themselves.
+                Some("direct") => {
+                    writeln!(uart, "dram-linux-boot: entering the probe, not BL31").ok();
+                    entry = bl33_probe as unsafe extern "C" fn() as usize;
+                }
+                Some(_) => {
+                    writeln!(
+                        uart,
+                        "dram-linux-boot: BL31 enters the probe, not the kernel"
+                    )
+                    .ok();
+                    probe_instead_of_kernel(args[0]);
+                }
+                None => {}
             }
             writeln!(
                 uart,
@@ -314,7 +323,18 @@ extern "C" fn bl33_report(x0: u64) -> ! {
     unsafe {
         core::arch::asm!("mrs {}, CurrentEL", out(reg) el, options(nomem, nostack));
     };
-    let mut uart = Uart2::new(CONSOLE_BAUD);
+    // Only UART2's own registers, which Linux also drives from the normal
+    // world: the clock and pin registers `Uart2::new` writes may be secure
+    // once BL31 runs. 24 MHz / (16 x 115,200) rounds to 13; 8N1.
+    write(LCR, 0x83);
+    write(UART2_BASE, 13);
+    write(UART2_BASE + 4, 0);
+    write(LCR, 0x03);
+    let put = |b: u8| {
+        // LSR bit 5: the transmit holding register is empty.
+        while read(UART2_BASE + 0x14) & 0x20 == 0 {}
+        write(UART2_BASE, u32::from(b));
+    };
     for (label, value) in [
         (
             "
@@ -324,20 +344,18 @@ bl33-probe: EL ",
         (" x0 ", x0),
         (" divisor ", u64::from(divisor)),
     ] {
-        for &b in label.as_bytes() {
-            uart.write_byte(b);
-        }
+        label.bytes().for_each(put);
         for shift in (0..16).rev() {
             let nibble = (value >> (4 * shift)) & 0xF;
-            uart.write_byte(b"0123456789abcdef"[usize::try_from(nibble).unwrap_or(0)]);
+            put(b"0123456789abcdef"[usize::try_from(nibble).unwrap_or(0)]);
         }
     }
-    for &b in b"
+    b"
 bl33-probe: done
 "
-    {
-        uart.write_byte(b);
-    }
+    .iter()
+    .copied()
+    .for_each(put);
     halt()
 }
 

@@ -331,6 +331,31 @@ pub fn assoc_response(request: &[u8], bssid: [u8; 6], aid: u16) -> Option<[u8; 4
     Some(f)
 }
 
+/// A received data frame's Ethernet fields: destination, source, type and
+/// payload.
+pub type Ethernet<'a> = ([u8; 6], [u8; 6], u16, &'a [u8]);
+
+/// The Ethernet fields of data frame `frame`. Handles frames to the access
+/// point (to the distribution system) with or without a quality of service
+/// field, carrying `LLC/SNAP`; `None` for anything else.
+#[must_use]
+pub fn data_to_ethernet(frame: &[u8]) -> Option<Ethernet<'_>> {
+    let (fc, flags) = (*frame.first()?, *frame.get(1)?);
+    // Data or QoS data, to the distribution system only.
+    if fc & 0x0C != 0x08 || flags & 0x03 != 0x01 {
+        return None;
+    }
+    let header = if fc & 0x80 != 0 { 26 } else { 24 };
+    let src = frame.get(10..16)?.try_into().ok()?;
+    let dest = frame.get(16..22)?.try_into().ok()?;
+    let snap = frame.get(header..header + 8)?;
+    if snap[..6] != [0xAA, 0xAA, 3, 0, 0, 0] {
+        return None;
+    }
+    let ethertype = u16::from_be_bytes([snap[6], snap[7]]);
+    Some((dest, src, ethertype, &frame[header + 8..]))
+}
+
 /// The rates in association request `request` (Supported Rates, then
 /// Extended Supported Rates), up to 12, in `ME_STA_ADD_REQ`'s rate set
 /// form: the count, then the rates.
@@ -613,6 +638,21 @@ mod tests {
         let p = sta_add(&[1, 2, 3, 4, 5, 6], &r, 1, 0);
         assert_eq!(p[..8], [1, 2, 3, 4, 5, 6, 6, 0x82]);
         assert_eq!(p[124..130], [1, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn data_frames_unwrap_to_ethernet() {
+        // The T90's DHCP discover, as it arrived (head only).
+        let f = [
+            0x08, 0x01, 0x3A, 0x01, 0xCC, 0xC8, 0x37, 0x3D, 0x17, 0x88, 0x7E, 0x19, 0x18, 0xD5,
+            0x47, 0xC8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x60, 0xF7, 0xAA, 0xAA, 0x03, 0x00,
+            0x00, 0x00, 0x08, 0x00, 0x45, 0x10,
+        ];
+        let (dest, src, ty, payload) = data_to_ethernet(&f).unwrap();
+        assert_eq!(dest, [0xFF; 6]);
+        assert_eq!(src, [0x7E, 0x19, 0x18, 0xD5, 0x47, 0xC8]);
+        assert_eq!(ty, 0x0800);
+        assert_eq!(payload, [0x45, 0x10]);
     }
 
     #[test]

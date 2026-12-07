@@ -55,6 +55,8 @@ const HOST_DESC: usize = 28;
 const TX_MGMT: u16 = 1 << 3;
 /// The voice queue, which Linux uses for management frames.
 const QUEUE_VO: u8 = 3;
+/// The best-effort queue, for ordinary data.
+const QUEUE_BE: u8 = 1;
 
 /// The task id the host sends from (Linux's `DRV_TASK_ID`).
 const DRIVER_TASK: u16 = 100;
@@ -363,6 +365,34 @@ impl<'h, 'b> Aic8800<'h, 'b> {
         Ok(())
     }
 
+    /// Sends `payload` (what follows an Ethernet header) from interface
+    /// `vif` to station `sta`, addressed `dest` from `src` with Ethernet
+    /// type `ethertype`: the firmware builds the 802.11 header, as for
+    /// Linux's `rwnx_start_xmit`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoBuffer`] and the SDIO layer's.
+    ///
+    /// # Panics
+    ///
+    /// If `payload` does not fit in [`MAX_SEND`].
+    pub fn send_data(
+        &mut self,
+        vif: u8,
+        sta: u8,
+        dest: [u8; 6],
+        src: [u8; 6],
+        ethertype: u16,
+        payload: &[u8],
+    ) -> Result<(), Error> {
+        let len = data_frame(&mut self.tx, vif, sta, (dest, src, ethertype), payload);
+        self.wait_for_room(len)?;
+        self.card
+            .write_blocks(1, reg::WR_FIFO, false, &self.tx[..len])?;
+        Ok(())
+    }
+
     /// Waits up to `timeout_us` for the chip to send something, reads it and
     /// calls `on_packet` with each packet in it.
     ///
@@ -512,6 +542,33 @@ pub fn mgmt_frame(buf: &mut [u8], vif: u8, sta: u8, frame: &[u8]) -> usize {
     len
 }
 
+/// Lays out Ethernet payload `payload` for the air in `buf`, as
+/// [`mgmt_frame`] but with the Ethernet header's fields (`dest`, `src`,
+/// type) in the descriptor and no flags. Returns the length.
+///
+/// # Panics
+///
+/// If the result does not fit in `buf`.
+#[must_use]
+pub fn data_frame(
+    buf: &mut [u8],
+    vif: u8,
+    sta: u8,
+    (dest, src, ethertype): ([u8; 6], [u8; 6], u16),
+    payload: &[u8],
+) -> usize {
+    let len = mgmt_frame(buf, vif, sta, payload);
+    let d = &mut buf[4..4 + HOST_DESC];
+    d[8..14].copy_from_slice(&dest);
+    d[14..20].copy_from_slice(&src);
+    // Big-endian, as it is on the wire; Linux copies it from the header.
+    d[20..22].copy_from_slice(&ethertype.to_be_bytes());
+    d[22] = QUEUE_BE;
+    d[23] = 0;
+    d[26..28].fill(0);
+    len
+}
+
 /// The packets in one read from the chip, as Linux's
 /// `aicwf_process_rxframes` walks it: one after another, each starting with
 /// its length (0 ends the list) and type. A configuration packet (type bit
@@ -609,6 +666,19 @@ pub fn revision(word: u32) -> (u8, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_frame_carries_the_ethernet_header_in_the_descriptor() {
+        let mut buf = [0xAA; 1024];
+        let len = data_frame(&mut buf, 0, 2, ([1; 6], [2; 6], 0x0800), &[9; 20]);
+        assert_eq!(len, 512);
+        assert_eq!(buf[..3], [48, 0, TYPE_DATA]);
+        assert_eq!(buf[4..6], [20, 0]);
+        assert_eq!(buf[12..18], [1; 6]);
+        assert_eq!(buf[18..24], [2; 6]);
+        assert_eq!(buf[24..32], [8, 0, QUEUE_BE, 0, 0, 2, 0, 0]);
+        assert_eq!(buf[32..52], [9; 20]);
+    }
 
     #[test]
     fn mgmt_frame_has_header_descriptor_then_frame() {

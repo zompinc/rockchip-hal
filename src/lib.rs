@@ -23,6 +23,7 @@ pub mod grf;
 pub mod i2c;
 mod mmio;
 pub mod mmu;
+pub mod net;
 pub mod rk817;
 #[cfg(feature = "rt")]
 pub mod rt;

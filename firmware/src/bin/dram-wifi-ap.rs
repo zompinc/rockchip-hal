@@ -2,8 +2,9 @@
 //! starts an open access point, `rockchip-hal` on channel 11, the way Linux's
 //! `aic8800_fdrv` starts one for hostapd. Then it listens for two minutes,
 //! answering authentication and association requests as hostapd would for
-//! an open network and printing what comes next: the station is added to the
-//! firmware and its port opened, so data frames from it come up. Ends with `wifi-ap: ...`.
+//! an open network: the station is added to the firmware and its port
+//! opened. Then it leases the phone 192.168.4.2 over DHCP and answers ARP
+//! and ping for its own 192.168.4.1. Ends with `wifi-ap: ...`.
 //!
 //! Needs the firmware files: `sh scripts/fetch-aic-firmware.sh`, then
 //! `cargo run --release --features aic-firmware --bin dram-wifi-ap`.
@@ -19,7 +20,7 @@ use rockchip_hal::{
         wifi,
     },
     gpio::Pin,
-    grf, mmu,
+    grf, mmu, net,
     sdio::Card,
     sdmmc::Host,
     timer,
@@ -35,6 +36,11 @@ const WL_REG_ON: Pin = Pin::new(0, 16);
 const SSID: &[u8] = b"rockchip-hal";
 /// Channel 11, 2462 MHz: the quietest of 1, 6 and 11 at the bench.
 const CHANNEL: u8 = 11;
+/// The board's address on the network.
+const IP: [u8; 4] = [192, 168, 4, 1];
+/// The address it leases to a phone.
+const LEASE: [u8; 4] = [192, 168, 4, 2];
+
 /// How long to listen once the access point is up.
 const LISTEN_US: u64 = 120_000_000;
 
@@ -192,12 +198,14 @@ struct Seen {
     messages: u32,
     /// Requests to answer once the read is done, as it holds the chip.
     pending: [Option<Request>; 4],
+    /// The station's index in the firmware, once added.
+    sta: Option<u8>,
 }
 
 /// A request frame kept for its answer.
 #[derive(Clone, Copy)]
 struct Request {
-    bytes: [u8; 256],
+    bytes: [u8; 600],
     len: usize,
 }
 
@@ -211,7 +219,7 @@ impl Seen {
                     0x40 => (&mut self.probes, "probe request", false),
                     0xB0 => (&mut self.auths, "authentication", true),
                     0x00 => (&mut self.assocs, "association request", true),
-                    f if f & 0x0C == 0x08 => (&mut self.data, "data", false),
+                    f if f & 0x0C == 0x08 => (&mut self.data, "data", true),
                     _ => (&mut self.other_frames, "frame", false),
                 };
                 *count += 1;
@@ -228,8 +236,8 @@ impl Seen {
                     .ok();
                 }
                 if answer {
-                    let len = frame.len().min(256);
-                    let mut bytes = [0; 256];
+                    let len = frame.len().min(600);
+                    let mut bytes = [0; 600];
                     bytes[..len].copy_from_slice(&frame[..len]);
                     if let Some(slot) = self.pending.iter_mut().find(|p| p.is_none()) {
                         *slot = Some(Request { bytes, len });
@@ -257,6 +265,12 @@ impl Seen {
         vif: u8,
         bssid: [u8; 6],
     ) -> Result<(), aic8800::Error> {
+        let mut out = [0; 600];
+        let responder = net::Responder {
+            mac: bssid,
+            ip: IP,
+            lease: LEASE,
+        };
         for slot in &mut self.pending {
             let Some(req) = slot.take() else { continue };
             let req = &req.bytes[..req.len];
@@ -284,6 +298,7 @@ impl Seen {
                     rates[0]
                 )
                 .ok();
+                self.sta = Some(sta);
                 aic.send_frame(vif, sta, &f)?;
                 aic.request(
                     wifi::id::ME_SET_CONTROL_PORT_REQ,
@@ -292,6 +307,22 @@ impl Seen {
                     wifi::cfm(wifi::id::ME_SET_CONTROL_PORT_REQ),
                 )?;
                 "association response, port open"
+            } else if let Some((_, src, ethertype, payload)) = wifi::data_to_ethernet(req) {
+                let (Some(sta), Some(reply)) = (
+                    self.sta,
+                    responder.respond(src, ethertype, payload, &mut out),
+                ) else {
+                    continue;
+                };
+                aic.send_data(
+                    vif,
+                    sta,
+                    reply.dest,
+                    bssid,
+                    reply.ethertype,
+                    &out[..reply.len],
+                )?;
+                reply.what
             } else {
                 "nothing (not open-system)"
             };

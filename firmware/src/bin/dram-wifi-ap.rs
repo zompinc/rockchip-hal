@@ -1,9 +1,9 @@
 //! Milestone 6: boots the AIC8800D80's firmware (as `dram-aic-boot`) and
 //! starts an open access point, `rockchip-hal` on channel 11, the way Linux's
 //! `aic8800_fdrv` starts one for hostapd. Then it listens for two minutes,
-//! counting the frames that come in (probe requests, authentications,
-//! association requests) without answering them: a phone sees the network
-//! but cannot join it yet. Ends with `wifi-ap: ...`.
+//! answering authentication and association requests as hostapd would for
+//! an open network and printing what comes next. The firmware does not
+//! know the station yet, so a phone associates but cannot send data. Ends with `wifi-ap: ...`.
 //!
 //! Needs the firmware files: `sh scripts/fetch-aic-firmware.sh`, then
 //! `cargo run --release --features aic-firmware --bin dram-wifi-ap`.
@@ -169,6 +169,8 @@ fn run(host: &mut Host, uart: &mut Uart2) -> Result<(), boot::BootError> {
             Ok(()) | Err(aic8800::Error::Timeout) => {}
             Err(e) => return Err(chip("listen")(e)),
         }
+        seen.answer(uart, &mut aic, vif, mac)
+            .map_err(chip("answer"))?;
         if timer::now_us() - report >= 10_000_000 {
             report = timer::now_us();
             seen.report(uart, (report - listen) / 1_000_000);
@@ -185,8 +187,18 @@ struct Seen {
     probes: u32,
     auths: u32,
     assocs: u32,
+    data: u32,
     other_frames: u32,
     messages: u32,
+    /// Requests to answer once the read is done, as it holds the chip.
+    pending: [Option<Request>; 4],
+}
+
+/// A request frame kept for its answer.
+#[derive(Clone, Copy)]
+struct Request {
+    bytes: [u8; 64],
+    len: usize,
 }
 
 impl Seen {
@@ -194,21 +206,30 @@ impl Seen {
         match packet {
             Packet::Data(_, frame) => {
                 let fc = frame.first().copied().unwrap_or(0);
-                let from = frame.get(10..16).unwrap_or(&[]);
-                let (count, name) = match fc {
-                    0x40 => (&mut self.probes, "probe request"),
-                    0xB0 => (&mut self.auths, "authentication"),
-                    0x00 => (&mut self.assocs, "association request"),
-                    _ => (&mut self.other_frames, "frame"),
+                let from = wifi::frame_source(frame).unwrap_or(&[]);
+                let (count, name, answer) = match fc {
+                    0x40 => (&mut self.probes, "probe request", false),
+                    0xB0 => (&mut self.auths, "authentication", true),
+                    0x00 => (&mut self.assocs, "association request", true),
+                    0x08 | 0x88 => (&mut self.data, "data", false),
+                    _ => (&mut self.other_frames, "frame", false),
                 };
                 *count += 1;
-                if *count <= 3 {
+                if *count <= 6 {
                     writeln!(
                         uart,
                         "  {name} (fc {fc:02x}) from {from:02x?}, {} bytes",
                         frame.len()
                     )
                     .ok();
+                }
+                if answer {
+                    let len = frame.len().min(64);
+                    let mut bytes = [0; 64];
+                    bytes[..len].copy_from_slice(&frame[..len]);
+                    if let Some(slot) = self.pending.iter_mut().find(|p| p.is_none()) {
+                        *slot = Some(Request { bytes, len });
+                    }
                 }
             }
             Packet::Message(id, params) => {
@@ -223,11 +244,37 @@ impl Seen {
         }
     }
 
+    /// Answers the requests kept: authentication with success, association
+    /// with success and association id 1.
+    fn answer(
+        &mut self,
+        uart: &mut Uart2,
+        aic: &mut Aic8800<'_, '_>,
+        vif: u8,
+        bssid: [u8; 6],
+    ) -> Result<(), aic8800::Error> {
+        for slot in &mut self.pending {
+            let Some(req) = slot.take() else { continue };
+            let req = &req.bytes[..req.len];
+            let sent = if let Some(f) = wifi::auth_response(req, bssid) {
+                aic.send_frame(vif, 0xFF, &f)?;
+                "authentication response"
+            } else if let Some(f) = wifi::assoc_response(req, bssid, 1) {
+                aic.send_frame(vif, 0xFF, &f)?;
+                "association response"
+            } else {
+                "nothing (not open-system)"
+            };
+            writeln!(uart, "  sent {sent}").ok();
+        }
+        Ok(())
+    }
+
     fn report(&self, uart: &mut Uart2, secs: u64) {
         writeln!(
             uart,
-            "{secs:4} s: {} probe requests, {} authentications, {} association requests, {} other frames, {} messages",
-            self.probes, self.auths, self.assocs, self.other_frames, self.messages
+            "{secs:4} s: {} probe requests, {} authentications, {} association requests, {} data, {} other frames, {} messages",
+            self.probes, self.auths, self.assocs, self.data, self.other_frames, self.messages
         )
         .ok();
     }

@@ -47,6 +47,14 @@ const CHIP_BUFFER: usize = 1536;
 
 /// SDIO header type of a configuration message (command or response).
 const TYPE_CFG_CMD_RSP: u8 = 0x11;
+/// The packet type of a frame for the air (`aicwf_sdio_aggr`).
+const TYPE_DATA: u8 = 0x01;
+/// The host descriptor before a frame for the air (`struct hostdesc`).
+const HOST_DESC: usize = 28;
+/// `TXU_CNTRL_MGMT`: the frame is an 802.11 management frame, whole.
+const TX_MGMT: u16 = 1 << 3;
+/// The voice queue, which Linux uses for management frames.
+const QUEUE_VO: u8 = 3;
 
 /// The task id the host sends from (Linux's `DRV_TASK_ID`).
 const DRIVER_TASK: u16 = 100;
@@ -314,6 +322,14 @@ impl<'h, 'b> Aic8800<'h, 'b> {
     /// If `params` does not fit in [`MAX_SEND`].
     pub fn send(&mut self, id: u16, dest: u16, params: &[u8]) -> Result<(), Error> {
         let len = frame(&mut self.tx, id, dest, params);
+        self.wait_for_room(len)?;
+        self.card
+            .write_blocks(1, reg::WR_FIFO, false, &self.tx[..len])?;
+        Ok(())
+    }
+
+    /// Waits until the chip has room for `len` bytes, when it says.
+    fn wait_for_room(&mut self, len: usize) -> Result<(), Error> {
         let end = timer::now_us() + FLOW_TIMEOUT_US;
         while self.flow_control {
             let free = usize::from(self.card.read_byte(1, reg::FLOW_CTRL)?);
@@ -325,6 +341,23 @@ impl<'h, 'b> Aic8800<'h, 'b> {
             }
             timer::delay_us(200);
         }
+        Ok(())
+    }
+
+    /// Sends 802.11 management frame `frame` (header included) from
+    /// interface `vif` to station `sta` (`0xFF` for one the firmware does
+    /// not know yet), as Linux's `rwnx_start_mgmt_xmit` does.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoBuffer`] and the SDIO layer's.
+    ///
+    /// # Panics
+    ///
+    /// If `frame` does not fit in [`MAX_SEND`].
+    pub fn send_frame(&mut self, vif: u8, sta: u8, frame: &[u8]) -> Result<(), Error> {
+        let len = mgmt_frame(&mut self.tx, vif, sta, frame);
+        self.wait_for_room(len)?;
         self.card
             .write_blocks(1, reg::WR_FIFO, false, &self.tx[..len])?;
         Ok(())
@@ -442,6 +475,43 @@ pub enum Packet<'a> {
     Other(u8, &'a [u8]),
 }
 
+/// Lays out management frame `frame` for the air in `buf` as Linux's
+/// `aicwf_sdio_aggr` does: the packet header (length of descriptor and
+/// frame, type, CRC), the host descriptor, the frame, padding to 4 bytes,
+/// then a 4-byte tail and padding to a whole block. Returns the length.
+///
+/// # Panics
+///
+/// If the result does not fit in `buf`.
+#[must_use]
+pub fn mgmt_frame(buf: &mut [u8], vif: u8, sta: u8, frame: &[u8]) -> usize {
+    let body = HOST_DESC + frame.len();
+    let total = 4 + body;
+    let mut len = total.next_multiple_of(4);
+    if !len.is_multiple_of(usize::from(BLOCK)) {
+        len = (len + 4).next_multiple_of(usize::from(BLOCK));
+    }
+    let buf = &mut buf[..len];
+    buf.fill(0);
+    let [lo, hi, ..] = body.to_le_bytes();
+    buf[0] = lo;
+    buf[1] = hi & 0x0F;
+    buf[2] = TYPE_DATA;
+    buf[3] = crc8(&buf[..3]);
+    let d = &mut buf[4..4 + HOST_DESC];
+    let frame_len = u16::try_from(frame.len()).expect("frame too long");
+    d[0..2].copy_from_slice(&frame_len.to_le_bytes());
+    // Ethernet addresses and type stay zero for a management frame; then
+    // queue, TID (none), interface, station, flags.
+    d[22] = QUEUE_VO;
+    d[23] = 0xFF;
+    d[24] = vif;
+    d[25] = sta;
+    d[26..28].copy_from_slice(&TX_MGMT.to_le_bytes());
+    buf[4 + HOST_DESC..total].copy_from_slice(frame);
+    len
+}
+
 /// The packets in one read from the chip, as Linux's
 /// `aicwf_process_rxframes` walks it: one after another, each starting with
 /// its length (0 ends the list) and type. A configuration packet (type bit
@@ -539,6 +609,20 @@ pub fn revision(word: u32) -> (u8, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mgmt_frame_has_header_descriptor_then_frame() {
+        let mut buf = [0xAA; 1024];
+        let frame = [0xB0; 30];
+        let len = mgmt_frame(&mut buf, 1, 0xFF, &frame);
+        assert_eq!(len, 512);
+        assert_eq!(buf[..3], [58, 0, TYPE_DATA]);
+        assert_eq!(buf[3], crc8(&buf[..3]));
+        assert_eq!(buf[4..6], [30, 0]);
+        assert_eq!(buf[26..32], [QUEUE_VO, 0xFF, 1, 0xFF, 8, 0]);
+        assert_eq!(buf[32..62], frame);
+        assert!(buf[62..512].iter().all(|&b| b == 0));
+    }
 
     #[test]
     fn header_crc_matches_the_linux_driver() {

@@ -278,6 +278,54 @@ pub fn open_beacon(ssid: &[u8], channel: u8, mac: [u8; 6]) -> Beacon {
     }
 }
 
+/// The 24-byte header of a management frame of subtype `fc` (the first
+/// byte of frame control) to `to`, from and BSSID `bssid`.
+fn mgmt_header(fc: u8, to: &[u8], bssid: [u8; 6]) -> [u8; 24] {
+    let mut h = [0; 24];
+    h[0] = fc;
+    h[4..10].copy_from_slice(&to[..6]);
+    h[10..16].copy_from_slice(&bssid);
+    h[16..22].copy_from_slice(&bssid);
+    h
+}
+
+/// The sender of management frame `frame`, if it is long enough.
+#[must_use]
+pub fn frame_source(frame: &[u8]) -> Option<&[u8]> {
+    frame.get(10..16)
+}
+
+/// The answer to open-system authentication request `request` (algorithm
+/// 0, sequence 1): sequence 2, success. `None` for any other request.
+#[must_use]
+pub fn auth_response(request: &[u8], bssid: [u8; 6]) -> Option<[u8; 30]> {
+    let body = request.get(24..30)?;
+    if request[0] != 0xB0 || body[..4] != [0, 0, 1, 0] {
+        return None;
+    }
+    let mut f = [0; 30];
+    f[..24].copy_from_slice(&mgmt_header(0xB0, frame_source(request)?, bssid));
+    f[24..30].copy_from_slice(&[0, 0, 2, 0, 0, 0]);
+    Some(f)
+}
+
+/// The association response (success) to association request `request`,
+/// giving the station association id `aid`: capabilities as in the beacon,
+/// and its rates. `None` if `request` is not an association request.
+#[must_use]
+pub fn assoc_response(request: &[u8], bssid: [u8; 6], aid: u16) -> Option<[u8; 40]> {
+    if request.first() != Some(&0x00) {
+        return None;
+    }
+    let mut f = [0; 40];
+    f[..24].copy_from_slice(&mgmt_header(0x10, frame_source(request)?, bssid));
+    f[24..26].copy_from_slice(&0x0021u16.to_le_bytes());
+    // Status 0, then the id with its top two bits set, as 802.11 sends it.
+    f[28..30].copy_from_slice(&(aid | 0xC000).to_le_bytes());
+    f[30..40].copy_from_slice(&[1, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24]);
+    Some(f)
+}
+
 /// `APM_SET_BEACON_IE_REQ` for interface `vif`.
 #[must_use]
 pub fn set_beacon(vif: u8, beacon: &Beacon) -> [u8; 516] {
@@ -477,6 +525,29 @@ mod tests {
         assert_eq!(f[50..53], [3, 1, 11]);
         assert_eq!(usize::from(b.tim_offset), 53);
         assert_eq!(f[53..], [5, 4, 0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn auth_and_assoc_responses_go_back_to_the_sender() {
+        let bssid = [2, 0, 0, 0, 0, 1];
+        let sta = [7, 6, 5, 4, 3, 2];
+        let mut req = [0; 30];
+        req[0] = 0xB0;
+        req[10..16].copy_from_slice(&sta);
+        req[24..30].copy_from_slice(&[0, 0, 1, 0, 0, 0]);
+        let r = auth_response(&req, bssid).unwrap();
+        assert_eq!(r[4..10], sta);
+        assert_eq!(r[10..16], bssid);
+        assert_eq!(r[24..30], [0, 0, 2, 0, 0, 0]);
+        req[26] = 3;
+        assert!(auth_response(&req, bssid).is_none());
+
+        let mut assoc = [0; 40];
+        assoc[10..16].copy_from_slice(&sta);
+        let r = assoc_response(&assoc, bssid, 1).unwrap();
+        assert_eq!(r[0], 0x10);
+        assert_eq!(r[4..10], sta);
+        assert_eq!(r[24..32], [0x21, 0, 0, 0, 1, 0xC0, 1, 8]);
     }
 
     #[test]

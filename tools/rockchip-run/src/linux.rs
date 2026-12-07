@@ -21,7 +21,7 @@
 //! | `0x1000_0000`  | where the stub moves the payload first    |
 
 use crate::fdt::{self, Fdt};
-use object::{Object, ObjectSegment};
+use object::Object;
 use std::io::Read;
 use std::path::Path;
 
@@ -166,28 +166,41 @@ fn copy(dest: u64, data: Vec<u8>, what: String) -> Entry {
     }
 }
 
-/// BL31's loadable segments, each zero-filled to its size in memory.
+/// BL31's loadable segments, each at its physical (load) address and
+/// zero-filled to its size in memory. They are not all where they run: one
+/// that runs in the PMU's SRAM loads into DRAM, and BL31 copies it over
+/// itself, so the virtual address would leave a hole in BL31.
 fn bl31(path: &Path) -> Result<Vec<Entry>> {
+    use object::read::elf::{ElfFile64, ProgramHeader};
     let data = std::fs::read(path).map_err(|e| {
         format!(
             "BL31 {}: {e} (scripts/fetch-ddr-blob.sh downloads it)",
             path.display()
         )
     })?;
-    let file = object::File::parse(&*data).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = ElfFile64::<object::Endianness>::parse(&*data)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let endian = file.endian();
     let mut out = Vec::new();
-    for s in file.segments() {
-        let bytes = s.data().map_err(|e| e.to_string())?;
-        if s.size() == 0 {
+    for ph in file.elf_program_headers() {
+        if ph.p_type(endian) != object::elf::PT_LOAD || ph.p_memsz(endian) == 0 {
             continue;
         }
+        let bytes = ph
+            .data(endian, &*data)
+            .map_err(|()| format!("{}: a segment is out of range", path.display()))?;
         out.push(Entry {
             kind: COPY,
-            dest: s.address(),
+            dest: ph.p_paddr(endian),
             data: bytes.to_vec(),
-            dest_len: s.size(),
+            dest_len: ph.p_memsz(endian),
             crc: 0,
-            what: format!("BL31, {} bytes ({} from the file)", s.size(), bytes.len()),
+            what: format!(
+                "BL31, {} bytes ({} from the file), runs at {:#x}",
+                ph.p_memsz(endian),
+                bytes.len(),
+                ph.p_vaddr(endian)
+            ),
         });
     }
     if out.is_empty() {

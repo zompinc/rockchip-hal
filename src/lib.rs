@@ -32,5 +32,7 @@ pub mod sdio;
 pub mod sdmmc;
 pub mod timer;
 pub mod uart;
+#[cfg(feature = "usb-device")]
+pub mod usb;
 #[cfg(feature = "wpa")]
 pub mod wpa;

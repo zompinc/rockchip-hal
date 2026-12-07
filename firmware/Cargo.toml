@@ -45,6 +45,8 @@ bluetooth = [
 ]
 # Programs that run WPA2's four-way handshake (dram-wifi-ap).
 wpa = ["rockchip-hal/wpa"]
+# Programs that use the OTG port as a USB device.
+usb = ["rockchip-hal/usb-device"]
 
 [[bin]]
 name = "dram-aic-boot"
@@ -65,3 +67,7 @@ required-features = ["aic-firmware"]
 [[bin]]
 name = "dram-bt-host"
 required-features = ["aic-firmware", "bluetooth"]
+
+[[bin]]
+name = "dram-usb-serial"
+required-features = ["usb"]

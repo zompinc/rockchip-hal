@@ -51,13 +51,14 @@ jobs:
           (cd tools/rockchip-run && cargo fmt --check)
 
       # On the board's target (the default in .cargo/config.toml): the
-      # library with its default, fewest and all features, and the programs.
+      # library with its default, fewest and all features, and the programs
+      # (with those features that need no fetched files).
       - name: Clippy
         run: |
           cargo clippy --release -p rockchip-hal --lib -- -D warnings
           cargo clippy --release -p rockchip-hal --lib --no-default-features -- -D warnings
           cargo clippy --release -p rockchip-hal --lib --all-features -- -D warnings
-          cargo clippy --release -p rockchip-hal-firmware --bins -- -D warnings
+          cargo clippy --release -p rockchip-hal-firmware --features usb --bins -- -D warnings
           (cd tools/rockchip-run && cargo clippy --all-targets -- -D warnings)
 
       # The host tool's tests, and the library's unit tests (message layouts,
@@ -77,4 +78,4 @@ jobs:
           (cd tools/rockchip-run && cargo doc --no-deps)
 
       - name: Build programs
-        run: cargo build --release -p rockchip-hal-firmware --bins
+        run: cargo build --release -p rockchip-hal-firmware --features usb --bins

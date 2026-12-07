@@ -164,8 +164,11 @@ fn run(host: &mut Host, uart: &mut Uart2) -> Result<(), boot::BootError> {
     let listen = timer::now_us();
     let mut report = listen;
     while timer::now_us() - listen < LISTEN_US {
-        aic.poll(1_000_000, |packet| seen.take(uart, packet))
-            .map_err(chip("listen"))?;
+        // A quiet second is no error: the firmware beacons by itself.
+        match aic.poll(1_000_000, |packet| seen.take(uart, packet)) {
+            Ok(()) | Err(aic8800::Error::Timeout) => {}
+            Err(e) => return Err(chip("listen")(e)),
+        }
         if timer::now_us() - report >= 10_000_000 {
             report = timer::now_us();
             seen.report(uart, (report - listen) / 1_000_000);

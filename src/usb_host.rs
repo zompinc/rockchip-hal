@@ -6,9 +6,11 @@
 //! of USB2 PHY 0 and, for USB 3, combo PHY 0. The boot ROM leaves it powered,
 //! clocked and out of reset, but in device mode. [`power_up`] makes it a
 //! USB 2 host: it turns its USB 3 port off in the pipe GRF (so combo PHY 0
-//! needs no setting up) and resets the core into host mode. The PHY's host
-//! port already takes its suspend control from the controller (`0x1d2` in
-//! its GRF, as Linux leaves it).
+//! needs no setting up), resets the core into host mode and sets its UTMI
+//! to the PHY's 16 bits. It also opens DRAM to the controller's DMA, which
+//! the boot ROM's DDR firewall keeps for secure masters. The PHY's host port
+//! already takes its suspend control from the controller (`0x1d2` in its
+//! GRF, as Linux leaves it).
 //!
 //! The driver is logic over three traits, which this module implements:
 //! [`Xhci`] for the registers, [`Uncached`] for the memory the controller
@@ -33,10 +35,22 @@ const GCTL: usize = 0xc110;
 const GCTL_PRTCAPDIR_MASK: u32 = 3 << 12;
 const GCTL_PRTCAP_HOST: u32 = 1 << 12;
 const GCTL_CORESOFTRESET: u32 = 1 << 11;
+/// `GUSB2PHYCFG`: the USB 2 PHY's interface.
+const GUSB2PHYCFG: usize = 0xc200;
+/// Its UTMI width: 16 bits.
+const PHYIF_16_BIT: u32 = 1 << 3;
+/// Its turnaround time, in PHY clocks: bits 13:10.
+const USBTRDTIM_MASK: u32 = 0xf << 10;
+/// The turnaround a 16-bit UTMI needs.
+const USBTRDTIM_16_BIT: u32 = 5 << 10;
 /// The pipe GRF's `USB3OTG1_CON1`: `0x0181` turns the controller's USB 3
 /// port off, `0x1100` (the boot ROM's) on; values from Linux's combo PHY
 /// driver.
 const PIPE_GRF_USB3OTG1_CON1: usize = 0xfdc5_0144;
+/// The DDR firewall's region 0: its top and base, in 128 KiB blocks.
+const FIREWALL_DDR_RGN0: usize = 0xfe20_0000;
+/// Region 0 as the first 1 MiB: top 8 blocks (less one) and base 0.
+const RGN0_FIRST_MIB: u32 = 7 << 16;
 const USB3_PORT_OFF: u16 = 0x0181;
 
 /// The controller's registers, by offset from its base.
@@ -57,10 +71,22 @@ impl Registers for Xhci {
 /// [`ferrix_usb_host::xhci::Controller::start`]: its USB 3 port off, then a
 /// core reset into host mode.
 pub fn power_up() {
+    // The boot ROM leaves the DDR firewall's region 0 over all of DRAM, as
+    // secure, which the controller, a non-secure master, gets bus errors from
+    // on its first DMA. TF-A's `sgrf_init` shrinks it to the first 1 MiB
+    // before Linux runs; this does the same.
+    mmio::write(FIREWALL_DDR_RGN0, RGN0_FIRST_MIB);
     mmio::write_masked(PIPE_GRF_USB3OTG1_CON1, 0xffff, USB3_PORT_OFF);
     let control = mmio::read(BASE + GCTL);
     mmio::write(BASE + GCTL, control | GCTL_CORESOFTRESET);
     timer::delay_us(1_000);
+    // The PHY's UTMI is 16 bits wide (Linux's `utmi_wide`); the core comes
+    // out of reset set for 8.
+    let phy = mmio::read(BASE + GUSB2PHYCFG);
+    mmio::write(
+        BASE + GUSB2PHYCFG,
+        (phy & !USBTRDTIM_MASK) | PHYIF_16_BIT | USBTRDTIM_16_BIT,
+    );
     let control = (control & !(GCTL_PRTCAPDIR_MASK | GCTL_CORESOFTRESET)) | GCTL_PRTCAP_HOST;
     mmio::write(BASE + GCTL, control);
     timer::delay_us(1_000);

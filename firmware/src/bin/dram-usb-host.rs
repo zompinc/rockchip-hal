@@ -215,6 +215,7 @@ fn watch_root_port<H: Host>(hc: &mut H, uart: &mut Uart2, bus: &mut Bus, port: u
             match hc.reset_root_port(port) {
                 RootReset::Ready(speed) => {
                     hc.clear_root_changes(port);
+                    writeln!(uart, "usb-host: port {port}: {speed:?} speed").ok();
                     let place = Place {
                         root_port: port,
                         route: 0,

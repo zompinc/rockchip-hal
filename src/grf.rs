@@ -126,3 +126,16 @@ pub fn io_voltage_select() -> (u32, u32) {
 pub fn i2c0() {
     mmio::write_masked(PMU_GRF_GPIO0B_IOMUX_L, 0x0770, 0x0110);
 }
+
+/// `GRF_GPIO3B_IOMUX_H`: `GPIO3_B4` to `B7`, three bits each.
+const GRF_GPIO3B_IOMUX_H: usize = GRF_BASE + 0x4C;
+/// `GRF_IOFUNC_SEL1`: bit 0 routes I2C3 to its M1 pins.
+const GRF_IOFUNC_SEL1: usize = GRF_BASE + 0x304;
+
+/// Routes I2C3 to its M1 pins, `GPIO3_B5` (SCL) and `GPIO3_B6` (SDA),
+/// function 4, as Linux's `i2c3m1_xfer`: the bus of the ZERO 3W's USB-C
+/// controller ([`crate::typec`]).
+pub fn i2c3_m1() {
+    mmio::write_masked(GRF_IOFUNC_SEL1, 1, 1);
+    mmio::write_masked(GRF_GPIO3B_IOMUX_H, 0x0770, 0x0440);
+}

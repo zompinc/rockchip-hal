@@ -1,12 +1,15 @@
 //! Rockchip's I2C controllers (Linux's `rk3x`), polled, as the bus master.
 //!
-//! Only I2C0 so far: the RK817 power chip's bus on the ZERO 3W. Register map
+//! I2C0, the RK817 power chip's bus on the ZERO 3W, and I2C3, its USB-C
+//! controller's. Register map
 //! and the order of operations from Linux's `i2c-rk3x.c`.
 
 use crate::{cru, grf, mmio, timer};
 
 /// Base address of I2C0.
 pub const I2C0_BASE: usize = 0xFDD4_0000;
+/// Base address of I2C3.
+pub const I2C3_BASE: usize = 0xFE5C_0000;
 
 const CON: usize = 0x00;
 const CLKDIV: usize = 0x04;
@@ -69,7 +72,24 @@ impl I2c {
     pub fn i2c0() -> Self {
         cru::i2c0_clock();
         grf::i2c0();
-        let i2c = Self { base: I2C0_BASE };
+        Self::new(I2C0_BASE)
+    }
+
+    /// I2C3 on its M1 pins (`GPIO3_B5` SCL, `GPIO3_B6` SDA), with its clock
+    /// from the 24 MHz crystal: a little under 100 kHz. Call [`timer::init`]
+    /// first.
+    #[must_use]
+    pub fn i2c3() -> Self {
+        cru::i2c3_clock();
+        grf::i2c3_m1();
+        // The first transfer times out more often if it starts as soon as
+        // the pins switch over.
+        timer::delay_us(5_000);
+        Self::new(I2C3_BASE)
+    }
+
+    fn new(base: usize) -> Self {
+        let i2c = Self { base };
         i2c.write(CON, 0);
         i2c.write(IEN, 0);
         i2c.write(IPD, INT_ALL);

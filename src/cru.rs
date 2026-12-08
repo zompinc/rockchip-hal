@@ -89,6 +89,33 @@ pub fn i2c0_clock() {
     mmio::write_masked(PMU_CLKSEL_CON3, 0x7F, 8 - 1);
 }
 
+/// `CLKSEL_CON71`: bits 9:8 pick `clk_i2c`, shared by I2C1 to I2C5.
+const CLKSEL_CON71: usize = BASE + 0x100 + 71 * 4;
+/// `clk_i2c` from `xin24m`.
+const I2C_SEL_MASK: u16 = 0b11 << 8;
+const I2C_SEL_XIN24M: u16 = 2 << 8;
+/// `CLKGATE_CON30`: bit 4 gates `pclk_i2c3`, bit 5 `clk_i2c3`.
+const CLKGATE_CON30: usize = BASE + 0x300 + 30 * 4;
+const I2C3_GATES: u16 = 1 << 4 | 1 << 5;
+/// `CLKGATE_CON32`: bit 10 gates `clk_i2c`.
+const CLKGATE_CON32: usize = BASE + 0x300 + 32 * 4;
+const I2C_GATE: u16 = 1 << 10;
+
+/// `SOFTRST_CON22`: bit 6 resets `pclk_i2c3`'s side, bit 7 `clk_i2c3`'s.
+const SOFTRST_CON22: usize = BASE + 0x400 + 22 * 4;
+const I2C3_RESETS: u16 = 1 << 6 | 1 << 7;
+
+/// Gives I2C3 its clocks, from the 24 MHz crystal, and takes it out of
+/// reset: it reads as out of reset after the boot ROM, yet does not start a
+/// transfer until the reset is released. Bits from Linux's `clk-rk3568.c`
+/// and `rockchip,rk3568-cru.h`.
+pub fn i2c3_clock() {
+    mmio::write_masked(SOFTRST_CON22, I2C3_RESETS, 0);
+    mmio::write_masked(CLKSEL_CON71, I2C_SEL_MASK, I2C_SEL_XIN24M);
+    mmio::write_masked(CLKGATE_CON32, I2C_GATE, 0);
+    mmio::write_masked(CLKGATE_CON30, I2C3_GATES, 0);
+}
+
 /// `DCTL` of the OTG port's DWC3 controller, the boot ROM's MaskROM device.
 /// Clearing `RUN_STOP` (bit 31) drops the pull-up: the host sees the device
 /// leave. Offsets from Linux's `dwc3/core.h`.

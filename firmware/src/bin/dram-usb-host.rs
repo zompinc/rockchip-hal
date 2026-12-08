@@ -13,7 +13,8 @@
 use core::fmt::Write;
 use rockchip_hal::{
     aoa::{self, Identity},
-    loader, mmu, timer,
+    i2c::I2c,
+    loader, mmu, timer, typec,
     uart::{CONSOLE_BAUD, Uart2},
     usb_host::{
         self, Timer, Uncached, Xhci,
@@ -144,6 +145,12 @@ fn main() -> ! {
         timer::current_el()
     )
     .ok();
+    // The host port's CC pins say "device" until the USB-C controller is
+    // told otherwise; a hub or a phone then waits for, or becomes, the host.
+    match typec::source(&mut I2c::i2c3()) {
+        Ok(id) => writeln!(uart, "usb-host: USB-C controller {id:#04x}: source").ok(),
+        Err(e) => writeln!(uart, "usb-host: USB-C controller: {e:?}").ok(),
+    };
     usb_host::power_up();
     let Some(bytes) = area_bytes(&Xhci) else {
         writeln!(uart, "usb-host: failed: too many scratchpad pages").ok();

@@ -17,17 +17,25 @@ mkdir -p "$out"
 adb() { command adb -s "$ADB_SERIAL" "$@"; }
 
 adb logcat -c
+# The accessory dialog stays hidden behind a lock screen: wake the device
+# and dismiss the lock (one without a PIN) now and before each look.
+awake() {
+  adb shell input keyevent KEYCODE_WAKEUP
+  adb shell wm dismiss-keyguard
+}
+awake
 adb shell am start -n com.zomp.rockchiphal.aoaecho/.MainActivity > /dev/null
 adb logcat -v time -s AoaEcho:I > "$out/android.log" 2>&1 &
 logcat=$!
 (cd "$here" && cargo run -q --release --features usb --bin dram-usb-host -- \
-  --until "usb-host: accessory: done|usb-host: done|usb-host: failed|panic" \
+  --until "usb-host: done|usb-host: failed|panic" \
   --timeout 150) > "$out/board.log" 2>&1 &
 board=$!
 
 # Tap OK (button1) on the accessory dialog, one that names rockchip-hal,
 # whenever it shows, while the board runs.
 while kill -0 $board 2> /dev/null; do
+  awake
   adb shell uiautomator dump /sdcard/aoa-ui.xml > /dev/null 2>&1
   ui=$(adb shell cat /sdcard/aoa-ui.xml 2> /dev/null)
   case $ui in

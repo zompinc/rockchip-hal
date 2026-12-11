@@ -49,7 +49,8 @@ const HUB_RESET_US: u64 = 500_000;
 const MAX_DEVICES: usize = 8;
 /// USB's hub class.
 const CLASS_HUB: u8 = 9;
-/// How many one-second reads the accessory gets to answer.
+/// How many reads the accessory gets to answer, each as long as the driver
+/// waits for a bulk transfer (about 9 s).
 const READS: u32 = 10;
 /// How many one-second tries the greeting gets: the device takes it only
 /// once an app has opened the accessory, which may wait for the user to
@@ -87,6 +88,10 @@ struct Device {
 struct Bus {
     devices: [Option<Device>; MAX_DEVICES],
     next_address: u8,
+    /// Whether this program has started accessory mode on a device yet.
+    accessory_started: bool,
+    /// Whether an accessory has echoed the greeting: the program ends.
+    accessory_done: bool,
 }
 
 impl Bus {
@@ -147,11 +152,7 @@ fn main() -> ! {
     // The host port's CC pins say "device" until the USB-C controller is
     // told otherwise; a hub or a phone then waits for, or becomes, the host.
     match typec::source() {
-        Ok((id, tries)) => writeln!(
-            uart,
-            "usb-host: USB-C controller {id:#04x}: source ({tries} tries)"
-        )
-        .ok(),
+        Ok(id) => writeln!(uart, "usb-host: USB-C controller {id:#04x}: source").ok(),
         Err(e) => writeln!(uart, "usb-host: USB-C controller: {e:?}").ok(),
     };
     usb_host::power_up();
@@ -185,10 +186,12 @@ fn main() -> ! {
     let mut bus = Bus {
         devices: [None; MAX_DEVICES],
         next_address: 1,
+        accessory_started: false,
+        accessory_done: false,
     };
     let until = timer::now_us() + WATCH_US;
     let mut next_hub_poll = 0;
-    while timer::now_us() < until {
+    while timer::now_us() < until && !bus.accessory_done {
         for port in 0..root_ports {
             watch_root_port(&mut hc, &mut uart, &mut bus, port);
         }
@@ -445,10 +448,14 @@ fn set_up<H: Host>(
             device.hub_ports
         )
         .ok();
-    } else if aoa::is_accessory(d.vendor, d.product) {
-        accessory(hc, uart, target, &configuration)?;
+    } else if aoa::is_accessory(d.vendor, d.product) && bus.accessory_started {
+        bus.accessory_done = accessory(hc, uart, target, &configuration)?;
     } else {
-        ask_for_accessory_mode(hc, uart, target)?;
+        // A device already in accessory mode was left so by an earlier run
+        // (VBUS never drops, so it never sees an unplug), and its app may
+        // still hold that session: start accessory mode afresh, which the
+        // accessory function also answers.
+        bus.accessory_started |= ask_for_accessory_mode(hc, uart, target)?;
     }
     bus.devices[slot] = Some(device);
     Ok(())
@@ -488,15 +495,16 @@ fn set_up_hub<H: Host>(hc: &mut H, target: &Target) -> Result<u8, Error> {
 
 /// Asks the device which AOA version it speaks; if any, sends the identity
 /// and starts accessory mode, after which it leaves the bus and comes back.
+/// Returns whether it started it.
 fn ask_for_accessory_mode<H: Host>(
     hc: &mut H,
     uart: &mut Uart2,
     target: &Target,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let mut version = [0u8; 2];
     match hc.control(target, &setup(aoa::GET_PROTOCOL, 2), Data::In(&mut version)) {
         Ok(2) if u16::from_le_bytes(version) >= 1 => {}
-        _ => return Ok(()),
+        _ => return Ok(false),
     }
     writeln!(
         uart,
@@ -515,24 +523,26 @@ fn ask_for_accessory_mode<H: Host>(
         "usb-host: accessory mode started; the device comes back as one"
     )
     .ok();
-    Ok(())
+    Ok(true)
 }
 
 /// Talks to a device in accessory mode: configures it, writes a greeting to
-/// its bulk OUT endpoint and prints what comes back.
+/// its bulk OUT endpoint and prints the first answer. Returns whether the
+/// exchange ran to the end; a device already in accessory mode when started
+/// again leaves the bus twice, and the link to the first comeback is lost.
 fn accessory<H: Host>(
     hc: &mut H,
     uart: &mut Uart2,
     target: &Target,
     configuration: &Configuration,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let Some((inward, outward)) = configuration
         .interfaces()
         .iter()
         .find_map(|i| Some((i.bulk_in?, i.bulk_out?)))
     else {
         writeln!(uart, "usb-host: accessory: no bulk pair").ok();
-        return Ok(());
+        return Ok(false);
     };
     hc.control(
         target,
@@ -567,17 +577,19 @@ fn accessory<H: Host>(
             Ok(n) => {
                 let text = core::str::from_utf8(&buffer[..n]).unwrap_or("(not UTF-8)");
                 writeln!(uart, "usb-host: accessory: got {n} bytes: {text}").ok();
+                break;
             }
             Err(Error::Timeout) => {}
             Err(e) => {
-                writeln!(uart, "usb-host: accessory: read failed: {e:?}").ok();
-                break;
+                writeln!(uart, "usb-host: accessory: lost: {e:?}").ok();
+                hc.close_bulk(pair);
+                return Ok(false);
             }
         }
     }
     hc.close_bulk(pair);
     writeln!(uart, "usb-host: accessory: done").ok();
-    Ok(())
+    Ok(true)
 }
 
 /// Back to the resident loader, if there is one.

@@ -25,7 +25,8 @@ awake() {
 }
 awake
 adb shell am start -n com.zomp.rockchiphal.aoaecho/.MainActivity > /dev/null
-adb logcat -v time -s AoaEcho:I > "$out/android.log" 2>&1 &
+# adb itself, not the function: $! must be the process to kill.
+command adb -s "$ADB_SERIAL" logcat -v time -s AoaEcho:I > "$out/android.log" 2>&1 &
 logcat=$!
 (cd "$here" && cargo run -q --release --features usb --bin dram-usb-host -- \
   --until "usb-host: done|usb-host: failed|panic" \

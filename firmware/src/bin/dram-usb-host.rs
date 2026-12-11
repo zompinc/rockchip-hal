@@ -5,7 +5,7 @@
 //! An Android device it asks to become an Android Open Accessory peer
 //! ([`rockchip_hal::aoa`]); when the device comes back in accessory mode, it
 //! writes a greeting to its bulk OUT endpoint and prints what the app on the
-//! other end writes back for 10 s.
+//! other end writes back.
 
 #![no_std]
 #![no_main]
@@ -49,13 +49,13 @@ const HUB_RESET_US: u64 = 500_000;
 const MAX_DEVICES: usize = 8;
 /// USB's hub class.
 const CLASS_HUB: u8 = 9;
-/// How many reads the accessory gets to answer, each as long as the driver
-/// waits for a bulk transfer (about 9 s).
-const READS: u32 = 10;
-/// How many one-second tries the greeting gets: the device takes it only
-/// once an app has opened the accessory, which may wait for the user to
-/// allow it.
-const SENDS: u32 = 30;
+/// How long the greeting is offered: the device takes it only once an app
+/// has opened the accessory, which may wait for the user to allow it. Each
+/// try waits as long as the driver does for a bulk transfer (10 s), so it
+/// can run over by that much.
+const GREETING_US: u64 = 60_000_000;
+/// How long the accessory gets to answer, give or take one 10 s read.
+const ANSWER_US: u64 = 20_000_000;
 /// What the board says it is.
 const IDENTITY: Identity<'static> = Identity {
     manufacturer: "Zomp",
@@ -221,8 +221,8 @@ fn main() -> ! {
 /// unplugged.
 fn watch_root_port<H: Host>(hc: &mut H, uart: &mut Uart2, bus: &mut Bus, port: u32) {
     let parent = Parent::Root(port);
-    let connected = hc.root_port(port).connected;
-    match (connected, bus.child(parent)) {
+    let status = hc.root_port(port);
+    match (status.connected, bus.child(parent)) {
         (true, None) => {
             timer::delay_us(DEBOUNCE_US);
             match hc.reset_root_port(port) {
@@ -247,7 +247,9 @@ fn watch_root_port<H: Host>(hc: &mut H, uart: &mut Uart2, bus: &mut Bus, port: u
                 }
             }
         }
-        (false, Some(child)) => {
+        // Gone, or gone and back since the last look (an Android device
+        // started in accessory mode leaves twice): set up afresh next time.
+        (_, Some(child)) if !status.connected || status.changed => {
             hc.clear_root_changes(port);
             bus.remove(hc, uart, child);
         }
@@ -563,16 +565,17 @@ fn accessory<H: Host>(
         inward.1
     )
     .ok();
-    let mut sent = Err(Error::Timeout);
-    for _ in 0..SENDS {
-        sent = hc.bulk(pair, Data::Out(b"hello from rockchip-hal\n"));
-        if sent != Err(Error::Timeout) {
-            break;
+    let until = timer::now_us() + GREETING_US;
+    let sent = loop {
+        let sent = hc.bulk(pair, Data::Out(b"hello from rockchip-hal\n"));
+        if sent != Err(Error::Timeout) || timer::now_us() >= until {
+            break sent;
         }
-    }
+    };
     writeln!(uart, "usb-host: accessory: sent {sent:?}").ok();
     let mut buffer = [0u8; 512];
-    for _ in 0..READS {
+    let until = timer::now_us() + ANSWER_US;
+    while timer::now_us() < until {
         match hc.bulk(pair, Data::In(&mut buffer)) {
             Ok(n) => {
                 let text = core::str::from_utf8(&buffer[..n]).unwrap_or("(not UTF-8)");

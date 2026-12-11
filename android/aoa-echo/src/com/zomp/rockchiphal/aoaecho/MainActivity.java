@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.hardware.usb.UsbAccessory;
 import android.hardware.usb.UsbManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.util.Log;
@@ -69,7 +70,7 @@ public class MainActivity extends Activity {
 
   private synchronized void open(Intent intent) {
     UsbManager manager = getSystemService(UsbManager.class);
-    UsbAccessory accessory = intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY, UsbAccessory.class);
+    UsbAccessory accessory = accessoryOf(intent);
     if (accessory == null) {
       UsbAccessory[] list = manager.getAccessoryList();
       accessory = list == null || list.length == 0 ? null : list[0];
@@ -91,6 +92,15 @@ public class MainActivity extends Activity {
     final ParcelFileDescriptor fd = descriptor;
     worker = new Thread(() -> echo(fd), "aoa-echo");
     worker.start();
+  }
+
+  // The typed getParcelableExtra is API 33; the app runs from API 26.
+  @SuppressWarnings("deprecation")
+  private static UsbAccessory accessoryOf(Intent intent) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      return intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY, UsbAccessory.class);
+    }
+    return intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY);
   }
 
   private void echo(ParcelFileDescriptor fd) {

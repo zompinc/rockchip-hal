@@ -74,7 +74,8 @@ pub fn power_up() {
     // The boot ROM leaves the DDR firewall's region 0 over all of DRAM, as
     // secure, which the controller, a non-secure master, gets bus errors from
     // on its first DMA. TF-A's `sgrf_init` shrinks it to the first 1 MiB
-    // before Linux runs; this does the same.
+    // before Linux runs; this does the same. It stays so, for every
+    // non-secure master, until the chip resets, as under Linux.
     mmio::write(FIREWALL_DDR_RGN0, RGN0_FIRST_MIB);
     mmio::write_masked(PIPE_GRF_USB3OTG1_CON1, 0xffff, USB3_PORT_OFF);
     let control = mmio::read(BASE + GCTL);

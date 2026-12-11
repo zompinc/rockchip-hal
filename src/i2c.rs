@@ -82,9 +82,6 @@ impl I2c {
     pub fn i2c3() -> Self {
         cru::i2c3_clock();
         grf::i2c3_m1();
-        // The first transfer times out more often if it starts as soon as
-        // the pins switch over.
-        timer::delay_us(5_000);
         Self::new(I2C3_BASE)
     }
 
@@ -123,6 +120,10 @@ impl I2c {
     ///
     /// As [`I2c::read_reg`].
     pub fn write_reg(&mut self, addr: u8, reg: u8, value: u8) -> Result<(), Error> {
+        // A read leaves its address marked valid, and a START in TX mode
+        // with it so is sometimes never sent: the next wait times out.
+        self.write(MRXADDR, 0);
+        self.write(MRXRADDR, 0);
         self.start(MOD_TX)?;
         self.write(
             TXDATA0,

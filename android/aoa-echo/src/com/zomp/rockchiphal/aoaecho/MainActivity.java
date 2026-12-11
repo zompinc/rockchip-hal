@@ -1,7 +1,10 @@
 package com.zomp.rockchiphal.aoaecho;
 
 import android.app.Activity;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.hardware.usb.UsbAccessory;
 import android.hardware.usb.UsbManager;
 import android.os.Bundle;
@@ -17,7 +20,9 @@ import java.nio.charset.StandardCharsets;
 /**
  * Opens the rockchip-hal board as a USB accessory and writes back what it
  * reads, prefixed with "echo: ". Logs each step under the tag AoaEcho, so a
- * test can follow it with adb logcat.
+ * test can follow it with adb logcat. Closes the accessory as soon as it
+ * goes: while the app holds it open, Android ignores the board's next
+ * request to start accessory mode.
  */
 public class MainActivity extends Activity {
   private static final String TAG = "AoaEcho";
@@ -25,6 +30,14 @@ public class MainActivity extends Activity {
   private TextView log;
   private ParcelFileDescriptor descriptor;
   private Thread worker;
+  private final BroadcastReceiver detached =
+      new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+          say("detached");
+          close();
+        }
+      };
 
   @Override
   protected void onCreate(Bundle state) {
@@ -34,6 +47,10 @@ public class MainActivity extends Activity {
     scroll.addView(log);
     setContentView(scroll);
     say("waiting for the board");
+    registerReceiver(
+        detached,
+        new IntentFilter(UsbManager.ACTION_USB_ACCESSORY_DETACHED),
+        Context.RECEIVER_EXPORTED);
     open(getIntent());
   }
 
@@ -45,11 +62,12 @@ public class MainActivity extends Activity {
 
   @Override
   protected void onDestroy() {
+    unregisterReceiver(detached);
     close();
     super.onDestroy();
   }
 
-  private void open(Intent intent) {
+  private synchronized void open(Intent intent) {
     UsbManager manager = getSystemService(UsbManager.class);
     UsbAccessory accessory = intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY, UsbAccessory.class);
     if (accessory == null) {
@@ -93,9 +111,14 @@ public class MainActivity extends Activity {
     } catch (IOException e) {
       say("closed: " + e.getMessage());
     }
+    synchronized (this) {
+      if (descriptor == fd) {
+        close();
+      }
+    }
   }
 
-  private void close() {
+  private synchronized void close() {
     if (descriptor != null) {
       try {
         descriptor.close();

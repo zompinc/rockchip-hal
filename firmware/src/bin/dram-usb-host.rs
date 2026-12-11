@@ -13,7 +13,6 @@
 use core::fmt::Write;
 use rockchip_hal::{
     aoa::{self, Identity},
-    i2c::I2c,
     loader, mmu, timer, typec,
     uart::{CONSOLE_BAUD, Uart2},
     usb_host::{
@@ -147,8 +146,12 @@ fn main() -> ! {
     .ok();
     // The host port's CC pins say "device" until the USB-C controller is
     // told otherwise; a hub or a phone then waits for, or becomes, the host.
-    match typec::source(&mut I2c::i2c3()) {
-        Ok(id) => writeln!(uart, "usb-host: USB-C controller {id:#04x}: source").ok(),
+    match typec::source() {
+        Ok((id, tries)) => writeln!(
+            uart,
+            "usb-host: USB-C controller {id:#04x}: source ({tries} tries)"
+        )
+        .ok(),
         Err(e) => writeln!(uart, "usb-host: USB-C controller: {e:?}").ok(),
     };
     usb_host::power_up();

@@ -1,7 +1,7 @@
 //! The clock and reset unit (CRU): the clocks this crate's drivers use, and
 //! the whole-chip reset.
 
-use crate::mmio;
+use crate::{mmio, timer};
 
 /// Base address of the CRU.
 pub const BASE: usize = 0xFDD2_0000;
@@ -110,6 +110,8 @@ const I2C3_RESETS: u16 = 1 << 6 | 1 << 7;
 /// transfer until the reset is released. Bits from Linux's `clk-rk3568.c`
 /// and `rockchip,rk3568-cru.h`.
 pub fn i2c3_clock() {
+    mmio::write_masked(SOFTRST_CON22, I2C3_RESETS, I2C3_RESETS);
+    timer::delay_us(10);
     mmio::write_masked(SOFTRST_CON22, I2C3_RESETS, 0);
     mmio::write_masked(CLKSEL_CON71, I2C_SEL_MASK, I2C_SEL_XIN24M);
     mmio::write_masked(CLKGATE_CON32, I2C_GATE, 0);

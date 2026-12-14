@@ -30,9 +30,12 @@ const POWER: u8 = 0x0B;
 /// `Switches0`: the pull-up current sources on CC2 and CC1.
 const PU_EN2: u8 = 1 << 7;
 const PU_EN1: u8 = 1 << 6;
-/// `Control0` with `HOST_CUR` at 1.5 A, the other bits at their defaults
-/// (interrupts masked).
-const CONTROL0_1A5: u8 = 0x28;
+/// `Control0` advertising 1.5 A, the other bits at their defaults
+/// (interrupts masked). The ET7301B's pull-up currents are lower than the
+/// FUSB302's: into a 5.1 k Rd, `HOST_CUR` 01 gives 0.42 V (default USB), 10
+/// (the FUSB302's 1.5 A) only 0.59 V, still default to a sink, and 11 (the
+/// FUSB302's 3 A) 0.92 V, the 1.5 A level (`dram-typec-probe`, 2026-12-14).
+const CONTROL0_1A5: u8 = 0x2C;
 /// `Power`: the bandgap, the receivers and current references, and the
 /// measure block.
 const POWER_ON: u8 = 0b0111;

@@ -49,6 +49,8 @@ const LSR_ERRORS: u32 = 0b1_1110;
 const LSR_THR_EMPTY: u32 = 1 << 5;
 const LSR_TX_IDLE: u32 = 1 << 6;
 const USR_BUSY: u32 = 1 << 0;
+/// The transmit FIFO has room for a byte.
+const USR_TFNF: u32 = 1 << 1;
 
 /// The registers of one UART, behind the per-UART types.
 #[derive(Clone, Copy)]
@@ -75,6 +77,14 @@ impl Regs {
     fn write_byte(self, byte: u8) {
         while mmio::read(self.base + LSR) & LSR_THR_EMPTY == 0 {}
         mmio::write(self.base + RBR_THR_DLL, u32::from(byte));
+    }
+
+    fn try_write_byte(self, byte: u8) -> bool {
+        if mmio::read(self.base + USR) & USR_TFNF == 0 {
+            return false;
+        }
+        mmio::write(self.base + RBR_THR_DLL, u32::from(byte));
+        true
     }
 
     fn read_byte(self) -> Option<u8> {
@@ -118,6 +128,14 @@ impl Uart2 {
     /// Sends one byte, waiting for room in the transmit FIFO.
     pub fn write_byte(&mut self, byte: u8) {
         self.regs.write_byte(byte);
+    }
+
+    /// Sends one byte if the transmit FIFO has room, without waiting:
+    /// whether it went. For a program that must not stall, such as one
+    /// streaming audio, whose rings outlast a byte but not a line.
+    #[must_use]
+    pub fn try_write_byte(&mut self, byte: u8) -> bool {
+        self.regs.try_write_byte(byte)
     }
 
     /// Returns a received byte, if one is waiting.

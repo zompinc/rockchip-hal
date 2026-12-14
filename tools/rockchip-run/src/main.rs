@@ -44,7 +44,9 @@
 //!
 //! With `--sd-image`, the runner loads nothing: it writes a card image to
 //! `FILE` from which the boot ROM boots the program on its own, after the
-//! DDR blob (`sdimage.rs`). The program must run in DRAM.
+//! DDR blob (`sdimage.rs`). The program must run in DRAM; `dram-loader`
+//! goes behind the stub that installs it, so the card boots the resident
+//! loader.
 //!
 //! The console port comes from `--port`, else `ROCKCHIP_PORT`, else the only
 //! USB serial port present. Without `--until` the console runs until Ctrl-C;
@@ -460,6 +462,18 @@ fn append_payload(image: &mut Vec<u8>, mem_size: u64, payload: Vec<u8>) -> Resul
 /// `dram-linux-boot` with the loader as its payload, which it copies to the
 /// top of DRAM and starts. Returns the loader's port, or `None` if they are
 /// not built.
+/// The resident loader behind `dram-linux-boot` beside it, which runs at
+/// the start of DRAM, copies the loader to its own address and starts it.
+fn loader_image(loader_elf: &Path) -> Result<Vec<u8>> {
+    let path = |p: &Path| p.to_string_lossy().into_owned();
+    let stub_elf = loader_elf.with_file_name("dram-linux-boot");
+    let (_, mut stub, stub_mem) = load_elf(&path(&stub_elf))?;
+    let (base, image, mem, entry) = read_elf(&path(loader_elf))?;
+    let payload = linux::copy_and_run(base, image, mem, entry);
+    append_payload(&mut stub, stub_mem, payload)?;
+    Ok(stub)
+}
+
 fn install_loader(elf: &str, ddr: Option<String>) -> Result<Option<String>> {
     let dir = Path::new(elf).parent().unwrap_or(Path::new("."));
     let (loader_elf, stub_elf) = (dir.join("dram-loader"), dir.join("dram-linux-boot"));
@@ -470,11 +484,8 @@ fn install_loader(elf: &str, ddr: Option<String>) -> Result<Option<String>> {
         );
         return Ok(None);
     }
-    let path = |p: &Path| p.to_string_lossy().into_owned();
-    let (_, mut stub, stub_mem) = load_elf(&path(&stub_elf))?;
-    let (base, image, mem, entry) = read_elf(&path(&loader_elf))?;
-    let payload = linux::copy_and_run(base, image, mem, entry);
-    append_payload(&mut stub, stub_mem, payload)?;
+    let stub = loader_image(&loader_elf)?;
+    let base = read_elf(&loader_elf.to_string_lossy())?.0;
     reach_maskrom()?;
     let mut rom = maskrom::MaskRom::open()?;
     set_up_dram(&mut rom, ddr)?;
@@ -489,30 +500,41 @@ fn install_loader(elf: &str, ddr: Option<String>) -> Result<Option<String>> {
     Ok(Some(port))
 }
 
-fn run() -> Result<bool> {
-    let args = parse_args()?;
-    let (place, mut image, mem_size) = load_elf(&args.elf)?;
-    if let Some(out) = &args.sd_image {
+/// Writes a card image for `--sd-image` to `out`.
+fn write_sd_image(elf: &str, ddr: Option<String>, out: &str) -> Result<()> {
+    // The loader runs at the top of DRAM; the boot ROM loads only to its
+    // start, so the card holds it behind the stub that moves it there.
+    let image = if Path::new(elf).file_name() == Some("dram-loader".as_ref()) {
+        loader_image(Path::new(elf))?
+    } else {
+        let (place, image, _) = load_elf(elf)?;
         if place != Place::Dram {
             return Err(format!(
-                "{}: an SD card image needs a program linked with link-dram.x",
-                args.elf
+                "{elf}: an SD card image needs a program linked with link-dram.x"
             ));
         }
-        let path = args
-            .ddr
-            .or_else(|| env::var("ROCKCHIP_DDR_BLOB").ok())
-            .unwrap_or_else(|| DEFAULT_DDR_BLOB.into());
-        let blob = std::fs::read(&path).map_err(|e| format!("DDR blob {path}: {e}"))?;
-        let card = sdimage::build(&blob, &image)?;
-        std::fs::write(out, &card).map_err(|e| format!("{out}: {e}"))?;
-        eprintln!(
-            "rockchip-run: {out}: {} bytes, {} with {path}",
-            card.len(),
-            args.elf
-        );
+        image
+    };
+    let path = ddr
+        .or_else(|| env::var("ROCKCHIP_DDR_BLOB").ok())
+        .unwrap_or_else(|| DEFAULT_DDR_BLOB.into());
+    let blob = std::fs::read(&path).map_err(|e| format!("DDR blob {path}: {e}"))?;
+    let card = sdimage::build(&blob, &image)?;
+    std::fs::write(out, &card).map_err(|e| format!("{out}: {e}"))?;
+    eprintln!(
+        "rockchip-run: {out}: {} bytes, {elf} with {path}",
+        card.len()
+    );
+    Ok(())
+}
+
+fn run() -> Result<bool> {
+    let args = parse_args()?;
+    if let Some(out) = &args.sd_image {
+        write_sd_image(&args.elf, args.ddr.clone(), out)?;
         return Ok(true);
     }
+    let (place, mut image, mem_size) = load_elf(&args.elf)?;
     if let Some(dir) = &args.linux {
         append_linux(&mut image, place, mem_size, dir, args.bl31.as_deref())?;
     }

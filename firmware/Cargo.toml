@@ -74,6 +74,10 @@ name = "dram-usb-serial"
 required-features = ["usb"]
 
 [[bin]]
+name = "dram-usb-audio"
+required-features = ["usb"]
+
+[[bin]]
 name = "dram-loader"
 required-features = ["usb"]
 

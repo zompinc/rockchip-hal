@@ -58,3 +58,13 @@ cargo run --release --features usb --bin dram-usb-host -- --until "usb-host: don
 ```
 
 The board runs from the PC's USB port. The device tree names no switchable regulator for the host port, so its VBUS is likely the same 5 V, and a phone that charges from it would add its draw to the PC port's; not measured.
+
+## A USB audio headset
+
+`usb::audio::Headset` is a USB Audio Class 2.0 function: what a phone sees when it is plugged into the call recorder. One mono 48 kHz 16-bit stream each way, each opened and closed by its interface's alternate setting: the downlink (isochronous OUT, asynchronous, with a feedback endpoint so the host follows the device's clock) and the uplink (isochronous IN). Its layout mirrors the Linux `f_uac2` gadget that worked with an Android phone in the call recorder's Linux prototype, without the feature units, and with headphone and microphone terminal types instead of a speaker, which Android classes as a headset. It needs ferrix's isochronous endpoints (`feature/dwc3-isochronous`), which are not published yet.
+
+```sh
+cargo run --release --features usb --bin dram-usb-audio -- --until "usb-audio: done|usb-audio: failed" --timeout 660
+```
+
+`dram-usb-audio` sends back what it hears: the PC plays into "Call Recorder" and records from it at once, and hears itself about 15 ms late. It prints the packets each way and the intervals missed each second, for ten minutes. A PC that makes the device its default audio input and output when it appears needs them put back afterwards.

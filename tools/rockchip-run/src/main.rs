@@ -6,6 +6,7 @@
 //! rockchip-run <elf> [--port PORT] [--until TEXT[|TEXT...]] [--timeout SECONDS]
 //!                    [--ddr BLOB] [--linux DIR [--bl31 ELF]] [--no-loader]
 //!                    [--input FILE --input-after TEXT]
+//! rockchip-run <elf> --sd-image FILE [--ddr BLOB]
 //! rockchip-run --version
 //! ```
 //!
@@ -41,6 +42,10 @@
 //! line every two seconds, once a console line contains `--input-after`:
 //! for commands to a shell on the board.
 //!
+//! With `--sd-image`, the runner loads nothing: it writes a card image to
+//! `FILE` from which the boot ROM boots the program on its own, after the
+//! DDR blob (`sdimage.rs`). The program must run in DRAM.
+//!
 //! The console port comes from `--port`, else `ROCKCHIP_PORT`, else the only
 //! USB serial port present. Without `--until` the console runs until Ctrl-C;
 //! with it, the runner exits 0 on the first line containing one of the texts
@@ -50,6 +55,7 @@ mod fdt;
 mod linux;
 mod loader;
 mod maskrom;
+mod sdimage;
 
 use object::{Object, ObjectSegment};
 use std::{
@@ -102,6 +108,7 @@ struct Args {
     bl31: Option<String>,
     input: Option<Input>,
     no_loader: bool,
+    sd_image: Option<String>,
 }
 
 /// Lines to type into the console, once a line contains `after`.
@@ -122,6 +129,7 @@ fn parse_args() -> Result<Args> {
     let mut input = None;
     let mut input_after = None;
     let mut no_loader = false;
+    let mut sd_image = None;
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
@@ -132,6 +140,7 @@ fn parse_args() -> Result<Args> {
             "--port" => port = Some(value("--port")?),
             "--no-loader" => no_loader = true,
             "--ddr" => ddr = Some(value("--ddr")?),
+            "--sd-image" => sd_image = Some(value("--sd-image")?),
             "--linux" => linux = Some(value("--linux")?),
             "--bl31" => bl31 = Some(value("--bl31")?),
             "--input" => input = Some(value("--input")?),
@@ -168,6 +177,7 @@ fn parse_args() -> Result<Args> {
             _ => return Err("--input and --input-after go together".into()),
         },
         no_loader,
+        sd_image,
     })
 }
 
@@ -482,6 +492,27 @@ fn install_loader(elf: &str, ddr: Option<String>) -> Result<Option<String>> {
 fn run() -> Result<bool> {
     let args = parse_args()?;
     let (place, mut image, mem_size) = load_elf(&args.elf)?;
+    if let Some(out) = &args.sd_image {
+        if place != Place::Dram {
+            return Err(format!(
+                "{}: an SD card image needs a program linked with link-dram.x",
+                args.elf
+            ));
+        }
+        let path = args
+            .ddr
+            .or_else(|| env::var("ROCKCHIP_DDR_BLOB").ok())
+            .unwrap_or_else(|| DEFAULT_DDR_BLOB.into());
+        let blob = std::fs::read(&path).map_err(|e| format!("DDR blob {path}: {e}"))?;
+        let card = sdimage::build(&blob, &image)?;
+        std::fs::write(out, &card).map_err(|e| format!("{out}: {e}"))?;
+        eprintln!(
+            "rockchip-run: {out}: {} bytes, {} with {path}",
+            card.len(),
+            args.elf
+        );
+        return Ok(true);
+    }
     if let Some(dir) = &args.linux {
         append_linux(&mut image, place, mem_size, dir, args.bl31.as_deref())?;
     }

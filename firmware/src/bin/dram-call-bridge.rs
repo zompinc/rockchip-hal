@@ -60,6 +60,7 @@ use rockchip_hal::{
             xhci::{Controller, area_bytes},
         },
     },
+    wdt,
 };
 
 rockchip_hal::entry!(main);
@@ -70,6 +71,9 @@ const RUN_US: u64 = 120_000_000;
 const REPORT_US: u64 = 10_000_000;
 /// How long to wait for the earphones.
 const WAIT_US: u64 = 20_000_000;
+/// How long the PC gets to finish its hand-back request before the device
+/// leaves the bus.
+const HAND_BACK_US: u64 = 20_000;
 /// The wait after a connection before its reset, as USB 2.0 asks.
 const DEBOUNCE_US: u64 = 100_000;
 /// Port resets tried, each after an unplug and replug of the CC lines.
@@ -351,6 +355,8 @@ fn main() -> ! {
     };
     let mut failure = None;
     while timer::now_us() < end_at {
+        // Booted from a slot, it runs under the watchdog.
+        wdt::feed();
         // The phone's side.
         let notice = match phone.on_interrupt(&mut headset) {
             Ok(n) => n,
@@ -360,6 +366,9 @@ fn main() -> ! {
                 break;
             }
         };
+        if headset.hand_back_requested() {
+            hand_back(&mut phone, &mut headset);
+        }
         if let Some(speed) = notice.connected {
             writeln!(console, "call-bridge: phone connected at {speed:?}").ok();
         }
@@ -557,6 +566,7 @@ fn find<H: Host>(hc: &mut H, uart: &mut Uart2) -> Option<(Target, u8, Stream, St
             if timer::now_us() >= until {
                 return None;
             }
+            wdt::feed();
             timer::delay_us(10_000);
         };
         timer::delay_us(DEBOUNCE_US);
@@ -701,6 +711,24 @@ fn setup(r: uac::Request, length: u16) -> Setup {
         index: r.index,
         length,
     }
+}
+
+/// The PC asked for the loader (`usb::hand_back`): finishes the request,
+/// leaves the bus, and goes back to the loader as a program the PC sent,
+/// so it waits for the PC rather than boot a slot again.
+fn hand_back(phone: &mut Device<Dwc3, DmaArea, DeviceTimer>, headset: &mut Headset) -> ! {
+    let mut uart = Uart2::steal();
+    writeln!(uart, "call-bridge: the PC asked for the loader").ok();
+    // The request's status stage.
+    let until = timer::now_us() + HAND_BACK_US;
+    while timer::now_us() < until {
+        phone.on_interrupt(headset).ok();
+    }
+    if let Err(e) = phone.stop() {
+        writeln!(uart, "call-bridge: stopping the phone's side: {e:?}").ok();
+    }
+    loader::set_slot_boot(false);
+    end();
 }
 
 fn fail(uart: &mut Uart2, why: &str) -> ! {

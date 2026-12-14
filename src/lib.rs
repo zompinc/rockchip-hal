@@ -34,6 +34,7 @@ pub mod sdio;
 pub mod sdmmc;
 pub mod timer;
 pub mod typec;
+pub mod uac;
 pub mod uart;
 #[cfg(feature = "usb-device")]
 pub mod usb;

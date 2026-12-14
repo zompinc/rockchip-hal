@@ -22,6 +22,7 @@ use ferrix_dwc3::{Clock, Dma, Registers};
 
 use crate::{mmio, mmu, timer};
 
+pub mod audio;
 pub mod serial;
 
 /// The controller's registers.

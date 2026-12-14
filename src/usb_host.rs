@@ -49,8 +49,11 @@ const USBTRDTIM_16_BIT: u32 = 5 << 10;
 const PIPE_GRF_USB3OTG1_CON1: usize = 0xfdc5_0144;
 /// The DDR firewall's region 0: its top and base, in 128 KiB blocks.
 const FIREWALL_DDR_RGN0: usize = 0xfe20_0000;
-/// Region 0 as the first 1 MiB: top 8 blocks (less one) and base 0.
-const RGN0_FIRST_MIB: u32 = 7 << 16;
+/// Region 0 as the one block at 64 MiB, just above the programs' stack
+/// (`link-dram.x`), which nothing uses: top and base both block 512.
+/// TF-A keeps the first 1 MiB, but there a program's own buffers are, and
+/// booted from an SD card the OTG controller is a non-secure master too.
+const RGN0_UNUSED_BLOCK: u32 = (512 << 16) | 512;
 const USB3_PORT_OFF: u16 = 0x0181;
 
 /// The controller's registers, by offset from its base.
@@ -74,9 +77,9 @@ pub fn power_up() {
     // The boot ROM leaves the DDR firewall's region 0 over all of DRAM, as
     // secure, which the controller, a non-secure master, gets bus errors from
     // on its first DMA. TF-A's `sgrf_init` shrinks it to the first 1 MiB
-    // before Linux runs; this does the same. It stays so, for every
-    // non-secure master, until the chip resets, as under Linux.
-    mmio::write(FIREWALL_DDR_RGN0, RGN0_FIRST_MIB);
+    // before Linux runs; this shrinks it to one unused block. It stays so,
+    // for every non-secure master, until the chip resets.
+    mmio::write(FIREWALL_DDR_RGN0, RGN0_UNUSED_BLOCK);
     mmio::write_masked(PIPE_GRF_USB3OTG1_CON1, 0xffff, USB3_PORT_OFF);
     let control = mmio::read(BASE + GCTL);
     mmio::write(BASE + GCTL, control | GCTL_CORESOFTRESET);

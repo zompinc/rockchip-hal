@@ -551,8 +551,8 @@ fn sd_card_image(elf: &str, ddr: Option<String>) -> Result<Vec<u8>> {
 
 /// What goes through the loader, and how it starts.
 enum Plan {
-    /// A program, run at its address.
-    Run { at: u64, image: Vec<u8> },
+    /// A program, run where it is linked.
+    Run { place: Place, image: Vec<u8> },
     /// A slot image, stored to the card's spare slot and booted.
     Slot(Vec<u8>),
     /// `dram-sd-boot` and the idblock it writes to the card.
@@ -596,7 +596,11 @@ fn send(loader_port: &str, plan: Plan) -> Result<String> {
     let mut loader = loader::Loader::open(loader_port)?;
     let staging = slots::STAGING;
     Ok(match plan {
-        Plan::Run { at, image } => {
+        Plan::Run { place, image } => {
+            let at = match place {
+                Place::Sram => SRAM_LOAD,
+                Place::Dram => DRAM_LOAD,
+            };
             loader.write(at, &image)?;
             loader.run(at)?;
             format!("{} bytes; it runs at {at:#x}", image.len())
@@ -627,22 +631,16 @@ fn run() -> Result<bool> {
         write_sd_image(&args.elf, args.ddr.clone(), out)?;
         return Ok(true);
     }
-    let (place, mut image, mem_size) = load_elf(&args.elf)?;
-    if let Some(dir) = &args.linux {
-        append_linux(&mut image, place, mem_size, dir, args.bl31.as_deref())?;
-    }
     let plan = if args.slot {
         Plan::Slot(slot_image(&args.elf)?)
     } else if args.sd_boot {
         sd_boot_plan(&args.elf, args.ddr.clone())?
     } else {
-        Plan::Run {
-            at: match place {
-                Place::Sram => SRAM_LOAD,
-                Place::Dram => DRAM_LOAD,
-            },
-            image: image.clone(),
+        let (place, mut image, mem_size) = load_elf(&args.elf)?;
+        if let Some(dir) = &args.linux {
+            append_linux(&mut image, place, mem_size, dir, args.bl31.as_deref())?;
         }
+        Plan::Run { place, image }
     };
     let name = pick_port(args.port)?;
     // Open the console first, so nothing the program prints is lost.
@@ -660,9 +658,6 @@ fn run() -> Result<bool> {
     } else {
         install_loader(&args.elf, args.ddr.clone())?
     };
-    if via_loader.is_none() && !matches!(plan, Plan::Run { .. }) {
-        return Err("--slot and --sd-boot need the loader on USB".into());
-    }
     if let Some(loader_port) = via_loader {
         port.clear(serialport::ClearBuffer::Input)
             .map_err(|e| e.to_string())?;
@@ -679,6 +674,9 @@ fn run() -> Result<bool> {
             .join()
             .map_err(|_| "the console reader panicked".to_string());
     }
+    let Plan::Run { place, image } = plan else {
+        return Err("--slot and --sd-boot need the loader on USB".into());
+    };
     reach_maskrom()?;
     let mut rom = maskrom::MaskRom::open()?;
     let (code, at) = match place {

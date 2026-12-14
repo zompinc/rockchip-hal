@@ -59,6 +59,22 @@ cargo run --release --features usb --bin dram-usb-host -- --until "usb-host: don
 
 The board runs from the PC's USB port. The device tree names no switchable regulator for the host port, so its VBUS is likely the same 5 V, and a phone that charges from it would add its draw to the PC port's; not measured.
 
+## USB audio earphones on the host port
+
+`uac::Headset` reads a USB Audio Class 2.0 device's configuration, every alternate setting of it: the audio control interface's clock sources, terminals and feature units, and for each direction the first streaming setting with 16-bit samples. `uac` also has the class requests to set a clock's rate and a feature unit's mute, and `SET_INTERFACE`. ferrix's xHCI driver moves the samples on isochronous endpoints (`open_iso`, `iso_write`, `iso_read`), which are on its `feature/xhci-isochronous` branch and not published yet.
+
+```sh
+cargo run --release --features usb --bin dram-usb-earphones -- --until "usb-earphones: done|usb-earphones: failed" --timeout 90
+```
+
+`dram-usb-earphones` waits for a device on the host port, sets both clocks to 48 kHz, unmutes both paths, opens both endpoints and selects their alternate settings. It then plays a 1 kHz tone at -30 dBFS into the earpiece for 20 s and reads the microphone. Each second it prints the packets each way, the intervals missed, and the microphone's peak, RMS and mean in 16-bit counts.
+
+The call recorder's earphones (LUDOS USB-C, `3302:3b77`, high speed): a microphone on interface 1, alternate setting 1 (isochronous IN `0x83`, 24 bytes, stereo 16-bit), and an earpiece on interface 2, alternate settings 1 to 9 (isochronous OUT `0x03`; setting 1 is 16-bit stereo, 48 bytes). Both endpoints are synchronous and run every microframe, so the host's frames pace them, six frames each at 48 kHz, with no feedback. Each path has its own programmable clock source (1 and 2) and a feature unit with mute and volume (4 and 7). A HID interface (3) carries the buttons.
+
+On 2026-12-14 `dram-usb-earphones` moved 8000 packets a second each way for 20 s: 160031 out with nothing missed, 160024 in with 1 interval missed at the start. Both clocks read back 48000 Hz. The microphone in a quiet room read an RMS of about 73 (-53 dBFS) with a mean of about 63, the DC offset the call recorder's Linux prototype also filters out.
+
+Swapping devices on the host port while the board runs hung the resident loader once (2026-12-14): its port stayed listed, and would not open. Plug and unplug on the host port with the board off.
+
 ## A USB audio headset
 
 `usb::audio::Headset` is a USB Audio Class 2.0 function: what a phone sees when it is plugged into the call recorder. One mono 48 kHz 16-bit stream each way, each opened and closed by its interface's alternate setting: the downlink (isochronous OUT, asynchronous, with a feedback endpoint so the host follows the device's clock) and the uplink (isochronous IN). Its layout mirrors the Linux `f_uac2` gadget that worked with an Android phone in the call recorder's Linux prototype, without the feature units, and with headphone and microphone terminal types instead of a speaker, which Android classes as a headset. It needs ferrix's isochronous endpoints (`feature/dwc3-isochronous`), which are not published yet.

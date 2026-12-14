@@ -33,4 +33,6 @@ From the PC:
 - `rockchip-run <program> --slot` builds the slot image from the program, stores it and boots it, then shows the console. The bridge went from the PC to running in 0.2 s on 2026-12-14 (110 KB, stored in 98 ms).
 - `rockchip-run <dram-loader> --sd-boot` updates the loader on the card: it sends `dram-sd-boot` and the idblock, which writes it at block 64, reads it back and resets the chip, so the boot ROM starts the new loader. 412 blocks took 0.4 s; the new loader was up 1.1 s later. A card left unbootable (a power cut during the write) sends the board to MaskROM; `--sd-image` and a card reader put it right.
 
-Both need the loader on USB: with a slot running, power the board up while `rockchip-run` waits for the port.
+On 2026-12-14 a PC hibernate powered the board off and on with nothing sending it commands; it booted slot B on its own, and the bridge came up as the PC's headset.
+
+Both need the loader on USB: with a slot running, power the board up while `rockchip-run` waits for the port. A hibernate does that hands-off (`docs/bench.md`).

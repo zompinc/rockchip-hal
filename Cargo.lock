@@ -237,7 +237,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 [[package]]
 name = "dwc3-device"
 version = "0.1.0"
-source = "git+https://github.com/zompinc/usb-drivers?rev=9b828e4384ca16a094498bf2888a04b9d6da974a#9b828e4384ca16a094498bf2888a04b9d6da974a"
+source = "git+https://github.com/zompinc/usb-drivers?rev=c32ad3771a89ab90b856c0d37d4b7cddf822176c#c32ad3771a89ab90b856c0d37d4b7cddf822176c"
 dependencies = [
  "usb-function",
 ]
@@ -791,7 +791,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "usb-function"
 version = "0.1.0"
-source = "git+https://github.com/zompinc/usb-drivers?rev=9b828e4384ca16a094498bf2888a04b9d6da974a#9b828e4384ca16a094498bf2888a04b9d6da974a"
+source = "git+https://github.com/zompinc/usb-drivers?rev=c32ad3771a89ab90b856c0d37d4b7cddf822176c#c32ad3771a89ab90b856c0d37d4b7cddf822176c"
 
 [[package]]
 name = "vcpkg"
@@ -911,7 +911,7 @@ dependencies = [
 [[package]]
 name = "xhci-host"
 version = "0.1.0"
-source = "git+https://github.com/zompinc/usb-drivers?rev=9b828e4384ca16a094498bf2888a04b9d6da974a#9b828e4384ca16a094498bf2888a04b9d6da974a"
+source = "git+https://github.com/zompinc/usb-drivers?rev=c32ad3771a89ab90b856c0d37d4b7cddf822176c#c32ad3771a89ab90b856c0d37d4b7cddf822176c"
 
 [[package]]
 name = "zmij"

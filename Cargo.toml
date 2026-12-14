@@ -28,11 +28,11 @@ aes = { version = "0.8", optional = true }
 # The `usb-device` feature: the DWC3 device-mode driver from Zomp's
 # usb-drivers (MIT, taken from ferrix; not on crates.io, so a pinned
 # commit), which `usb` gives the RK3566's registers, memory and timer.
-dwc3-device = { git = "https://github.com/zompinc/usb-drivers", rev = "9b828e4384ca16a094498bf2888a04b9d6da974a", optional = true }
+dwc3-device = { git = "https://github.com/zompinc/usb-drivers", rev = "c32ad3771a89ab90b856c0d37d4b7cddf822176c", optional = true }
 # The `usb-host` feature: the xHCI host logic from usb-drivers (the same
 # commit), which `usb::host` gives the host port's registers, memory and
 # timer.
-xhci-host = { git = "https://github.com/zompinc/usb-drivers", rev = "9b828e4384ca16a094498bf2888a04b9d6da974a", optional = true }
+xhci-host = { git = "https://github.com/zompinc/usb-drivers", rev = "c32ad3771a89ab90b856c0d37d4b7cddf822176c", optional = true }
 
 [features]
 default = ["rt"]

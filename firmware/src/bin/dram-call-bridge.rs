@@ -1,0 +1,706 @@
+//! The call recorder's bridge: the board is a USB headset to the phone on
+//! its OTG port ([`Headset`], device side) and drives USB audio earphones
+//! on its host port ([`rockchip_hal::uac`], host side), and moves the call
+//! between them. A PC can stand in for the phone: what it plays into "Call
+//! Recorder" comes out of the earphones, and their microphone is what it
+//! records.
+//!
+//! # Two clocks
+//!
+//! The phone's packets come on the phone's frames, the earphones' on the
+//! board's; the two crystals differ by up to about 100 ppm. Both ways a
+//! buffer absorbs the difference, and its level steers the side the board
+//! does not clock:
+//!
+//! * Downlink, phone to earpiece: the earpiece takes six samples each
+//!   microframe on the board's clock. The feedback endpoint asks the phone
+//!   for slightly more than 48 samples a millisecond while the buffer's
+//!   smoothed level is below [`DOWN_TARGET`], slightly fewer above it.
+//!   Windows follows feedback only part of the way, so when the level
+//!   still strays more than [`SLIP`] the earpiece repeats or skips a
+//!   sample, at most one each [`SLIP_PACKETS`].
+//! * Uplink, microphone to phone: the microphone gives six frames each
+//!   microframe. Each packet to the phone carries 48 samples, or 47 or 49
+//!   while the buffer is more than [`STEP`] below or above [`UP_TARGET`].
+//!
+//! The phone's side moves packets in groups of four, 4 ms
+//! (`ferrix_dwc3::layout::ISO_GROUP`), so both levels swing by a group.
+//!
+//! # The microphone
+//!
+//! Its two channels are averaged, a high-pass filter takes out its DC
+//! offset, and it is raised by 20 dB: the Linux prototype's `asound.conf`.
+//!
+//! Every ten seconds the console prints both buffers' levels, the
+//! feedback, packets each way and intervals missed, without stalling the
+//! streams ([`Backlog`]).
+
+#![no_std]
+#![no_main]
+
+use core::fmt::Write;
+use rockchip_hal::{
+    loader, mmu, timer, typec,
+    uac::{self, Stream},
+    uart::{Backlog, CONSOLE_BAUD, Uart2},
+    usb::{
+        self, DmaArea, Dwc3, Timer as DeviceTimer,
+        audio::{
+            FEEDBACK_IN, Headset, MICROPHONE_IN, NOMINAL_FEEDBACK, SAMPLE_BYTES, SPEAKER_OUT,
+            feedback,
+        },
+        ferrix_dwc3::{Controller as Device, Parts as DeviceParts, layout::AREA_BYTES},
+    },
+    usb_host::{
+        self, Timer, Uncached, Xhci,
+        ferrix_usb_host::{
+            Parts,
+            host::{Data, Endpoint, Error, Host, Place, RootReset, Target},
+            usb::{CONFIGURATION, Configuration, DEVICE, Setup, is_control_packet},
+            xhci::{Controller, area_bytes},
+        },
+    },
+};
+
+rockchip_hal::entry!(main);
+
+/// Two minutes on the bench; the call recorder will run until it is
+/// switched off.
+const RUN_US: u64 = 120_000_000;
+const REPORT_US: u64 = 10_000_000;
+/// How long to wait for the earphones.
+const WAIT_US: u64 = 20_000_000;
+/// The wait after a connection before its reset, as USB 2.0 asks.
+const DEBOUNCE_US: u64 = 100_000;
+/// Port resets tried, each after an unplug and replug of the CC lines.
+const RESETS: u32 = 3;
+/// The sampling rate both ways.
+const RATE: u32 = 48_000;
+/// Each buffer's samples: 100 ms.
+const BUFFER: usize = 4800;
+/// The downlink's level: 8 ms, two of the phone's groups of packets.
+const DOWN_TARGET: usize = 384;
+/// The uplink's level: 4 ms.
+const UP_TARGET: usize = 192;
+/// How far from [`UP_TARGET`] the uplink packet changes by a sample: 1 ms.
+const STEP: usize = 48;
+/// How far the downlink's smoothed level may stray before the earpiece
+/// repeats or skips a sample: 2 ms.
+const SLIP: usize = 96;
+/// Earpiece packets between two slips: 100 ms, so 10 samples a second,
+/// 200 ppm.
+const SLIP_PACKETS: u32 = 800;
+/// The feedback's furthest from 48 samples a millisecond: a sixteenth of
+/// a sample (0.13%), in 16.16. Two crystals differ by far less; a wider
+/// swing set the downlink swinging from limit to limit.
+const FEEDBACK_SWING: i64 = 1 << 12;
+/// Earpiece packets kept queued: 3 ms at one a microframe.
+const EARPIECE_QUEUED: usize = 24;
+/// The high-pass filter's pole, 0.995 in Q15: a corner near 40 Hz.
+const POLE: i32 = 32_604;
+/// The microphone's gain: +20 dB.
+const GAIN: i32 = 10;
+
+#[repr(C, align(4096))]
+struct Area([u8; AREA_BYTES]);
+
+static mut AREA: Area = Area([0; AREA_BYTES]);
+
+/// Samples waiting to go one way. It hands out nothing until it has
+/// reached its target (primed), and starts over when it runs empty.
+struct Samples {
+    ring: [i16; BUFFER],
+    target: usize,
+    /// The last sample handed out.
+    last: i16,
+    start: usize,
+    fill: usize,
+    primed: bool,
+    /// Samples dropped because it was full.
+    dropped: u32,
+    /// Times it ran empty.
+    dry: u32,
+    /// Its lowest level, primed, since [`Samples::low`] last reset it.
+    lowest: usize,
+}
+
+impl Samples {
+    const fn new(target: usize) -> Self {
+        Self {
+            ring: [0; BUFFER],
+            target,
+            last: 0,
+            start: 0,
+            fill: 0,
+            primed: false,
+            dropped: 0,
+            dry: 0,
+            lowest: BUFFER,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.start = 0;
+        self.fill = 0;
+        self.primed = false;
+    }
+
+    fn push(&mut self, sample: i16) {
+        if self.fill == BUFFER {
+            self.dropped += 1;
+            return;
+        }
+        self.ring[(self.start + self.fill) % BUFFER] = sample;
+        self.fill += 1;
+        self.primed |= self.fill >= self.target;
+    }
+
+    /// Its lowest level since the last call, and starts over.
+    fn low(&mut self) -> usize {
+        core::mem::replace(&mut self.lowest, BUFFER)
+    }
+
+    /// The next sample, or silence while it is not primed.
+    fn take(&mut self) -> i16 {
+        if !self.primed || self.fill == 0 {
+            self.dry += u32::from(self.primed);
+            self.primed = false;
+            return 0;
+        }
+        self.lowest = self.lowest.min(self.fill - 1);
+        let sample = self.ring[self.start];
+        self.last = sample;
+        self.start = (self.start + 1) % BUFFER;
+        self.fill -= 1;
+        sample
+    }
+}
+
+static mut DOWN: Samples = Samples::new(DOWN_TARGET);
+static mut UP: Samples = Samples::new(UP_TARGET);
+
+/// The downlink's level, averaged over about 32 ms (256 earpiece
+/// packets): longer than the phone's groups of packets.
+#[derive(Default)]
+struct Smoothed {
+    /// The level, with 8 more bits.
+    value: i64,
+}
+
+impl Smoothed {
+    fn add(&mut self, level: usize) {
+        let level = i64::try_from(level).unwrap_or(0) << 8;
+        self.value += (level - self.value) >> 8;
+    }
+
+    fn level(&self) -> usize {
+        usize::try_from(self.value >> 8).unwrap_or(0)
+    }
+}
+
+/// The microphone's high-pass filter and gain.
+#[derive(Default)]
+struct Filter {
+    last_in: i32,
+    /// The last output, with 16 more bits: whole samples alone round the
+    /// decay toward minus infinity, and it settles below zero.
+    last_out: i64,
+}
+
+impl Filter {
+    fn run(&mut self, sample: i32) -> i16 {
+        let out =
+            (i64::from(sample - self.last_in) << 16) + ((self.last_out * i64::from(POLE)) >> 15);
+        self.last_in = sample;
+        self.last_out = out;
+        let gained = ((out * i64::from(GAIN)) + (1 << 15)) >> 16;
+        i16::try_from(gained.clamp(i64::from(i16::MIN), i64::from(i16::MAX))).unwrap_or(0)
+    }
+}
+
+/// The feedback for a downlink buffer holding `level` samples: 48 a
+/// millisecond, plus a sample for every 1024 it is short of
+/// [`DOWN_TARGET`].
+fn rate_for(level: usize) -> u32 {
+    let short = i64::try_from(DOWN_TARGET).unwrap_or(0) - i64::try_from(level).unwrap_or(0);
+    let swing = (short << 16 >> 10).clamp(-FEEDBACK_SWING, FEEDBACK_SWING);
+    u32::try_from(i64::from(NOMINAL_FEEDBACK) + swing).unwrap_or(NOMINAL_FEEDBACK)
+}
+
+/// The uplink packet's samples for a buffer holding `level`.
+fn uplink_samples(level: usize) -> usize {
+    if level > UP_TARGET + STEP {
+        49
+    } else if level + STEP < UP_TARGET {
+        47
+    } else {
+        48
+    }
+}
+
+#[allow(clippy::too_many_lines, reason = "one program's loop, as the others")]
+fn main() -> ! {
+    timer::init();
+    mmu::enable(true);
+    let mut uart = Uart2::new(CONSOLE_BAUD);
+    writeln!(
+        uart,
+        "\nrockchip-hal {} call-bridge: EL{}",
+        env!("FIRMWARE_VERSION"),
+        timer::current_el()
+    )
+    .ok();
+
+    // The earphones first: once the phone sees a headset, it may call.
+    let Some(bytes) = area_bytes(&Xhci) else {
+        fail(&mut uart, "too many scratchpad pages");
+    };
+    let Some(memory) = Uncached::take(bytes) else {
+        fail(&mut uart, "the host's memory does not fit");
+    };
+    match typec::source() {
+        Ok(id) => writeln!(uart, "call-bridge: USB-C controller {id:#04x}: source").ok(),
+        Err(e) => writeln!(uart, "call-bridge: USB-C controller: {e:?}").ok(),
+    };
+    usb_host::power_up();
+    let mut hc = match Controller::start(Parts {
+        registers: Xhci,
+        memory,
+        clock: Timer,
+    }) {
+        Ok(c) => c,
+        Err((error, _)) => {
+            writeln!(uart, "call-bridge: failed: {error:?}").ok();
+            end();
+        }
+    };
+    let Some((target, control, microphone, earpiece)) = find(&mut hc, &mut uart) else {
+        fail(&mut uart, "no headset on the host port");
+    };
+    let (mic, ear) =
+        match open_streams(&mut hc, &mut uart, &target, control, &microphone, &earpiece) {
+            Ok(pair) => pair,
+            Err(e) => {
+                writeln!(uart, "call-bridge: failed: earphones: {e:?}").ok();
+                end();
+            }
+        };
+
+    // Then the phone's side.
+    if let Err(status) = usb::stop_boot_rom_device() {
+        writeln!(
+            uart,
+            "call-bridge: failed: the boot ROM's device did not halt, DSTS {status:#010x}"
+        )
+        .ok();
+        end();
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: the one reference to the area, taken once, before anything
+    // else could.
+    let area: &'static mut [u8] = unsafe { &mut (*core::ptr::addr_of_mut!(AREA)).0 };
+    #[allow(unsafe_code)]
+    // SAFETY: as above, for the buffers.
+    let (down, up): (&'static mut Samples, &'static mut Samples) = unsafe {
+        (
+            &mut *core::ptr::addr_of_mut!(DOWN),
+            &mut *core::ptr::addr_of_mut!(UP),
+        )
+    };
+    let mut phone = match Device::start(DeviceParts {
+        registers: Dwc3,
+        memory: DmaArea::new(area),
+        clock: DeviceTimer,
+    }) {
+        Ok(c) => c,
+        Err((error, _parts)) => {
+            writeln!(uart, "call-bridge: failed: {error:?}").ok();
+            end();
+        }
+    };
+    writeln!(uart, "call-bridge: running, waiting for the phone").ok();
+
+    let mut headset = Headset::new("rockchip-hal");
+    let mut console = Backlog::new();
+    let mut filter = Filter::default();
+    let mut packet = [0u8; 128];
+    let frames = earpiece.frames_per_interval(RATE) as usize;
+    let frame_bytes = earpiece.frame_bytes();
+    let (mut heard, mut said, mut to_ear, mut from_mic) = (0u32, 0u32, 0u32, 0u32);
+    let (mut heard_samples, mut said_samples) = (0u64, 0u64);
+    let mut smoothed = Smoothed::default();
+    let mut next_slip = 0;
+    // Samples repeated and skipped.
+    let mut slips = [0u32; 2];
+    let mut next_report = timer::now_us() + REPORT_US;
+    let end_at = timer::now_us() + RUN_US;
+    let mut failure = None;
+    while timer::now_us() < end_at {
+        // The phone's side.
+        let notice = match phone.on_interrupt(&mut headset) {
+            Ok(n) => n,
+            Err(error) => {
+                failure = Some("the phone's controller");
+                writeln!(console, "call-bridge: phone: {error:?}").ok();
+                break;
+            }
+        };
+        if let Some(speed) = notice.connected {
+            writeln!(console, "call-bridge: phone connected at {speed:?}").ok();
+        }
+        if notice.disconnected {
+            writeln!(console, "call-bridge: phone disconnected").ok();
+        }
+        if notice.interface {
+            writeln!(
+                console,
+                "call-bridge: downlink {}, uplink {}",
+                if headset.speaker_open() {
+                    "open"
+                } else {
+                    "closed"
+                },
+                if headset.microphone_open() {
+                    "open"
+                } else {
+                    "closed"
+                },
+            )
+            .ok();
+            if !headset.speaker_open() {
+                down.clear();
+            }
+            if !headset.microphone_open() {
+                up.clear();
+            }
+        }
+        while let Ok(Some(length)) = phone.iso_read(SPEAKER_OUT, &mut packet) {
+            heard += 1;
+            heard_samples += (length / SAMPLE_BYTES) as u64;
+            for &sample in packet[..length].as_chunks::<2>().0 {
+                down.push(i16::from_le_bytes(sample));
+            }
+        }
+        let rate = rate_for(smoothed.level());
+        let (bytes, bytes_len) = feedback(headset.speed(), rate);
+        while phone.iso_space(FEEDBACK_IN) > 0 {
+            if !matches!(phone.iso_write(FEEDBACK_IN, &bytes[..bytes_len]), Ok(true)) {
+                break;
+            }
+        }
+        while phone.iso_space(MICROPHONE_IN) > 0 {
+            let samples = uplink_samples(up.fill);
+            for chunk in packet[..samples * SAMPLE_BYTES].as_chunks_mut::<2>().0 {
+                *chunk = up.take().to_le_bytes();
+            }
+            if !matches!(
+                phone.iso_write(MICROPHONE_IN, &packet[..samples * SAMPLE_BYTES]),
+                Ok(true)
+            ) {
+                break;
+            }
+            said += 1;
+            said_samples += samples as u64;
+        }
+
+        // The earphones' side.
+        if let Err(e) = hc.service(|_| {}) {
+            failure = Some("the earphones' controller");
+            writeln!(console, "call-bridge: earphones: {e:?}").ok();
+            break;
+        }
+        while let Some(length) = hc.iso_read(mic, &mut packet) {
+            from_mic += 1;
+            for &frame in packet[..length].as_chunks::<4>().0 {
+                let left = i32::from(i16::from_le_bytes([frame[0], frame[1]]));
+                let right = i32::from(i16::from_le_bytes([frame[2], frame[3]]));
+                let sample = filter.run(i32::midpoint(left, right));
+                if headset.microphone_open() {
+                    up.push(sample);
+                }
+            }
+        }
+        while hc.iso_queued(ear) < EARPIECE_QUEUED {
+            smoothed.add(down.fill);
+            let level = smoothed.level();
+            let mut slip = 0;
+            if down.primed && to_ear >= next_slip {
+                if level + SLIP < DOWN_TARGET {
+                    slip = -1;
+                } else if level > DOWN_TARGET + SLIP {
+                    slip = 1;
+                }
+            }
+            if slip != 0 {
+                next_slip = to_ear + SLIP_PACKETS;
+                slips[usize::from(slip > 0)] += 1;
+            }
+            let bytes = frames * frame_bytes;
+            for (index, frame) in packet[..bytes]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let sample = match (index, slip) {
+                    // Repeat the last sample, taking none.
+                    (0, -1) => down.last,
+                    // Skip one.
+                    (0, 1) => {
+                        down.take();
+                        down.take()
+                    }
+                    _ => down.take(),
+                }
+                .to_le_bytes();
+                *frame = [sample[0], sample[1], sample[0], sample[1]];
+            }
+            if !hc.iso_write(ear, &packet[..bytes]) {
+                break;
+            }
+            to_ear += 1;
+        }
+
+        console.drain(&mut uart);
+        if timer::now_us() >= next_report {
+            next_report += REPORT_US;
+            let (down_low, up_low) = (down.low(), up.low());
+            writeln!(
+                console,
+                "call-bridge: phone heard {heard} ({heard_samples} samples) said {said} \
+                 ({said_samples} samples), earpiece {to_ear} mic {from_mic}; \
+                 down {} (smoothed {}, low {}, dry {}, repeated {}, skipped {}) up {} (low {}, dry {}) samples, feedback {}.{:03}, dropped down {} up {}, missed \
+                 phone down {} up {} earpiece {} mic {}",
+                down.fill,
+                smoothed.level(),
+                down_low,
+                down.dry,
+                slips[0],
+                slips[1],
+                up.fill,
+                up_low,
+                up.dry,
+                rate >> 16,
+                (u64::from(rate & 0xFFFF) * 1000) >> 16,
+                down.dropped,
+                up.dropped,
+                phone.iso_missed(SPEAKER_OUT),
+                phone.iso_missed(MICROPHONE_IN),
+                hc.iso_missed(ear),
+                hc.iso_missed(mic),
+            )
+            .ok();
+        }
+    }
+    let stopped = phone.stop();
+    hc.control(
+        &target,
+        &setup(uac::set_interface(microphone.interface, 0), 0),
+        Data::None,
+    )
+    .ok();
+    hc.control(
+        &target,
+        &setup(uac::set_interface(earpiece.interface, 0), 0),
+        Data::None,
+    )
+    .ok();
+    hc.close_iso(mic);
+    hc.close_iso(ear);
+    hc.release(&target);
+    let host_stopped = hc.shutdown().map(|_| ()).map_err(|_| ());
+    console.finish(&mut uart);
+    if console.dropped() > 0 {
+        writeln!(
+            uart,
+            "call-bridge: {} console bytes dropped",
+            console.dropped()
+        )
+        .ok();
+    }
+    match failure {
+        Some(why) => writeln!(uart, "call-bridge: failed: {why}").ok(),
+        None => writeln!(
+            uart,
+            "call-bridge: done, phone {stopped:?}, earphones {host_stopped:?}"
+        )
+        .ok(),
+    };
+    end();
+}
+
+/// Wait for the earphones on a root port, reset and enumerate them: their
+/// target, audio control interface and streams. A reset that fails gets
+/// the CC lines opened and closed, as an unplug and replug, and another.
+fn find<H: Host>(hc: &mut H, uart: &mut Uart2) -> Option<(Target, u8, Stream, Stream)> {
+    for attempt in 1..=RESETS {
+        let until = timer::now_us() + WAIT_US;
+        let port = loop {
+            if let Some(port) = (0..hc.ports()).find(|&port| hc.root_port(port).connected) {
+                break port;
+            }
+            if timer::now_us() >= until {
+                return None;
+            }
+            timer::delay_us(10_000);
+        };
+        timer::delay_us(DEBOUNCE_US);
+        if let RootReset::Ready(speed) = hc.reset_root_port(port) {
+            hc.clear_root_changes(port);
+            let place = Place {
+                root_port: port,
+                route: 0,
+                speed,
+                translator: None,
+            };
+            let mut target = hc.open(&place).ok()?;
+            return match enumerate(hc, uart, &mut target) {
+                Ok(Some((control, microphone, earpiece))) => {
+                    Some((target, control, microphone, earpiece))
+                }
+                Ok(None) => {
+                    hc.release(&target);
+                    None
+                }
+                Err(e) => {
+                    writeln!(uart, "call-bridge: earphones: {e:?}").ok();
+                    hc.release(&target);
+                    None
+                }
+            };
+        }
+        writeln!(
+            uart,
+            "call-bridge: port {port}: reset failed, replugging ({attempt}/{RESETS})"
+        )
+        .ok();
+        if let Err(e) = typec::detach() {
+            writeln!(uart, "call-bridge: USB-C controller: {e:?}").ok();
+        }
+    }
+    None
+}
+
+/// Address the earphones and read their audio: the control interface and
+/// both streams, or `None` if they are not a headset.
+fn enumerate<H: Host>(
+    hc: &mut H,
+    uart: &mut Uart2,
+    target: &mut Target,
+) -> Result<Option<(u8, Stream, Stream)>, Error> {
+    let mut bytes = [0u8; 8];
+    hc.control(
+        target,
+        &Setup::get_descriptor(DEVICE, 0, 0, 8),
+        Data::In(&mut bytes),
+    )?;
+    let max_packet = if is_control_packet(bytes[7]) {
+        u16::from(bytes[7])
+    } else {
+        64
+    };
+    hc.assign(target, 1, max_packet)?;
+    let mut config = [0u8; 1024];
+    let got = hc.control(
+        target,
+        &Setup::get_descriptor(CONFIGURATION, 0, 0, 9),
+        Data::In(&mut config[..9]),
+    )?;
+    let total = Configuration::total_length(&config[..got])
+        .map_or(9, usize::from)
+        .min(config.len());
+    let got = hc.control(
+        target,
+        &Setup::get_descriptor(CONFIGURATION, 0, 0, u16::try_from(total).unwrap_or(9)),
+        Data::In(&mut config[..total]),
+    )?;
+    let value = Configuration::parse(&config[..got]).map_or(1, |c| c.value);
+    let headset = uac::Headset::parse(&config[..got]);
+    let Some((control, Some(microphone), Some(earpiece))) =
+        headset.map(|h| (h.control, h.microphone, h.earpiece))
+    else {
+        writeln!(uart, "call-bridge: the host port's device is not a headset").ok();
+        return Ok(None);
+    };
+    hc.control(target, &Setup::set_configuration(value), Data::None)?;
+    writeln!(
+        uart,
+        "call-bridge: earphones: microphone {} channels, earpiece {} channels, {} bits",
+        microphone.channels, earpiece.channels, earpiece.bits
+    )
+    .ok();
+    Ok(Some((control, microphone, earpiece)))
+}
+
+/// Set both clocks to [`RATE`], unmute both paths, open both endpoints and
+/// select both streaming settings: the microphone's and the earpiece's
+/// isochronous endpoints.
+fn open_streams<H: Host>(
+    hc: &mut H,
+    uart: &mut Uart2,
+    target: &Target,
+    control: u8,
+    microphone: &Stream,
+    earpiece: &Stream,
+) -> Result<(usize, usize), Error> {
+    for stream in [microphone, earpiece] {
+        hc.control(
+            target,
+            &setup(uac::set_sample_rate(control, stream.clock), 4),
+            Data::Out(&RATE.to_le_bytes()),
+        )?;
+        if let Some(unit) = stream.feature_unit {
+            hc.control(
+                target,
+                &setup(uac::set_mute(control, unit), 1),
+                Data::Out(&[0]),
+            )?;
+        }
+    }
+    let mic = hc.open_iso(target, &endpoint(microphone), true)?;
+    let ear = hc.open_iso(target, &endpoint(earpiece), false)?;
+    for stream in [microphone, earpiece] {
+        hc.control(
+            target,
+            &setup(uac::set_interface(stream.interface, stream.alternate), 0),
+            Data::None,
+        )?;
+    }
+    writeln!(uart, "call-bridge: earphones streaming at {RATE} Hz").ok();
+    Ok((mic, ear))
+}
+
+fn endpoint(stream: &Stream) -> Endpoint {
+    Endpoint {
+        number: stream.endpoint & 0x0F,
+        max_packet: stream.max_packet,
+        interval: stream.interval,
+    }
+}
+
+fn setup(r: uac::Request, length: u16) -> Setup {
+    Setup {
+        request_type: r.request_type,
+        request: r.request,
+        value: r.value,
+        index: r.index,
+        length,
+    }
+}
+
+fn fail(uart: &mut Uart2, why: &str) -> ! {
+    writeln!(uart, "call-bridge: failed: {why}").ok();
+    end();
+}
+
+fn end() -> ! {
+    Uart2::steal().flush();
+    loader::exit();
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    let mut uart = Uart2::steal();
+    writeln!(uart, "\npanic: {info}").ok();
+    end();
+}

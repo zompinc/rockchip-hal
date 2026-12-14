@@ -16,8 +16,10 @@
 //! Interfaces: 0, audio control; 1, the downlink stream; 2, the uplink
 //! stream. Each stream is at alternate setting 0, no endpoints, until the
 //! host opens it with alternate setting 1, and the controller is told with
-//! [`Effect::Interface`]. Chapter 9 is usb-function's [`Standard`], but for
-//! `SET_INTERFACE` and `GET_INTERFACE`, which this function answers.
+//! [`Effect::Interface`]. Interface 3 is [`hand_back`]'s, which lets the PC
+//! send the program back to the loader. Chapter 9 is usb-function's
+//! [`Standard`], but for `SET_INTERFACE` and `GET_INTERFACE`, which this
+//! function answers, and the BOS descriptor, which [`hand_back`] does.
 
 use dwc3_device::usb_function::{
     Effect, EndpointInfo, Function, Reply, Setup, Speed, Status, TransferKind,
@@ -28,12 +30,15 @@ use dwc3_device::usb_function::{
     standard::{Descriptors, Standard, State},
 };
 
-use super::serial::{PRODUCT, VENDOR};
+use super::{
+    hand_back::{self, Answer},
+    serial::{PRODUCT, VENDOR},
+};
 
 /// `bcdDevice`: not the console's 0x0100, under the same test IDs, so a
 /// host that cached the console's descriptors by ID and release reads
-/// these afresh.
-const RELEASE: u16 = 0x0200;
+/// these afresh; and 2.01 since the hand-back interface.
+const RELEASE: u16 = 0x0201;
 /// String 1.
 pub const MANUFACTURER_STRING: &str = "Zomp";
 /// String 2.
@@ -45,6 +50,8 @@ pub const CONTROL_INTERFACE: u8 = 0;
 pub const SPEAKER_INTERFACE: u8 = 1;
 /// The uplink: the device's microphone to the host.
 pub const MICROPHONE_INTERFACE: u8 = 2;
+/// The hand-back interface ([`hand_back`]).
+pub const HAND_BACK_INTERFACE: u8 = 3;
 /// The downlink's samples (isochronous OUT, asynchronous).
 pub const SPEAKER_OUT: u8 = 0x01;
 /// The downlink's feedback: the device's rate (isochronous IN).
@@ -140,8 +147,8 @@ const fn high(value: u16) -> u8 {
 const DEVICE_DESCRIPTOR: [u8; 18] = [
     18,
     DEVICE,
-    0x00,
-    0x02, // bcdUSB 2.00
+    0x01,
+    0x02, // bcdUSB 2.01: there is a BOS descriptor
     0xEF,
     0x02,
     0x01, // interface association
@@ -175,7 +182,7 @@ const QUALIFIER: [u8; 10] = [
 /// The class-specific audio control descriptors' bytes, header included.
 const CONTROL_BYTES: u16 = 9 + 2 * 8 + 2 * 17 + 2 * 12;
 /// The whole configuration's.
-const CONFIGURATION_BYTES: usize = 9 + 8 + 9 + CONTROL_BYTES as usize + 62 + 55;
+const CONFIGURATION_BYTES: usize = 9 + 8 + 9 + CONTROL_BYTES as usize + 62 + 55 + 9;
 
 const fn clock(id: u8) -> [u8; 8] {
     [
@@ -396,7 +403,7 @@ const fn put_streams(
 
 const fn configuration(interval: u8, feedback: u16) -> [u8; CONFIGURATION_BYTES] {
     let mut bytes = [0; CONFIGURATION_BYTES];
-    #[allow(clippy::cast_possible_truncation, reason = "226 bytes")]
+    #[allow(clippy::cast_possible_truncation, reason = "235 bytes")]
     let total = CONFIGURATION_BYTES as u16;
     let mut at = put(
         &mut bytes,
@@ -406,7 +413,7 @@ const fn configuration(interval: u8, feedback: u16) -> [u8; CONFIGURATION_BYTES]
             CONFIGURATION,
             low(total),
             high(total),
-            3, // bNumInterfaces
+            4, // bNumInterfaces
             1, // bConfigurationValue
             0, // iConfiguration
             ATTRIBUTES_BUS_POWERED,
@@ -449,7 +456,8 @@ const fn configuration(interval: u8, feedback: u16) -> [u8; CONFIGURATION_BYTES]
         ],
     );
     at = put_units(&mut bytes, at);
-    let end = put_streams(&mut bytes, at, interval, feedback);
+    at = put_streams(&mut bytes, at, interval, feedback);
+    let end = put(&mut bytes, at, hand_back::interface(HAND_BACK_INTERFACE));
     assert!(
         end == CONFIGURATION_BYTES,
         "the parts fill the configuration"
@@ -481,6 +489,9 @@ const fn all(interval: u8, feedback: u16) -> [EndpointInfo; 3] {
     ]
 }
 
+/// The Microsoft OS 2.0 descriptor set, for the hand-back interface.
+static MS_OS_SET: [u8; hand_back::SET_BYTES] = hand_back::descriptor_set(HAND_BACK_INTERFACE);
+
 const HIGH_SPEED_ENDPOINTS: [EndpointInfo; 3] = all(HIGH_SPEED_INTERVAL, HIGH_SPEED_FEEDBACK);
 const FULL_SPEED_ENDPOINTS: [EndpointInfo; 3] = all(FULL_SPEED_INTERVAL, FULL_SPEED_FEEDBACK);
 
@@ -511,13 +522,14 @@ pub struct Headset {
     standard: Standard,
     serial: &'static str,
     speed: Speed,
-    /// Each streaming interface's alternate setting, by interface number.
-    alternates: [u8; 3],
+    /// Each interface's alternate setting, by interface number.
+    alternates: [u8; 4],
     /// The endpoints the alternate settings enable, in [`all`]'s order.
     enabled: [EndpointInfo; 3],
     count: usize,
     expect: Expect,
     buffer: [u8; 14],
+    hand_back: bool,
 }
 
 impl Headset {
@@ -528,11 +540,12 @@ impl Headset {
             standard: Standard::new(),
             serial,
             speed: Speed::High,
-            alternates: [0; 3],
+            alternates: [0; 4],
             enabled: HIGH_SPEED_ENDPOINTS,
             count: 0,
             expect: Expect::Nothing,
             buffer: [0; 14],
+            hand_back: false,
         }
     }
 
@@ -552,6 +565,13 @@ impl Headset {
     #[must_use]
     pub const fn microphone_open(&self) -> bool {
         self.alternates[MICROPHONE_INTERFACE as usize] == 1
+    }
+
+    /// Whether the PC asked for the loader ([`hand_back::HAND_BACK`]): the
+    /// program should stop its device and go back to it.
+    #[must_use]
+    pub const fn hand_back_requested(&self) -> bool {
+        self.hand_back
     }
 
     /// The speed the bus came up at, which decides the feedback's format.
@@ -586,7 +606,7 @@ impl Headset {
     }
 
     fn close_all(&mut self) {
-        self.alternates = [0; 3];
+        self.alternates = [0; 4];
         self.rebuild();
     }
 
@@ -596,13 +616,13 @@ impl Headset {
         let number = setup.index;
         let streaming =
             number == u16::from(SPEAKER_INTERFACE) || number == u16::from(MICROPHONE_INTERFACE);
-        if !self.is_configured() || number > u16::from(MICROPHONE_INTERFACE) {
+        if !self.is_configured() || number > u16::from(HAND_BACK_INTERFACE) {
             return Reply::Stall;
         }
         let index = usize::from(number);
         match (setup.request, setup.is_in(), setup.length) {
             (SET_INTERFACE, false, 0) if setup.value == 0 || (streaming && setup.value == 1) => {
-                #[allow(clippy::cast_possible_truncation, reason = "0 or 1, and 0 to 2")]
+                #[allow(clippy::cast_possible_truncation, reason = "0 or 1, and 0 to 3")]
                 let (alternate, interface) = (setup.value as u8, number as u8);
                 if let Some(place) = self.alternates.get_mut(index) {
                     *place = alternate;
@@ -678,6 +698,12 @@ impl Function for Headset {
 
     fn setup(&mut self, setup: &Setup) -> Reply<'_> {
         self.expect = Expect::Nothing;
+        if let Some(answer) = hand_back::answer(setup, HAND_BACK_INTERFACE, &MS_OS_SET) {
+            if answer == Answer::HandBack {
+                self.hand_back = true;
+            }
+            return answer.reply(setup);
+        }
         let interface_request = setup.recipient() == RECIPIENT_INTERFACE
             && matches!(setup.request, SET_INTERFACE | GET_INTERFACE);
         match setup.kind() {
@@ -688,7 +714,7 @@ impl Function for Headset {
                 if matches!(reply, Reply::Ack(Effect::Configure(_))) {
                     // A configuration, or none, starts with both streams
                     // closed.
-                    self.alternates = [0; 3];
+                    self.alternates = [0; 4];
                     self.count = 0;
                 }
                 reply
@@ -780,7 +806,7 @@ mod tests {
             );
             let parts = walk(&config);
             let interfaces = parts.iter().filter(|part| part.1 == INTERFACE).count();
-            assert_eq!(interfaces, 5, "control, and two of each stream");
+            assert_eq!(interfaces, 6, "control, two of each stream, hand-back");
             let endpoints = parts.iter().filter(|part| part.1 == ENDPOINT).count();
             assert_eq!(endpoints, 3, "downlink, feedback, uplink");
         }

@@ -23,6 +23,7 @@ use dwc3_device::{Clock, Dma, Registers};
 use crate::{mmio, mmu, timer};
 
 pub mod audio;
+pub mod hand_back;
 pub mod serial;
 
 /// The controller's registers.

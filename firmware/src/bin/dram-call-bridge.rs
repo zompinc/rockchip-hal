@@ -295,6 +295,7 @@ fn main() -> ! {
         .ok();
         end();
     }
+    usb::set_up_phy();
     #[allow(unsafe_code)]
     // SAFETY: the one reference to the area, taken once, before anything
     // else could.

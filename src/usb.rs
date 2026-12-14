@@ -43,6 +43,19 @@ const GCTL_PRTCAP_DEVICE: u32 = 2 << 12;
 const DSTS_DEVCTRLHLT: u32 = 1 << 22;
 /// `GEVNTCOUNT`: bytes of events waiting.
 const GEVNTCOUNT_MASK: u32 = 0xffff;
+/// `GUSB2PHYCFG`: the USB 2 PHY's interface.
+const GUSB2PHYCFG: usize = 0xc200;
+/// `GUSB2PHYCFG`: a 16-bit UTMI.
+const PHYIF_16_BIT: u32 = 1 << 3;
+/// `GUSB2PHYCFG`: the turnaround time, in PHY clocks.
+const USBTRDTIM_MASK: u32 = 0xf << 10;
+/// `GUSB2PHYCFG`: the turnaround time for a 16-bit UTMI.
+const USBTRDTIM_16_BIT: u32 = 5 << 10;
+/// `PIPE_GRF_USB3OTG0_CON1`: the OTG controller's USB 3 port.
+const PIPE_GRF_USB3OTG0_CON1: usize = 0xfdc5_0104;
+/// That register's low half: the USB 3 port off, USB 2 alone (Linux's
+/// `rockchip,dis-u3otg0-port`), as `usb_host` does for the host port.
+const USB3_PORT_OFF: u16 = 0x0181;
 /// How long the boot ROM's device may take to halt.
 const HALT_PATIENCE_US: u64 = 100_000;
 
@@ -58,6 +71,21 @@ impl Registers for Dwc3 {
     fn write32(&mut self, offset: u32, value: u32) {
         mmio::write(BASE + offset as usize, value);
     }
+}
+
+/// Sets the controller up for its PHY as the boot ROM does in MaskROM
+/// mode: a USB 2 port alone, on a 16-bit UTMI (Linux's `utmi_wide`). The
+/// core comes out of reset set for 8 bits, and booted from an SD card,
+/// with the boot ROM's USB never started, the PC then sees a device
+/// attach that answers nothing. Call it after [`stop_boot_rom_device`],
+/// before the driver starts; ferrix keeps the interface it finds.
+pub fn set_up_phy() {
+    mmio::write_masked(PIPE_GRF_USB3OTG0_CON1, 0xffff, USB3_PORT_OFF);
+    let phy = mmio::read(BASE + GUSB2PHYCFG);
+    mmio::write(
+        BASE + GUSB2PHYCFG,
+        (phy & !USBTRDTIM_MASK) | PHYIF_16_BIT | USBTRDTIM_16_BIT,
+    );
 }
 
 /// Stops the device the boot ROM, or an earlier program, runs on the

@@ -162,6 +162,83 @@ impl fmt::Write for Uart2 {
     }
 }
 
+/// Console output waiting for [`Uart2`], for a program that must not stall
+/// on it: lines are written here, and [`Backlog::drain`] hands the UART
+/// what its FIFO takes, between the program's other work. A line printed
+/// in one go takes about 15 ms at 115,200 baud, longer than a USB audio
+/// stream's queue lasts. What does not fit is dropped, and counted.
+pub struct Backlog {
+    bytes: [u8; 1024],
+    start: usize,
+    fill: usize,
+    dropped: usize,
+}
+
+impl Backlog {
+    /// Empty.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            bytes: [0; 1024],
+            start: 0,
+            fill: 0,
+            dropped: 0,
+        }
+    }
+
+    fn push(&mut self, byte: u8) {
+        let capacity = self.bytes.len();
+        if self.fill == capacity {
+            self.dropped += 1;
+            return;
+        }
+        self.bytes[(self.start + self.fill) % capacity] = byte;
+        self.fill += 1;
+    }
+
+    /// Hand `uart` what its FIFO takes now, without waiting.
+    pub fn drain(&mut self, uart: &mut Uart2) {
+        while self.fill > 0 && uart.try_write_byte(self.bytes[self.start]) {
+            self.start = (self.start + 1) % self.bytes.len();
+            self.fill -= 1;
+        }
+    }
+
+    /// Send everything waiting, waiting for `uart`: once nothing else
+    /// needs the processor.
+    pub fn finish(&mut self, uart: &mut Uart2) {
+        while self.fill > 0 {
+            uart.write_byte(self.bytes[self.start]);
+            self.start = (self.start + 1) % self.bytes.len();
+            self.fill -= 1;
+        }
+    }
+
+    /// Bytes dropped because the backlog was full.
+    #[must_use]
+    pub const fn dropped(&self) -> usize {
+        self.dropped
+    }
+}
+
+impl Default for Backlog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Write for Backlog {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for byte in s.bytes() {
+            if byte == b'\n' {
+                self.push(b'\r');
+            }
+            self.push(byte);
+        }
+        Ok(())
+    }
+}
+
 /// A receive error the UART reported: the byte with it is lost or wrong.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LineError(

@@ -12,6 +12,7 @@
 
 use core::fmt::Write;
 use rockchip_hal::{
+    dram,
     loader::{self, BAD_COMMAND, BAD_CRC, HELLO, Header, OK, OUT_OF_RANGE, RUN, VERSION, WRITE},
     mmu, timer,
     uart::{CONSOLE_BAUD, Uart2},
@@ -218,6 +219,9 @@ fn main() -> ! {
         .ok();
         loader::exit();
     }
+    // Booted from an SD card the boot ROM did neither.
+    dram::open_firewall();
+    usb::set_up_phy();
     // SAFETY: the only reference to `AREA`, taken once per start.
     #[allow(unsafe_code)]
     let area: &'static mut [u8] = unsafe { &mut (*core::ptr::addr_of_mut!(AREA)).0 };

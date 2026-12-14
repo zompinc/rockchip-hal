@@ -7,7 +7,8 @@
 //!
 //! - DRAM (the ZERO 3W's 1 GiB from 0) as Normal, write-back cached memory,
 //!   when the program asks for it: only once DRAM works, since the core may
-//!   read Normal memory speculatively;
+//!   read Normal memory speculatively; except 2 MiB of it
+//!   ([`dram::UNCACHED`]), Normal but uncached, for memory a DMA master walks;
 //! - the 64 KiB system SRAM as Normal memory;
 //! - everything else from `0xF000_0000` (the peripherals and the boot ROM)
 //!   as Device-nGnRnE memory, never executable;
@@ -33,10 +34,12 @@ const BLOCK_2M: u64 = 1 << 21;
 const PAGE: u64 = 1 << 12;
 
 /// `MAIR_EL3`: attribute 0 Device-nGnRnE, attribute 1 Normal, inner and
-/// outer write-back, read- and write-allocate.
-const MAIR: u64 = 0xFF << 8;
+/// outer write-back, read- and write-allocate, attribute 2 Normal, inner and
+/// outer non-cacheable.
+const MAIR: u64 = (0xFF << 8) | (0x44 << 16);
 const ATTR_DEVICE: u64 = 0 << 2;
 const ATTR_NORMAL: u64 = 1 << 2;
+const ATTR_UNCACHED: u64 = 2 << 2;
 
 // Descriptor bits.
 const VALID_BLOCK: u64 = 0b01;
@@ -49,6 +52,7 @@ const AF: u64 = 1 << 10;
 const XN: u64 = 1 << 54;
 
 const NORMAL: u64 = ATTR_NORMAL | INNER_SHAREABLE | AF;
+const UNCACHED: u64 = ATTR_UNCACHED | INNER_SHAREABLE | AF;
 const DEVICE: u64 = ATTR_DEVICE | AF | XN;
 
 /// `TCR_EL3`: a 32-bit address space (`T0SZ` = 32, so walks start at level
@@ -78,6 +82,8 @@ unsafe impl Sync for Table {}
 unsafe impl Sync for Level1 {}
 
 static L1: Level1 = Level1(UnsafeCell::new([0; 4]));
+/// Level 2 for DRAM, the first GiB: 2 MiB entries.
+static L2_DRAM: Table = Table(UnsafeCell::new([0; 512]));
 /// Level 2 for the last GiB: 2 MiB entries.
 static L2: Table = Table(UnsafeCell::new([0; 512]));
 /// Level 3 for the 2 MiB that hold the SRAM among peripherals.
@@ -92,6 +98,7 @@ static L3: Table = Table(UnsafeCell::new([0; 512]));
 pub fn enable(map_dram: bool) {
     let l1 = L1.0.get();
     let l2 = L2.0.get();
+    let l2_dram = L2_DRAM.0.get();
     let l3 = L3.0.get();
     let sram_block = SRAM_BASE & !(BLOCK_2M - 1);
 
@@ -100,11 +107,22 @@ pub fn enable(map_dram: bool) {
     unsafe {
         let l1 = &mut *l1;
         let l2 = &mut *l2;
+        let l2_dram = &mut *l2_dram;
         let l3 = &mut *l3;
         *l1 = [0; 4];
         if map_dram {
-            const _: () = assert!(dram::SIZE as u64 == GIB, "DRAM is one 1 GiB block");
-            l1[0] = (dram::BASE as u64) | NORMAL | VALID_BLOCK;
+            const _: () = assert!(dram::SIZE as u64 == GIB, "DRAM is one 1 GiB");
+            const _: () = assert!(dram::UNCACHED_SIZE as u64 == BLOCK_2M);
+            for (i, entry) in l2_dram.iter_mut().enumerate() {
+                let addr = dram::BASE as u64 + i as u64 * BLOCK_2M;
+                let attrs = if addr == dram::UNCACHED as u64 {
+                    UNCACHED
+                } else {
+                    NORMAL
+                };
+                *entry = addr | attrs | VALID_BLOCK;
+            }
+            l1[0] = l2_dram.as_ptr() as u64 | VALID_TABLE_OR_PAGE;
         }
         l1[3] = l2.as_ptr() as u64 | VALID_TABLE_OR_PAGE;
 

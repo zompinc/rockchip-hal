@@ -289,7 +289,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrix-errno"
+version = "0.1.0"
+source = "git+https://github.com/ferrix-os/ferrix?rev=e29336d25a0a1a094218688e708e8c7a57b8664d#e29336d25a0a1a094218688e708e8c7a57b8664d"
+
+[[package]]
+name = "ferrix-inputctl"
+version = "0.1.0"
+source = "git+https://github.com/ferrix-os/ferrix?rev=e29336d25a0a1a094218688e708e8c7a57b8664d#e29336d25a0a1a094218688e708e8c7a57b8664d"
+dependencies = [
+ "ferrix-linux-abi",
+ "ferrix-native-abi",
+]
+
+[[package]]
+name = "ferrix-linux-abi"
+version = "0.1.0"
+source = "git+https://github.com/ferrix-os/ferrix?rev=e29336d25a0a1a094218688e708e8c7a57b8664d#e29336d25a0a1a094218688e708e8c7a57b8664d"
+dependencies = [
+ "ferrix-errno",
+]
+
+[[package]]
+name = "ferrix-native-abi"
+version = "0.1.0"
+source = "git+https://github.com/ferrix-os/ferrix?rev=e29336d25a0a1a094218688e708e8c7a57b8664d#e29336d25a0a1a094218688e708e8c7a57b8664d"
+dependencies = [
+ "ferrix-errno",
+]
+
+[[package]]
 name = "ferrix-usb-device"
+version = "0.1.0"
+source = "git+https://github.com/ferrix-os/ferrix?rev=e29336d25a0a1a094218688e708e8c7a57b8664d#e29336d25a0a1a094218688e708e8c7a57b8664d"
+
+[[package]]
+name = "ferrix-usb-host"
+version = "0.1.0"
+source = "git+https://github.com/ferrix-os/ferrix?rev=e29336d25a0a1a094218688e708e8c7a57b8664d#e29336d25a0a1a094218688e708e8c7a57b8664d"
+dependencies = [
+ "ferrix-inputctl",
+ "ferrix-linux-abi",
+ "ferrix-usbif",
+]
+
+[[package]]
+name = "ferrix-usbif"
 version = "0.1.0"
 source = "git+https://github.com/ferrix-os/ferrix?rev=e29336d25a0a1a094218688e708e8c7a57b8664d#e29336d25a0a1a094218688e708e8c7a57b8664d"
 
@@ -630,6 +675,7 @@ dependencies = [
  "embedded-io",
  "embedded-io-async",
  "ferrix-dwc3",
+ "ferrix-usb-host",
  "hmac",
  "pbkdf2",
  "sha1",

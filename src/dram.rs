@@ -7,9 +7,15 @@ use crate::{grf::PMU_GRF_BASE, mmio};
 pub const BASE: usize = 0;
 /// The DRAM on the 1 GB Radxa ZERO 3W.
 pub const SIZE: usize = 1 << 30;
-/// The end of the DRAM programs may use: the resident loader is above
-/// ([`crate::loader::BASE`]).
-pub const PROGRAM_END: usize = crate::loader::BASE;
+/// 2 MiB that [`crate::mmu::enable`] maps uncached, for memory a DMA master
+/// walks without cache maintenance (the USB host's rings): just below the
+/// resident loader ([`crate::loader::BASE`]).
+pub const UNCACHED: usize = crate::loader::BASE - UNCACHED_SIZE;
+/// Its size: one 2 MiB block.
+pub const UNCACHED_SIZE: usize = 1 << 21;
+/// The end of the DRAM programs may use for themselves: [`UNCACHED`] and the
+/// loader are above.
+pub const PROGRAM_END: usize = UNCACHED;
 
 /// `PMU_GRF_OS_REG0` to `11`: scratch registers that survive a reset. The DDR
 /// blob describes the DRAM it found in `OS_REG2` and `OS_REG3`, which U-Boot's

@@ -12,6 +12,7 @@
 #![no_std]
 
 pub mod aic8800;
+pub mod aoa;
 #[cfg(feature = "critical-section")]
 mod critical;
 pub mod cru;
@@ -32,8 +33,11 @@ pub mod rt;
 pub mod sdio;
 pub mod sdmmc;
 pub mod timer;
+pub mod typec;
 pub mod uart;
 #[cfg(feature = "usb-device")]
 pub mod usb;
+#[cfg(feature = "usb-host")]
+pub mod usb_host;
 #[cfg(feature = "wpa")]
 pub mod wpa;

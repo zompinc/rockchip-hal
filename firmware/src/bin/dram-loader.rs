@@ -267,8 +267,8 @@ fn main() -> ! {
                 Action::Run(entry, reply) => {
                     controller.write(DATA_IN, &reply).ok();
                     // Serve the PC until it has the reply and has closed the
-                    // port (dropping DTR, a control request): a request in
-                    // flight keeps the controller from halting.
+                    // port (dropping DTR, a control request), so no request
+                    // is in flight when the controller stops.
                     let until = timer::now_us() + CLOSE_PATIENCE_US;
                     while (controller.pending(DATA_IN) > 0 || port.dtr()) && timer::now_us() < until
                     {

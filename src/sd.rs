@@ -26,6 +26,9 @@ const IDENT_HZ: u32 = 400_000;
 const DEFAULT_SPEED_HZ: u32 = 25_000_000;
 /// The high-speed clock.
 const HIGH_SPEED_HZ: u32 = 50_000_000;
+/// The most blocks one command moves: 64 KiB, well inside a controller's
+/// timeout for a transfer at the slowest clock.
+const MAX_BLOCKS: usize = 128;
 /// How long a card may take to power up (ACMD41) or to leave a busy state.
 const READY_TIMEOUT_US: u64 = 1_000_000;
 
@@ -222,6 +225,34 @@ impl<B: Bus> Card<B> {
     /// [`Error::OutOfRange`] past the end of the card (or for no blocks),
     /// or the [`Error`] of a failed transfer.
     pub fn read(&mut self, start: u64, buf: &mut [Block]) -> Result<(), Error<B::Error>> {
+        self.address(start, buf.len())?;
+        let mut at = start;
+        for chunk in buf.chunks_mut(MAX_BLOCKS) {
+            self.read_once(at, chunk)?;
+            at += chunk.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// Writes `buf` to the card starting at block `start`, and returns once
+    /// the card has finished programming it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfRange`] past the end of the card (or for no blocks),
+    /// or the [`Error`] of a failed transfer.
+    pub fn write(&mut self, start: u64, buf: &[Block]) -> Result<(), Error<B::Error>> {
+        self.address(start, buf.len())?;
+        let mut at = start;
+        for chunk in buf.chunks(MAX_BLOCKS) {
+            self.write_once(at, chunk)?;
+            at += chunk.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// One read command, of at most [`MAX_BLOCKS`].
+    fn read_once(&mut self, start: u64, buf: &mut [Block]) -> Result<(), Error<B::Error>> {
         let addr = self.address(start, buf.len())?;
         let multi = buf.len() > 1;
         let data = Data::Read(buf.as_flattened_mut());
@@ -235,14 +266,9 @@ impl<B: Bus> Card<B> {
         self.finish(multi, status)
     }
 
-    /// Writes `buf` to the card starting at block `start`, and returns once
-    /// the card has finished programming it.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::OutOfRange`] past the end of the card (or for no blocks),
-    /// or the [`Error`] of a failed transfer.
-    pub fn write(&mut self, start: u64, buf: &[Block]) -> Result<(), Error<B::Error>> {
+    /// One write command, of at most [`MAX_BLOCKS`], and the wait for the
+    /// card to program it.
+    fn write_once(&mut self, start: u64, buf: &[Block]) -> Result<(), Error<B::Error>> {
         let addr = self.address(start, buf.len())?;
         let multi = buf.len() > 1;
         let status = self.bus.data_command(
@@ -766,6 +792,11 @@ mod tests {
         }
     }
 
+    /// How many times the log has command `index`.
+    fn times(log: &[u8], index: u8) -> usize {
+        log.split(|&c| c == index).count() - 1
+    }
+
     fn pattern(seed: u8) -> Block {
         core::array::from_fn(|i| i.to_le_bytes()[0].wrapping_mul(31).wrapping_add(seed))
     }
@@ -803,6 +834,20 @@ mod tests {
     }
 
     #[test]
+    fn large_transfers_go_in_pieces() {
+        let mut model = Model::sdhc(1024 * 1024);
+        let mut card = Card::new(&mut model).unwrap();
+        let blocks: Vec<Block> = (0..300u32).map(|i| pattern(i.to_le_bytes()[0])).collect();
+        card.write(1000, &blocks).unwrap();
+        let mut back = std::vec![[0; 512]; 300];
+        card.read(1000, &mut back).unwrap();
+        assert_eq!(back, blocks);
+        // 128, 128 and 44 blocks each way.
+        assert_eq!(times(&model.log, 25), 3);
+        assert_eq!(times(&model.log, 18), 3);
+    }
+
+    #[test]
     fn a_write_returns_after_programming() {
         let mut model = Model::sdhc(1024 * 1024);
         let mut card = Card::new(&mut model).unwrap();
@@ -825,10 +870,7 @@ mod tests {
         assert_eq!(back[0], pattern(4));
         assert!(model.log.contains(&16), "SDSC sets its block length");
         // ACMD6 (the bus width) only; no CMD6 (high speed).
-        assert_eq!(
-            model.log.iter().rposition(|&c| c == 6),
-            model.log.iter().position(|&c| c == 6)
-        );
+        assert_eq!(times(&model.log, 6), 1);
     }
 
     #[test]

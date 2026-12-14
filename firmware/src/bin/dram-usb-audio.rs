@@ -10,7 +10,10 @@
 //! closed the uplink sends silence.
 //!
 //! The console prints a line each second: packets each way, the samples
-//! waiting in the loop, and intervals missed.
+//! waiting in the loop, and intervals missed. Lines wait in [`Console`]
+//! and go out a byte at a time between USB events: printed in one go, a
+//! line takes about 15 ms at 115,200 baud, longer than the 12 ms the
+//! isochronous rings hold, and the uplink ran dry once a second.
 
 #![no_std]
 #![no_main]
@@ -44,6 +47,66 @@ const PRIME_SAMPLES: usize = 480;
 struct Area([u8; AREA_BYTES]);
 
 static mut AREA: Area = Area([0; AREA_BYTES]);
+
+/// Console output waiting to go: what does not fit is dropped, and the
+/// drop counted, rather than wait for the UART.
+struct Console {
+    bytes: [u8; 1024],
+    start: usize,
+    fill: usize,
+    dropped: usize,
+}
+
+impl Console {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; 1024],
+            start: 0,
+            fill: 0,
+            dropped: 0,
+        }
+    }
+
+    fn push(&mut self, byte: u8) {
+        let capacity = self.bytes.len();
+        if self.fill == capacity {
+            self.dropped += 1;
+            return;
+        }
+        self.bytes[(self.start + self.fill) % capacity] = byte;
+        self.fill += 1;
+    }
+
+    /// Hand the UART what its FIFO takes now, without waiting.
+    fn drain(&mut self, uart: &mut Uart2) {
+        while self.fill > 0 && uart.try_write_byte(self.bytes[self.start]) {
+            self.start = (self.start + 1) % self.bytes.len();
+            self.fill -= 1;
+        }
+    }
+
+    /// Send everything waiting, waiting for the UART: once streaming is
+    /// over.
+    fn finish(&mut self, uart: &mut Uart2) {
+        while self.fill > 0 {
+            uart.write_byte(self.bytes[self.start]);
+            self.start = (self.start + 1) % self.bytes.len();
+            self.fill -= 1;
+        }
+    }
+}
+
+impl Write for Console {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for byte in s.bytes() {
+            if byte == b'\n' {
+                self.push(b'\r');
+            }
+            self.push(byte);
+        }
+        Ok(())
+    }
+}
 
 /// The samples heard and not yet sent back, as bytes.
 struct Loop {
@@ -148,6 +211,7 @@ fn main() -> ! {
     writeln!(uart, "usb-audio: running, waiting for the host").ok();
 
     let mut headset = Headset::new("rockchip-hal");
+    let mut console = Console::new();
     let mut packet = [0u8; 128];
     let (mut heard, mut said, mut empty) = (0u32, 0u32, 0u32);
     let mut next_report = timer::now_us() + REPORT_US;
@@ -156,22 +220,23 @@ fn main() -> ! {
         let notice = match controller.on_interrupt(&mut headset) {
             Ok(n) => n,
             Err(error) => {
+                console.finish(&mut uart);
                 writeln!(uart, "usb-audio: failed: {error:?}").ok();
                 idle();
             }
         };
         if let Some(speed) = notice.connected {
-            writeln!(uart, "usb-audio: connected at {speed:?}").ok();
+            writeln!(console, "usb-audio: connected at {speed:?}").ok();
         }
         if notice.disconnected {
-            writeln!(uart, "usb-audio: disconnected").ok();
+            writeln!(console, "usb-audio: disconnected").ok();
         }
         if notice.configuration {
-            writeln!(uart, "usb-audio: configured {}", headset.is_configured()).ok();
+            writeln!(console, "usb-audio: configured {}", headset.is_configured()).ok();
         }
         if notice.interface {
             writeln!(
-                uart,
+                console,
                 "usb-audio: downlink {}, uplink {}",
                 if headset.speaker_open() {
                     "open"
@@ -200,7 +265,7 @@ fn main() -> ! {
                 }
                 Ok(None) => break,
                 Err(error) => {
-                    writeln!(uart, "usb-audio: downlink failed: {error:?}").ok();
+                    writeln!(console, "usb-audio: downlink failed: {error:?}").ok();
                     break;
                 }
             }
@@ -223,17 +288,19 @@ fn main() -> ! {
                 Ok(true) => said += 1,
                 Ok(false) => break,
                 Err(error) => {
-                    writeln!(uart, "usb-audio: uplink failed: {error:?}").ok();
+                    writeln!(console, "usb-audio: uplink failed: {error:?}").ok();
                     break;
                 }
             }
         }
 
+        console.drain(&mut uart);
+
         if timer::now_us() >= next_report {
             next_report += REPORT_US;
             if headset.speaker_open() || headset.microphone_open() {
                 writeln!(
-                    uart,
+                    console,
                     "usb-audio: heard {heard} ({empty} empty), said {said}, loop {} samples, \
                      dropped {}, missed down {} feedback {} up {}",
                     echo.fill / SAMPLE_BYTES,
@@ -247,6 +314,10 @@ fn main() -> ! {
         }
     }
     let stopped = controller.stop();
+    console.finish(&mut uart);
+    if console.dropped > 0 {
+        writeln!(uart, "usb-audio: {} console bytes dropped", console.dropped).ok();
+    }
     writeln!(
         uart,
         "usb-audio: done, heard {heard}, said {said}, stop {stopped:?}"

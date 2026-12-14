@@ -64,8 +64,8 @@ use rockchip_hal::{
 
 rockchip_hal::entry!(main);
 
-/// Two minutes on the bench; the call recorder will run until it is
-/// switched off.
+/// Two minutes on the bench, through the loader; booted from an SD card,
+/// it runs until it is switched off.
 const RUN_US: u64 = 120_000_000;
 const REPORT_US: u64 = 10_000_000;
 /// How long to wait for the earphones.
@@ -333,7 +333,11 @@ fn main() -> ! {
     // Samples repeated and skipped.
     let mut slips = [0u32; 2];
     let mut next_report = timer::now_us() + REPORT_US;
-    let end_at = timer::now_us() + RUN_US;
+    let end_at = if loader::installed() {
+        timer::now_us() + RUN_US
+    } else {
+        u64::MAX
+    };
     let mut failure = None;
     while timer::now_us() < end_at {
         // The phone's side.

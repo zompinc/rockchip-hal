@@ -67,9 +67,27 @@ pub fn source() -> Result<u8, Error> {
     {
         return Ok(id);
     }
-    i2c.write_reg(ADDRESS, SWITCHES0, 0)?;
     i2c.write_reg(ADDRESS, CONTROL0, CONTROL0_1A5)?;
-    timer::delay_us(DETACH_US);
-    i2c.write_reg(ADDRESS, SWITCHES0, PU_EN2 | PU_EN1)?;
+    open_then_source(&mut i2c)?;
     Ok(id)
+}
+
+/// Leaves the CC pins open for [`DETACH_US`], then puts the 1.5 A pull-ups
+/// back: a device takes it as an unplug and a new attach, and chooses its
+/// role again. For a device that came up as the host or stalled anyway.
+///
+/// # Errors
+///
+/// The I2C error when the controller does not answer.
+pub fn detach() -> Result<(), Error> {
+    let mut i2c = I2c::i2c3();
+    i2c.write_reg(ADDRESS, POWER, POWER_ON)?;
+    i2c.write_reg(ADDRESS, CONTROL0, CONTROL0_1A5)?;
+    open_then_source(&mut i2c)
+}
+
+fn open_then_source(i2c: &mut I2c) -> Result<(), Error> {
+    i2c.write_reg(ADDRESS, SWITCHES0, 0)?;
+    timer::delay_us(DETACH_US);
+    i2c.write_reg(ADDRESS, SWITCHES0, PU_EN2 | PU_EN1)
 }

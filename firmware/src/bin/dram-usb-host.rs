@@ -41,6 +41,10 @@ const WATCH_US: u64 = 120_000_000;
 const HUB_POLL_US: u64 = 100_000;
 /// The wait after a connection before its reset, as USB 2.0 asks.
 const DEBOUNCE_US: u64 = 100_000;
+/// How long the port may stay empty before the board unplugs and replugs
+/// its CC lines ([`typec::detach`]), and how often it does.
+const REDETACH_US: u64 = 5_000_000;
+const REDETACHES: u32 = 3;
 /// The wait after a reset before the first request.
 const RESET_RECOVERY_US: u64 = 10_000;
 /// How long a hub's port reset may take.
@@ -191,7 +195,27 @@ fn main() -> ! {
     };
     let until = timer::now_us() + WATCH_US;
     let mut next_hub_poll = 0;
+    let mut detaches = 0;
+    let mut next_detach = timer::now_us() + REDETACH_US;
     while timer::now_us() < until && !bus.accessory_done {
+        // Nothing set up yet: a phone that came up as the host, or whose
+        // device side never answered, gets another unplug and attach.
+        if bus.devices.iter().all(Option::is_none)
+            && !bus.accessory_started
+            && detaches < REDETACHES
+            && timer::now_us() >= next_detach
+        {
+            detaches += 1;
+            writeln!(
+                uart,
+                "usb-host: nothing on the port: detach {detaches}/{REDETACHES}"
+            )
+            .ok();
+            if let Err(e) = typec::detach() {
+                writeln!(uart, "usb-host: USB-C controller: {e:?}").ok();
+            }
+            next_detach = timer::now_us() + REDETACH_US;
+        }
         for port in 0..root_ports {
             watch_root_port(&mut hc, &mut uart, &mut bus, port);
         }

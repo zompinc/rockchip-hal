@@ -5,12 +5,15 @@
 //! reads their responses and moves their data through the FIFO, polled (no
 //! DMA). Register map from Linux's `dw_mmc.h`.
 
-use crate::{cru, grf, mmio, timer};
+pub use crate::sd::{Data, Response};
+use crate::{cru, grf, mmio, sd, timer};
 
+/// Base address of SDMMC0.
+pub const SDMMC0_BASE: usize = 0xFE2B_0000;
 /// Base address of SDMMC1.
 pub const SDMMC1_BASE: usize = 0xFE2C_0000;
 
-/// The controller's clock: [`cru::sdmmc1_clock_24m`]'s 24 MHz, halved inside
+/// The controller's clock: [`cru::sdmmc_clock_24m`]'s 24 MHz, halved inside
 /// the controller on Rockchip (Linux's `RK3288_CLKGEN_DIV`).
 const BUS_HZ: u32 = 12_000_000;
 
@@ -102,43 +105,35 @@ pub enum Error {
     Data,
 }
 
-/// The data a command moves.
-pub enum Data<'a> {
-    /// From the card into the buffer.
-    Read(&'a mut [u8]),
-    /// From the buffer to the card.
-    Write(&'a [u8]),
-}
-
-/// The response a command expects, as the SD specifications name them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Response {
-    /// No response (CMD0).
-    None,
-    /// 48 bits with a CRC: R1, R5, R6, R7.
-    Short,
-    /// R1 followed by a busy signal on data line 0 (CMD7).
-    ShortBusy,
-    /// 48 bits without a valid CRC: R3, R4 (CMD5).
-    ShortNoCrc,
-    /// 136 bits: R2.
-    Long,
-}
-
 /// One SD/MMC host controller.
 pub struct Host {
     base: usize,
 }
 
 impl Host {
+    /// SDMMC0, the SD card slot, with its clock and pins set up. Call
+    /// [`timer::init`] first: the driver times out with the counter.
+    ///
+    /// The card clock tops out at 12 MHz, from the 24 MHz oscillator: 6 MB/s
+    /// on 4 bits. The card's supply and I/O voltage stay as the boot ROM
+    /// left them, which reads the slot on every boot.
+    #[must_use]
+    pub fn sdmmc0() -> Self {
+        cru::sdmmc_clock_24m(0);
+        // As Linux at these speeds: drive at 90 degrees, sample at 0.
+        cru::sdmmc_phases(0, 1, 0);
+        grf::sdmmc0();
+        Self { base: SDMMC0_BASE }
+    }
+
     /// SDMMC1, with its clock and pins set up. Call [`timer::init`] first:
     /// the driver times out with the counter.
     #[must_use]
     pub fn sdmmc1() -> Self {
-        cru::sdmmc1_clock_24m();
+        cru::sdmmc_clock_24m(1);
         // As Linux at these speeds: drive at 90 degrees (180 at reset),
         // sample at 0.
-        cru::sdmmc1_phases(1, 0);
+        cru::sdmmc_phases(1, 1, 0);
         grf::sdmmc1();
         Self { base: SDMMC1_BASE }
     }
@@ -183,15 +178,16 @@ impl Host {
         // Half of the 256-word FIFO as both watermarks.
         self.write(FIFOTH, (2 << 28) | (127 << 16) | 128);
         self.write(CTYPE, 0);
-        self.set_clock(400_000)
+        self.set_clock(400_000)?;
+        Ok(())
     }
 
-    /// Sets the card clock to at most `hz`.
+    /// Sets the card clock to at most `hz`, and returns the rate it runs at.
     ///
     /// # Errors
     ///
     /// [`Error::Controller`] if the controller does not take the change.
-    pub fn set_clock(&mut self, hz: u32) -> Result<(), Error> {
+    pub fn set_clock(&mut self, hz: u32) -> Result<u32, Error> {
         // The card clock is BUS_HZ / (2 * CLKDIV), or BUS_HZ when CLKDIV is 0.
         let div = if hz >= BUS_HZ {
             0
@@ -204,7 +200,8 @@ impl Host {
         self.write(CLKSRC, 0);
         self.update_clock()?;
         self.write(CLKENA, 1);
-        self.update_clock()
+        self.update_clock()?;
+        Ok(if div == 0 { BUS_HZ } else { BUS_HZ / (2 * div) })
     }
 
     /// Sets the data bus to 4 lines, or back to 1. The card must be told
@@ -432,6 +429,50 @@ impl Host {
 
     fn write(&self, reg: usize, value: u32) {
         mmio::write(self.base + reg, value);
+    }
+}
+
+/// The controller half of an SD memory card driver: see [`crate::sd`].
+impl sd::Bus for Host {
+    type Error = Error;
+
+    fn timed_out(error: &Error) -> bool {
+        *error == Error::ResponseTimeout
+    }
+
+    fn first_command(&mut self, index: u8, arg: u32) -> Result<[u32; 4], Error> {
+        Host::first_command(self, index, arg)
+    }
+
+    fn command(&mut self, index: u8, arg: u32, response: Response) -> Result<[u32; 4], Error> {
+        Host::command(self, index, arg, response)
+    }
+
+    fn data_command(
+        &mut self,
+        index: u8,
+        arg: u32,
+        response: Response,
+        data: Data<'_>,
+        block_size: u16,
+    ) -> Result<[u32; 4], Error> {
+        Host::data_command(self, index, arg, response, data, block_size)
+    }
+
+    fn set_clock(&mut self, hz: u32) -> Result<u32, Error> {
+        Host::set_clock(self, hz)
+    }
+
+    fn set_bus_width_4(&mut self, four: bool) {
+        Host::set_bus_width_4(self, four);
+    }
+
+    fn now_us(&self) -> u64 {
+        timer::now_us()
+    }
+
+    fn delay_us(&mut self, us: u64) {
+        timer::delay_us(us);
     }
 }
 

@@ -30,6 +30,7 @@ pub mod rk817;
 pub mod rng;
 #[cfg(feature = "rt")]
 pub mod rt;
+pub mod sd;
 pub mod sdio;
 pub mod sdmmc;
 pub mod timer;

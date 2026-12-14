@@ -171,3 +171,32 @@ pub fn trng_clocks_on() {
     mmio::write_masked(CLKGATE_CON8, 1 << 8, 0);
     mmio::write_masked(CLKGATE_CON9, 1 << 10 | 1 << 11, 0);
 }
+
+/// `CRU_CLKGATE_CON26`: bit 13 gates the watchdog's bus clock
+/// (`pclk_wdt_ns`), bit 14 its counter's (`tclk_wdt_ns`, the 24 MHz
+/// oscillator). `CRU_SOFTRST_CON26`: bits 5 and 6 reset the same two sides.
+const CLKGATE_CON26: usize = BASE + 0x300 + 26 * 4;
+const WDT_GATES: u16 = 1 << 13 | 1 << 14;
+const SOFTRST_CON26: usize = BASE + 0x400 + 26 * 4;
+const WDT_RESETS: u16 = 1 << 5 | 1 << 6;
+
+/// Turns on the watchdog's clocks.
+pub fn wdt_clocks_on() {
+    mmio::write_masked(CLKGATE_CON26, WDT_GATES, 0);
+}
+
+/// Whether the watchdog's clocks are on.
+#[must_use]
+pub fn wdt_clocks_are_on() -> bool {
+    mmio::read(CLKGATE_CON26) & u32::from(WDT_GATES) == 0
+}
+
+/// Resets the watchdog, which stops it: nothing else does once it runs.
+pub fn wdt_reset() {
+    mmio::write_masked(SOFTRST_CON26, WDT_RESETS, WDT_RESETS);
+    // A few of its bus clock's cycles.
+    for _ in 0..100 {
+        core::hint::spin_loop();
+    }
+    mmio::write_masked(SOFTRST_CON26, WDT_RESETS, 0);
+}

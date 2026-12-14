@@ -43,5 +43,6 @@ pub mod uart;
 pub mod usb;
 #[cfg(feature = "usb-host")]
 pub mod usb_host;
+pub mod wdt;
 #[cfg(feature = "wpa")]
 pub mod wpa;

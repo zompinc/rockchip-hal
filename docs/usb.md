@@ -68,3 +68,5 @@ cargo run --release --features usb --bin dram-usb-audio -- --until "usb-audio: d
 ```
 
 `dram-usb-audio` sends back what it hears: the PC plays into "Call Recorder" and records from it at once, and hears itself about 15 ms late. It prints the packets each way and the intervals missed each second, for ten minutes. A PC that makes the device its default audio input and output when it appears needs them put back afterwards.
+
+On 2026-12-14 a Windows PC played a 1 kHz tone into it for 60 s and recorded it back through WDM-KS: every packet came back, 1000 a second each way at high speed, with nothing missed and no gap in the tone. Record through WDM-KS or exclusive WASAPI: Windows' shared-mode capture runs its voice processing, which faded the steady tone to silence within a second. The console's lines wait in a buffer and go out a byte at a time between USB events, because a line printed in one go took about 15 ms at 115,200 baud, longer than the 12 ms the rings hold, and the uplink lost 4 ms each second.

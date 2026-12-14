@@ -51,6 +51,20 @@ const PHYIF_16_BIT: u32 = 1 << 3;
 const USBTRDTIM_MASK: u32 = 0xf << 10;
 /// `GUSB2PHYCFG`: the turnaround time for a 16-bit UTMI.
 const USBTRDTIM_16_BIT: u32 = 5 << 10;
+/// `GUCTL1`.
+const GUCTL1: usize = 0xc11c;
+/// `GUCTL1`: run the USB 3 clock domain from the USB 2 PHY's clock, as
+/// with no USB 3 PHY clock it has none (Linux's
+/// `DWC3_GUCTL1_DEV_FORCE_20_CLK_FOR_30_CLK`).
+const GUCTL1_FORCE_20_CLK_FOR_30_CLK: u32 = 1 << 26;
+/// `GUSB3PIPECTL(0)`.
+const GUSB3PIPECTL: usize = 0xc2c0;
+/// `GUSB3PIPECTL`: let the USB 3 PHY suspend.
+const GUSB3PIPECTL_SUSPHY: u32 = 1 << 17;
+/// The USB2 PHY's GRF, `CON2` of the OTG port.
+const USB2PHY_GRF_CON2: usize = 0xfdca_0008;
+/// The boot ROM's value for it in MaskROM mode, bits 15:14.
+const USB2PHY_CON2_BOOT_ROM: u16 = 0xc000;
 /// `PIPE_GRF_USB3OTG0_CON1`: the OTG controller's USB 3 port.
 const PIPE_GRF_USB3OTG0_CON1: usize = 0xfdc5_0104;
 /// That register's low half: the USB 3 port off, USB 2 alone (Linux's
@@ -74,13 +88,23 @@ impl Registers for Dwc3 {
 }
 
 /// Sets the controller up for its PHY as the boot ROM does in MaskROM
-/// mode: a USB 2 port alone, on a 16-bit UTMI (Linux's `utmi_wide`). The
-/// core comes out of reset set for 8 bits, and booted from an SD card,
-/// with the boot ROM's USB never started, the PC then sees a device
-/// attach that answers nothing. Call it after [`stop_boot_rom_device`],
-/// before the driver starts; ferrix keeps the interface it finds.
+/// mode: on a 16-bit UTMI (Linux's `utmi_wide`), its USB 3 clock domain
+/// on the USB 2 PHY's clock, the USB 3 PHY free to suspend, and the
+/// boot ROM's `CON2` in the PHY's GRF. Booted from an SD card the boot
+/// ROM never starts its USB, the core is as reset left it, and the PC
+/// sees a device attach that answers nothing. Call it after
+/// [`stop_boot_rom_device`], before the driver starts; ferrix keeps these.
 pub fn set_up_phy() {
     mmio::write_masked(PIPE_GRF_USB3OTG0_CON1, 0xffff, USB3_PORT_OFF);
+    mmio::write_masked(
+        USB2PHY_GRF_CON2,
+        USB2PHY_CON2_BOOT_ROM,
+        USB2PHY_CON2_BOOT_ROM,
+    );
+    let guctl1 = mmio::read(BASE + GUCTL1);
+    mmio::write(BASE + GUCTL1, guctl1 | GUCTL1_FORCE_20_CLK_FOR_30_CLK);
+    let pipe = mmio::read(BASE + GUSB3PIPECTL);
+    mmio::write(BASE + GUSB3PIPECTL, pipe | GUSB3PIPECTL_SUSPHY);
     let phy = mmio::read(BASE + GUSB2PHYCFG);
     mmio::write(
         BASE + GUSB2PHYCFG,

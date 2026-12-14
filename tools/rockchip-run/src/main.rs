@@ -6,6 +6,8 @@
 //! rockchip-run <elf> [--port PORT] [--until TEXT[|TEXT...]] [--timeout SECONDS]
 //!                    [--ddr BLOB] [--linux DIR [--bl31 ELF]] [--no-loader]
 //!                    [--input FILE --input-after TEXT]
+//! rockchip-run <elf> --slot [--until ...] [--timeout ...]
+//! rockchip-run <dram-loader> --sd-boot [--ddr BLOB]
 //! rockchip-run <elf> --sd-image FILE [--ddr BLOB]
 //! rockchip-run --version
 //! ```
@@ -48,6 +50,14 @@
 //! goes behind the stub that installs it, so the card boots the resident
 //! loader.
 //!
+//! With `--slot`, the runner sends the program through the loader as a slot
+//! image (`ab-boot`) to the SD card's spare slot, then has the loader boot
+//! it, on trial until it confirms itself (`rockchip_hal::slots`). With
+//! `--sd-boot`, it writes the card's boot area (the DDR blob and the given
+//! loader, as `--sd-image` lays them out) through `dram-sd-boot`, built
+//! beside it: an update of the card's loader without a card reader. Both
+//! need the loader on USB.
+//!
 //! The console port comes from `--port`, else `ROCKCHIP_PORT`, else the only
 //! USB serial port present. Without `--until` the console runs until Ctrl-C;
 //! with it, the runner exits 0 on the first line containing one of the texts
@@ -58,6 +68,7 @@ mod linux;
 mod loader;
 mod maskrom;
 mod sdimage;
+mod slots;
 
 use object::{Object, ObjectSegment};
 use std::{
@@ -111,6 +122,8 @@ struct Args {
     input: Option<Input>,
     no_loader: bool,
     sd_image: Option<String>,
+    slot: bool,
+    sd_boot: bool,
 }
 
 /// Lines to type into the console, once a line contains `after`.
@@ -132,6 +145,8 @@ fn parse_args() -> Result<Args> {
     let mut input_after = None;
     let mut no_loader = false;
     let mut sd_image = None;
+    let mut slot = false;
+    let mut sd_boot = false;
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
@@ -143,6 +158,8 @@ fn parse_args() -> Result<Args> {
             "--no-loader" => no_loader = true,
             "--ddr" => ddr = Some(value("--ddr")?),
             "--sd-image" => sd_image = Some(value("--sd-image")?),
+            "--slot" => slot = true,
+            "--sd-boot" => sd_boot = true,
             "--linux" => linux = Some(value("--linux")?),
             "--bl31" => bl31 = Some(value("--bl31")?),
             "--input" => input = Some(value("--input")?),
@@ -180,6 +197,8 @@ fn parse_args() -> Result<Args> {
         },
         no_loader,
         sd_image,
+        slot,
+        sd_boot,
     })
 }
 
@@ -502,6 +521,14 @@ fn install_loader(elf: &str, ddr: Option<String>) -> Result<Option<String>> {
 
 /// Writes a card image for `--sd-image` to `out`.
 fn write_sd_image(elf: &str, ddr: Option<String>, out: &str) -> Result<()> {
+    let card = sd_card_image(elf, ddr)?;
+    std::fs::write(out, &card).map_err(|e| format!("{out}: {e}"))?;
+    eprintln!("rockchip-run: {out}: {} bytes, {elf}", card.len());
+    Ok(())
+}
+
+/// A card image that boots `elf`: zeros up to block 64, then the idblock.
+fn sd_card_image(elf: &str, ddr: Option<String>) -> Result<Vec<u8>> {
     // The loader runs at the top of DRAM; the boot ROM loads only to its
     // start, so the card holds it behind the stub that moves it there.
     let image = if Path::new(elf).file_name() == Some("dram-loader".as_ref()) {
@@ -519,13 +546,79 @@ fn write_sd_image(elf: &str, ddr: Option<String>, out: &str) -> Result<()> {
         .or_else(|| env::var("ROCKCHIP_DDR_BLOB").ok())
         .unwrap_or_else(|| DEFAULT_DDR_BLOB.into());
     let blob = std::fs::read(&path).map_err(|e| format!("DDR blob {path}: {e}"))?;
-    let card = sdimage::build(&blob, &image)?;
-    std::fs::write(out, &card).map_err(|e| format!("{out}: {e}"))?;
-    eprintln!(
-        "rockchip-run: {out}: {} bytes, {elf} with {path}",
-        card.len()
-    );
-    Ok(())
+    sdimage::build(&blob, &image)
+}
+
+/// What goes through the loader, and how it starts.
+enum Plan {
+    /// A program, run at its address.
+    Run { at: u64, image: Vec<u8> },
+    /// A slot image, stored to the card's spare slot and booted.
+    Slot(Vec<u8>),
+    /// `dram-sd-boot` and the idblock it writes to the card.
+    SdBoot { program: Vec<u8>, file: Vec<u8> },
+}
+
+/// The slot image of a program linked for DRAM.
+fn slot_image(elf: &str) -> Result<Vec<u8>> {
+    let (place, image, _) = load_elf(elf)?;
+    if place != Place::Dram {
+        return Err(format!(
+            "{elf}: a slot needs a program linked with link-dram.x"
+        ));
+    }
+    #[expect(clippy::cast_possible_truncation, reason = "DRAM_LOAD is 0")]
+    ab_boot::slot::build(&slots::LAYOUT, DRAM_LOAD as u32, &image, &[])
+        .map_err(|e| format!("{elf}: not a slot: {e:?}"))
+}
+
+/// `dram-sd-boot` beside `loader_elf`, and the idblock of a card that boots
+/// `loader_elf`, as a file: a 32-bit length, then the bytes.
+fn sd_boot_plan(loader_elf: &str, ddr: Option<String>) -> Result<Plan> {
+    let card = sd_card_image(loader_elf, ddr)?;
+    let idblock = &card[slots::IDBLOCK_START * 512..];
+    let mut file = u32::try_from(idblock.len())
+        .map_err(|_| "the idblock is too large")?
+        .to_le_bytes()
+        .to_vec();
+    file.extend_from_slice(idblock);
+    let helper = Path::new(loader_elf).with_file_name("dram-sd-boot");
+    let (place, program, _) = load_elf(&helper.to_string_lossy())?;
+    if place != Place::Dram {
+        return Err(format!("{}: not linked for DRAM", helper.display()));
+    }
+    Ok(Plan::SdBoot { program, file })
+}
+
+/// Sends `plan` through the loader on `loader_port` and starts it; says
+/// what it sent.
+fn send(loader_port: &str, plan: Plan) -> Result<String> {
+    let mut loader = loader::Loader::open(loader_port)?;
+    let staging = slots::STAGING;
+    Ok(match plan {
+        Plan::Run { at, image } => {
+            loader.write(at, &image)?;
+            loader.run(at)?;
+            format!("{} bytes; it runs at {at:#x}", image.len())
+        }
+        Plan::Slot(slot) => {
+            loader.write(staging, &slot)?;
+            let len = u32::try_from(slot.len()).map_err(|_| "the slot is too large")?;
+            let index = loader.store(staging, len)?;
+            loader.boot()?;
+            format!(
+                "a {}-byte slot image; slot {} boots on trial",
+                slot.len(),
+                if index == 0 { "A" } else { "B" }
+            )
+        }
+        Plan::SdBoot { program, file } => {
+            loader.write(staging, &file)?;
+            loader.write(DRAM_LOAD, &program)?;
+            loader.run(DRAM_LOAD)?;
+            format!("dram-sd-boot and a {}-byte idblock", file.len() - 4)
+        }
+    })
 }
 
 fn run() -> Result<bool> {
@@ -538,6 +631,19 @@ fn run() -> Result<bool> {
     if let Some(dir) = &args.linux {
         append_linux(&mut image, place, mem_size, dir, args.bl31.as_deref())?;
     }
+    let plan = if args.slot {
+        Plan::Slot(slot_image(&args.elf)?)
+    } else if args.sd_boot {
+        sd_boot_plan(&args.elf, args.ddr.clone())?
+    } else {
+        Plan::Run {
+            at: match place {
+                Place::Sram => SRAM_LOAD,
+                Place::Dram => DRAM_LOAD,
+            },
+            image: image.clone(),
+        }
+    };
     let name = pick_port(args.port)?;
     // Open the console first, so nothing the program prints is lost.
     let mut port = serialport::new(&name, BAUD)
@@ -554,24 +660,19 @@ fn run() -> Result<bool> {
     } else {
         install_loader(&args.elf, args.ddr.clone())?
     };
+    if via_loader.is_none() && !matches!(plan, Plan::Run { .. }) {
+        return Err("--slot and --sd-boot need the loader on USB".into());
+    }
     if let Some(loader_port) = via_loader {
-        let at = match place {
-            Place::Sram => SRAM_LOAD,
-            Place::Dram => DRAM_LOAD,
-        };
         port.clear(serialport::ClearBuffer::Input)
             .map_err(|e| e.to_string())?;
         let start = Instant::now();
         let (until, timeout) = (args.until, args.timeout);
         let input = args.input;
         let reader = std::thread::spawn(move || console(&mut *port, start, &until, timeout, input));
-        let mut loader = loader::Loader::open(&loader_port)?;
-        loader.write(at, &image)?;
-        loader.run(at)?;
+        let sent = send(&loader_port, plan)?;
         eprintln!(
-            "rockchip-run: sent {} bytes through the loader on {loader_port} in {:.2} s; it \
-             runs at {at:#x}",
-            image.len(),
+            "rockchip-run: sent {sent} through the loader on {loader_port} in {:.2} s",
             start.elapsed().as_secs_f64(),
         );
         return reader

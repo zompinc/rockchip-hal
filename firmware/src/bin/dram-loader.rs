@@ -12,7 +12,9 @@
 //! ([`rockchip_hal::slots`]): at power-up, and when a program it booted
 //! from a slot ends, it gives the PC [`PC_WAIT_US`] to send a command, then
 //! boots the slot the card's boot log names. `STORE` writes a new slot from
-//! the PC, and `BOOT` boots one at once.
+//! the PC, and `BOOT` boots one at once. A program booted from a slot runs
+//! under the watchdog ([`rockchip_hal::wdt`]), which it must feed; the
+//! loader stops it whenever it starts.
 
 #![no_std]
 #![no_main]
@@ -36,6 +38,7 @@ use rockchip_hal::{
         dwc3_device::{Controller, Parts, layout::AREA_BYTES},
         serial::{DATA_IN, DATA_OUT, SerialPort},
     },
+    wdt,
 };
 
 rockchip_hal::entry!(main);
@@ -61,6 +64,8 @@ const CLOSE_PATIENCE_US: u64 = 500_000;
 const PC_WAIT_US: u64 = 3_000_000;
 /// How many boots a newly stored slot gets to confirm itself.
 const TRIES: u8 = 3;
+/// The watchdog's timeout for a program booted from a slot, at least.
+const SLOT_WATCHDOG_S: u32 = 10;
 
 /// What the bytes from the host are building.
 enum Rx {
@@ -234,6 +239,8 @@ fn main() -> ! {
         timer::current_el()
     )
     .ok();
+    // A program booted from a slot left it running.
+    wdt::stop();
     // Before `install`: whether this is a power-up or a program's end.
     let returned = loader::installed();
     let from_slot = loader::slot_boot();
@@ -404,7 +411,12 @@ fn store(header: &Header, uart: &mut Uart2) -> [u8; 16] {
 /// not load; with neither, starts the loader again to wait for the PC.
 fn boot_slot(uart: &mut Uart2) -> ! {
     if let Some((slot, entry, written)) = load_slot(uart) {
-        writeln!(uart, "loader: booting slot {slot} at {entry:#x}").ok();
+        let ms = wdt::start(SLOT_WATCHDOG_S);
+        writeln!(
+            uart,
+            "loader: booting slot {slot} at {entry:#x}, watchdog {ms} ms"
+        )
+        .ok();
         uart.flush();
         loader::set_slot_boot(true);
         run(entry, &written, ab_boot::handoff(slot));

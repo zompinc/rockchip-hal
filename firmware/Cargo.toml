@@ -47,7 +47,7 @@ bluetooth = [
 wpa = ["rockchip-hal/wpa"]
 # Programs that use the USB ports: the OTG port as a device, the host port
 # as a host.
-usb = ["rockchip-hal/usb-device", "rockchip-hal/usb-host"]
+usb = ["rockchip-hal/usb-device", "rockchip-hal/usb-host", "rockchip-hal/slots"]
 
 [[bin]]
 name = "dram-aic-boot"

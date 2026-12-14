@@ -33,6 +33,8 @@ pub mod rt;
 pub mod sd;
 pub mod sdio;
 pub mod sdmmc;
+#[cfg(feature = "slots")]
+pub mod slots;
 pub mod timer;
 pub mod typec;
 pub mod uac;

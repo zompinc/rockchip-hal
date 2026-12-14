@@ -72,7 +72,7 @@ pub fn source() -> Result<u8, Error> {
     Ok(id)
 }
 
-/// Leaves the CC pins open for [`DETACH_US`], then puts the 1.5 A pull-ups
+/// Leaves the CC pins open for 1 s, then puts the 1.5 A pull-ups
 /// back: a device takes it as an unplug and a new attach, and chooses its
 /// role again. For a device that came up as the host or stalled anyway.
 ///

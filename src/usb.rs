@@ -1,5 +1,5 @@
-//! The OTG port's USB controller in device mode, through ferrix's DWC3
-//! driver ([`ferrix_dwc3`]): this module is the RK3566's side of it.
+//! The OTG port's USB controller in device mode, through usb-drivers' DWC3
+//! driver ([`dwc3_device`]): this module is the RK3566's side of it.
 //!
 //! The port's controller is a Synopsys DWC3 (`DWC_usb3` 3.00a) at
 //! `0xfcc00000`, high speed only, behind an INNO USB2 PHY. The driver is
@@ -17,8 +17,8 @@
 
 #[cfg(target_arch = "aarch64")]
 use core::arch::asm;
-pub use ferrix_dwc3;
-use ferrix_dwc3::{Clock, Dma, Registers};
+pub use dwc3_device;
+use dwc3_device::{Clock, Dma, Registers};
 
 use crate::{mmio, mmu, timer};
 
@@ -93,7 +93,7 @@ impl Registers for Dwc3 {
 /// boot ROM's `CON2` in the PHY's GRF. Booted from an SD card the boot
 /// ROM never starts its USB, the core is as reset left it, and the PC
 /// sees a device attach that answers nothing. Call it after
-/// [`stop_boot_rom_device`], before the driver starts; ferrix keeps these.
+/// [`stop_boot_rom_device`], before the driver starts; the driver keeps these.
 pub fn set_up_phy() {
     mmio::write_masked(PIPE_GRF_USB3OTG0_CON1, 0xffff, USB3_PORT_OFF);
     mmio::write_masked(
@@ -172,7 +172,7 @@ pub struct DmaArea {
 
 impl DmaArea {
     /// The area, which must be page-aligned, in DRAM, at least
-    /// [`ferrix_dwc3::layout::AREA_BYTES`] long, and used for nothing else.
+    /// [`dwc3_device::layout::AREA_BYTES`] long, and used for nothing else.
     #[must_use]
     pub fn new(area: &'static mut [u8]) -> Self {
         Self { area }

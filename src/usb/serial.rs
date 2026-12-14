@@ -1,4 +1,4 @@
-//! A USB serial port (CDC-ACM), as ferrix's driver carries it: the
+//! A USB serial port (CDC-ACM), as usb-drivers' DWC3 driver carries it: the
 //! board's own identity, `1209:0010` (a pid.codes test ID), with only the
 //! serial port in its configuration.
 //!
@@ -7,7 +7,7 @@
 //! reuses: the descriptors here are the same ACM function without the adb
 //! interface, under this crate's identity.
 
-use ferrix_dwc3::usb_device::{
+use dwc3_device::usb_function::{
     EndpointInfo, Function, Reply, Setup, Speed, Status, TransferKind,
     acm::LineCoding,
     setup::{
@@ -322,7 +322,7 @@ impl SerialPort {
             }
             (SET_CONTROL_LINE_STATE, false, 0) => {
                 self.lines = setup.value & 3;
-                Reply::Ack(ferrix_dwc3::usb_device::Effect::None)
+                Reply::Ack(dwc3_device::usb_function::Effect::None)
             }
             _ => Reply::Stall,
         }
@@ -348,7 +348,7 @@ impl Function for SerialPort {
                 let reply = self.standard.answer(setup, &descriptors(&strings));
                 if matches!(
                     reply,
-                    Reply::Ack(ferrix_dwc3::usb_device::Effect::Configure(0))
+                    Reply::Ack(dwc3_device::usb_function::Effect::Configure(0))
                 ) {
                     self.lines = 0;
                 }

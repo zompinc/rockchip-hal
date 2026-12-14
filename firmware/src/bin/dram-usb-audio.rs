@@ -28,7 +28,7 @@ use rockchip_hal::{
             FEEDBACK_IN, Headset, MICROPHONE_IN, NOMINAL_FEEDBACK, SAMPLE_BYTES,
             SAMPLES_PER_PACKET, SPEAKER_OUT, feedback,
         },
-        ferrix_dwc3::{Controller, Parts, layout::AREA_BYTES},
+        dwc3_device::{Controller, Parts, layout::AREA_BYTES},
     },
 };
 

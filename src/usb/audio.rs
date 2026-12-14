@@ -1,4 +1,4 @@
-//! A USB Audio Class 2.0 headset, as ferrix's driver carries it: what a
+//! A USB Audio Class 2.0 headset, as usb-drivers' DWC3 driver carries it: what a
 //! phone sees when it is plugged into the call recorder. One mono 48 kHz
 //! 16-bit stream each way: the phone's downlink to the device (OUT, with a
 //! feedback endpoint, so the phone follows the device's clock), and the
@@ -16,10 +16,10 @@
 //! Interfaces: 0, audio control; 1, the downlink stream; 2, the uplink
 //! stream. Each stream is at alternate setting 0, no endpoints, until the
 //! host opens it with alternate setting 1, and the controller is told with
-//! [`Effect::Interface`]. Chapter 9 is ferrix's [`Standard`], but for
+//! [`Effect::Interface`]. Chapter 9 is usb-function's [`Standard`], but for
 //! `SET_INTERFACE` and `GET_INTERFACE`, which this function answers.
 
-use ferrix_dwc3::usb_device::{
+use dwc3_device::usb_function::{
     Effect, EndpointInfo, Function, Reply, Setup, Speed, Status, TransferKind,
     setup::{
         CONFIGURATION, DEVICE, DEVICE_QUALIFIER, ENDPOINT, GET_INTERFACE, INTERFACE,

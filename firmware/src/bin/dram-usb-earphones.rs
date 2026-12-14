@@ -1,6 +1,6 @@
 //! USB audio earphones on the host port (the ZERO 3W's second USB-C port):
 //! the call recorder's headset, driven as a USB Audio 2.0 host through
-//! ferrix's xHCI driver and [`rockchip_hal::uac`].
+//! usb-drivers' xHCI driver and [`rockchip_hal::uac`].
 //!
 //! The program waits for a device on the port, enumerates it, and reads its
 //! audio streams from the configuration. It sets each stream's clock to
@@ -24,7 +24,7 @@ use rockchip_hal::{
     uart::{Backlog, CONSOLE_BAUD, Uart2},
     usb_host::{
         self, Timer, Uncached, Xhci,
-        ferrix_usb_host::{
+        xhci_host::{
             Parts,
             host::{Data, Endpoint, Error, Host, Place, RootReset, Target},
             usb::{

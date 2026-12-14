@@ -24,7 +24,7 @@
 //!   while the buffer is more than [`STEP`] below or above [`UP_TARGET`].
 //!
 //! The phone's side moves packets in groups of four, 4 ms
-//! (`ferrix_dwc3::layout::ISO_GROUP`), so both levels swing by a group.
+//! (`dwc3_device::layout::ISO_GROUP`), so both levels swing by a group.
 //!
 //! # The microphone
 //!
@@ -49,11 +49,11 @@ use rockchip_hal::{
             FEEDBACK_IN, Headset, MICROPHONE_IN, NOMINAL_FEEDBACK, SAMPLE_BYTES, SPEAKER_OUT,
             feedback,
         },
-        ferrix_dwc3::{Controller as Device, Parts as DeviceParts, layout::AREA_BYTES},
+        dwc3_device::{Controller as Device, Parts as DeviceParts, layout::AREA_BYTES},
     },
     usb_host::{
         self, Timer, Uncached, Xhci,
-        ferrix_usb_host::{
+        xhci_host::{
             Parts,
             host::{Data, Endpoint, Error, Host, Place, RootReset, Target},
             usb::{CONFIGURATION, Configuration, DEVICE, Setup, is_control_packet},

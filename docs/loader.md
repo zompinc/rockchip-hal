@@ -15,3 +15,7 @@ The boot ROM's USB device hangs whenever the board is reset with USB connected (
 - **A full chip reset** (`cru::reset`, a watchdog) clears the remap and goes back to the boot ROM, whose USB device then hangs (`warm-reset` with `WARM_RESET_GLOBAL` set). So a program that hangs, or never calls `loader::exit`, still needs a hibernate: `scripts/cycle-run.sh`.
 - **Programs keep below `0x3F000000`** (`dram::PROGRAM_END`); `dram::check` stops there. Linux uses all of DRAM, so after `--linux` the loader is gone.
 - **The loader must be built** beside the program: `cargo build --release --features usb --bins`. `rockchip-run --no-loader` skips it.
+
+## From an SD card
+
+`rockchip-run target/.../dram-loader --sd-image FILE` writes a card that boots the loader: the boot ROM loads `dram-linux-boot` at the start of DRAM with the loader behind it, and it copies the loader to its own address and starts it, as when `rockchip-run` installs it over MaskROM. Then no boot ROM is needed at all, and no hibernate: every power-up starts the loader. Booted from SD the boot ROM never starts its USB, so the loader opens the DDR firewall to the USB controller and sets the PHY up itself (`dram::open_firewall`, `usb::set_up_phy`). On 2026-12-14 it came up on USB about 0.1 s after the DDR blob, and `dram-usb-earphones` and `dram-call-bridge` ran through it.

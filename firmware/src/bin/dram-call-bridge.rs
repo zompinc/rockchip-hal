@@ -40,7 +40,7 @@
 
 use core::fmt::Write;
 use rockchip_hal::{
-    loader, mmu, timer, typec,
+    loader, mmu, slots, timer, typec,
     uac::{self, Stream},
     uart::{Backlog, CONSOLE_BAUD, Uart2},
     usb::{
@@ -286,6 +286,14 @@ fn main() -> ! {
             }
         };
 
+    // Booted from a slot, it works this far: keep booting it. Before the
+    // phone's side, which must not wait on the card.
+    match slots::confirm() {
+        Ok(Some(slot)) => writeln!(uart, "call-bridge: slot {slot} confirmed").ok(),
+        Ok(None) => None,
+        Err(e) => writeln!(uart, "call-bridge: confirming the slot: {e}").ok(),
+    };
+
     // Then the phone's side.
     if let Err(status) = usb::stop_boot_rom_device() {
         writeln!(
@@ -334,7 +342,9 @@ fn main() -> ! {
     // Samples repeated and skipped.
     let mut slips = [0u32; 2];
     let mut next_report = timer::now_us() + REPORT_US;
-    let end_at = if loader::installed() {
+    // Sent by the PC, a run ends and returns to the loader; booted from a
+    // slot, it runs until power-off.
+    let end_at = if loader::installed() && slots::booted_from().is_none() {
         timer::now_us() + RUN_US
     } else {
         u64::MAX

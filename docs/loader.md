@@ -12,7 +12,7 @@ The boot ROM's USB device hangs whenever the board is reset with USB connected (
 
 ## Limits
 
-- **A full chip reset** (`cru::reset`, a watchdog) clears the remap and goes back to the boot ROM, whose USB device then hangs (`warm-reset` with `WARM_RESET_GLOBAL` set). So a program that hangs, or never calls `loader::exit`, still needs a hibernate: `scripts/cycle-run.sh`.
+- **A full chip reset** (`cru::reset`, a watchdog) clears the remap and goes back to the boot ROM, whose USB device then hangs (`warm-reset` with `WARM_RESET_GLOBAL` set). So through MaskROM, a program that hangs, or never calls `loader::exit`, still needs a hibernate: `scripts/cycle-run.sh`. Booted from an SD card the reset comes back to the loader on the card.
 - **Programs keep below `0x3F000000`** (`dram::PROGRAM_END`); `dram::check` stops there. Linux uses all of DRAM, so after `--linux` the loader is gone.
 - **The loader must be built** beside the program: `cargo build --release --features usb --bins`. `rockchip-run --no-loader` skips it.
 
@@ -27,6 +27,7 @@ The card holds two program slots and a boot log ([`src/slots.rs`](../src/slots.r
 - **At power-up,** and when a program it booted from a slot ends, it waits 3 s for a command from the PC. With none, it boots the slot the log names, or the other if that one does not load (an empty slot, or one whose SHA-256 does not match), with `x0` set to ab-boot's handoff value. With neither, it waits for the PC. Any command from the PC within the 3 s keeps it in loader mode.
 - **`STORE`** writes the slot image the PC put in DRAM (at `slots::STAGING`) to the slot not confirmed, reads it back against its digest, and sets it to boot next on trial, 3 tries. **`BOOT`** boots now, as at power-up.
 - **Confirming.** A program finds its slot with `slots::booted_from` and calls `slots::confirm` once it works; `dram-call-bridge` does when its earphones are streaming, before the phone's side starts. A program that crashes before that returns to the loader, which boots again and uses up a try; after 3 the board goes back to the confirmed slot.
+- **The watchdog.** The loader starts the watchdog ([`src/wdt.rs`](../src/wdt.rs)) with an 11.2 s timeout before it boots a slot, and stops it whenever it starts; a program booted from a slot must `wdt::feed` it. One that hangs resets the chip, and the card's loader boots again, using up a try if the slot is on trial. Without TF-A nothing lets the watchdog reset the chip, so `wdt::start` sets what TF-A's RK3568 port does (`GRF_SOC_CON2` bit 4, `CRU_GLB_RST_CON`). `dram-wdt` checks it: on 2026-12-14 the chip reset 1.5 s after the last feed and the board booted its slot again.
 
 From the PC:
 
@@ -35,4 +36,4 @@ From the PC:
 
 On 2026-12-14 a PC hibernate powered the board off and on with nothing sending it commands; it booted slot B on its own, and the bridge came up as the PC's headset.
 
-Both need the loader on USB: with a slot running, power the board up while `rockchip-run` waits for the port. A hibernate does that hands-off (`docs/bench.md`).
+Both need the loader on USB. With a slot running, `rockchip-run` gets it back through the hand-back interface ([`src/usb/hand_back.rs`](../src/usb/hand_back.rs)): the bridge's headset carries a vendor interface that Windows binds to `WinUSB` by itself (Microsoft OS 2.0 descriptors), and a vendor request to it makes the program stop its device and return to the loader as if the PC had sent it, so the loader waits for the PC. `rockchip-run` sends it whenever the loader is not on USB and the board's device has such an interface; on 2026-12-14 the loader was back in time for the command each time. A program without the interface needs a power-up while `rockchip-run` waits for the port, within the loader's 3 s: replugging the board does it, a hibernate does not (Windows enumerates the board after the slot has booted).

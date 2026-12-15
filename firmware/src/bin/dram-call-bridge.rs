@@ -29,7 +29,9 @@
 //! # The microphone
 //!
 //! Its two channels are averaged, a high-pass filter takes out its DC
-//! offset, and it is raised by 20 dB: the Linux prototype's `asound.conf`.
+//! offset, and it is raised by 12 dB. The Linux prototype's `asound.conf`
+//! raised it by 20 dB, which clipped loud speech, for the phone and the
+//! recording alike.
 //!
 //! # Recording
 //!
@@ -115,8 +117,8 @@ const FEEDBACK_SWING: i64 = 1 << 12;
 const EARPIECE_QUEUED: usize = 24;
 /// The high-pass filter's pole, 0.995 in Q15: a corner near 40 Hz.
 const POLE: i32 = 32_604;
-/// The microphone's gain: +20 dB.
-const GAIN: i32 = 10;
+/// The microphone's gain: +12 dB.
+const GAIN: i32 = 4;
 
 #[repr(C, align(4096))]
 struct Area([u8; AREA_BYTES]);

@@ -73,7 +73,7 @@ The call recorder's earphones (LUDOS USB-C, `3302:3b77`, high speed): a micropho
 
 On 2026-12-14 `dram-usb-earphones` moved 8000 packets a second each way for 20 s: 160031 out with nothing missed, 160024 in with 1 interval missed at the start. Both clocks read back 48000 Hz. The microphone in a quiet room read an RMS of about 73 (-53 dBFS) with a mean of about 63, the DC offset the call recorder's Linux prototype also filters out.
 
-`dram-call-bridge` joins the two sides: the board is a USB headset on the OTG port and drives the earphones on the host port, and moves audio between them for two minutes. The microphone is averaged to mono, high-passed and raised by 20 dB. Feedback steers the downlink, and a repeated or skipped sample catches what feedback does not: Windows follows it only part of the way. Each 10 s it prints both buffers' levels, the feedback, and what was dropped, missed and slipped.
+`dram-call-bridge` joins the two sides: the board is a USB headset on the OTG port and drives the earphones on the host port, and moves audio between them for two minutes. The microphone is averaged to mono, high-passed and raised by 12 dB. Feedback steers the downlink, and a repeated or skipped sample catches what feedback does not: Windows follows it only part of the way. Each 10 s it prints both buffers' levels, the feedback, and what was dropped, missed and slipped.
 
 ```sh
 cargo run --release --features usb --bin dram-call-bridge -- --until "call-bridge: done|call-bridge: failed" --timeout 180

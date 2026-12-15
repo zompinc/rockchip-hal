@@ -37,8 +37,9 @@ use super::{
 
 /// `bcdDevice`: not the console's 0x0100, under the same test IDs, so a
 /// host that cached the console's descriptors by ID and release reads
-/// these afresh; and 2.01 since the hand-back interface.
-const RELEASE: u16 = 0x0201;
+/// these afresh; 2.01 since the hand-back interface, 2.02 since the
+/// device class moved to the interfaces.
+const RELEASE: u16 = 0x0202;
 /// String 1.
 pub const MANUFACTURER_STRING: &str = "Zomp";
 /// String 2.
@@ -142,16 +143,17 @@ const fn high(value: u16) -> u8 {
     value.to_le_bytes()[1]
 }
 
-/// The device descriptor: a composite device whose function is described
-/// by an interface association.
+/// The device descriptor. The class is in the interfaces, not here: the
+/// code for interface associations (0xEF, 2, 1) is also a webcam's, and
+/// Android offered the phone's camera apps for the headset.
 const DEVICE_DESCRIPTOR: [u8; 18] = [
     18,
     DEVICE,
     0x01,
     0x02, // bcdUSB 2.01: there is a BOS descriptor
-    0xEF,
-    0x02,
-    0x01, // interface association
+    0x00,
+    0x00,
+    0x00, // the class is the interfaces'
     CONTROL_PACKET,
     low(VENDOR),
     high(VENDOR),
@@ -171,9 +173,9 @@ const QUALIFIER: [u8; 10] = [
     DEVICE_QUALIFIER,
     0x00,
     0x02,
-    0xEF,
-    0x02,
-    0x01,
+    0x00,
+    0x00,
+    0x00,
     CONTROL_PACKET,
     1,
     0,

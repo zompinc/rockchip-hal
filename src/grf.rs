@@ -156,3 +156,15 @@ pub fn i2c3_m1() {
     mmio::write_masked(GRF_IOFUNC_SEL1, 1, 1);
     mmio::write_masked(GRF_GPIO3B_IOMUX_H, 0x0770, 0x0440);
 }
+
+/// `GRF_SOC_CON2`: bit 4 lets the watchdog's timeout reset the chip. Upstream
+/// TF-A's RK3568 port sets it (`rockchip_system_reset_init`); without it
+/// the timeout resets nothing (measured, 2026-12-14). A reset of the chip
+/// clears it.
+const GRF_SOC_CON2: usize = GRF_BASE + 0x508;
+const WDT_RESET_ENABLE: u16 = 1 << 4;
+
+/// Lets the watchdog reset the chip.
+pub fn wdt_reset_enable() {
+    mmio::write_masked(GRF_SOC_CON2, WDT_RESET_ENABLE, WDT_RESET_ENABLE);
+}

@@ -5,10 +5,11 @@
 //!
 //! Once enabled, the controller cannot be disabled; [`stop`] resets it
 //! through the CRU instead. Its counter runs from the 24 MHz oscillator
-//! (`tclk_wdt_ns`). Registers from Linux's `dw_wdt.c`; clocks and resets
+//! (`tclk_wdt_ns`). For its timeout to reset the chip, [`start`] also sets
+//! what TF-A's RK3568 port sets at boot. Registers from Linux's `dw_wdt.c`; clocks and resets
 //! from `clk-rk3568.c` and `rk3568-cru.h`.
 
-use crate::{cru, mmio};
+use crate::{cru, grf, mmio};
 
 const BASE: usize = 0xfe60_0000;
 /// Control: bit 0 enables it; bit 1 clear resets the chip at the first
@@ -45,6 +46,10 @@ const fn millis(top: u32) -> u64 {
 #[must_use = "the timeout says how often to feed it"]
 pub fn start(seconds: u32) -> u64 {
     cru::wdt_clocks_on();
+    // Neither is set without TF-A, and without them the timeout resets
+    // nothing.
+    cru::wdt_reset_routing();
+    grf::wdt_reset_enable();
     let top = top_for(seconds);
     mmio::write(TORR, top << 4 | top);
     mmio::write(CRR, KICK);

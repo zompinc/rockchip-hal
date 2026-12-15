@@ -180,6 +180,17 @@ const WDT_GATES: u16 = 1 << 13 | 1 << 14;
 const SOFTRST_CON26: usize = BASE + 0x400 + 26 * 4;
 const WDT_RESETS: u16 = 1 << 5 | 1 << 6;
 
+/// `CRU_GLB_RST_CON`: bits 0 and 1 make the temperature sensor's and the
+/// watchdog's resets the first global reset, and bit 8 is set with them in
+/// upstream TF-A's RK3568 port (`0x01030103`), as here.
+const GLB_RST_CON: usize = BASE + 0xDC;
+const GLB_RST_TF_A: u16 = 0x0103;
+
+/// Routes the watchdog's reset to the first global reset, as TF-A does.
+pub fn wdt_reset_routing() {
+    mmio::write_masked(GLB_RST_CON, GLB_RST_TF_A, GLB_RST_TF_A);
+}
+
 /// Turns on the watchdog's clocks.
 pub fn wdt_clocks_on() {
     mmio::write_masked(CLKGATE_CON26, WDT_GATES, 0);

@@ -27,7 +27,9 @@ pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], opti
 aes = { version = "0.8", optional = true }
 # The `slots` feature: A/B program slots on the SD card, a boot log and
 # trial boots (`slots`).
-ab-boot = { git = "https://github.com/zompinc/ab-boot", rev = "86b9c692659f0cb04ac9492fdeee526d8bdd0b47", optional = true }
+ab-boot = { git = "https://github.com/zompinc/ab-boot", rev = "0e26c11cb0ee1cd5ee8cffbe248f75fc09cb0d06", optional = true }
+# The loader's USB protocol (`loader`, `dram-loader`), shared with the other HALs.
+ab-boot-loader = { git = "https://github.com/zompinc/ab-boot", rev = "0e26c11cb0ee1cd5ee8cffbe248f75fc09cb0d06", optional = true }
 # The `usb-device` feature: the DWC3 device-mode driver from Zomp's
 # usb-drivers (MIT, taken from ferrix; not on crates.io, so a pinned
 # commit), which `usb` gives the RK3566's registers, memory and timer.
@@ -53,7 +55,7 @@ critical-section = ["dep:critical-section"]
 # WPA2-Personal's four-way handshake, access point side (`wpa`).
 wpa = ["dep:sha1", "dep:hmac", "dep:pbkdf2", "dep:aes"]
 # Program slots on the SD card through ab-boot (`slots`).
-slots = ["dep:ab-boot"]
+slots = ["dep:ab-boot", "dep:ab-boot-loader"]
 # The OTG port in device mode (`usb`), through usb-drivers' DWC3 driver.
 usb-device = ["dep:dwc3-device"]
 # The host port (`usb::host`), through usb-drivers' xHCI driver.

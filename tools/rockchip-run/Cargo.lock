@@ -5,10 +5,18 @@ version = 4
 [[package]]
 name = "ab-boot"
 version = "0.1.0"
-source = "git+https://github.com/zompinc/ab-boot?rev=86b9c692659f0cb04ac9492fdeee526d8bdd0b47#86b9c692659f0cb04ac9492fdeee526d8bdd0b47"
+source = "git+https://github.com/zompinc/ab-boot?rev=0e26c11cb0ee1cd5ee8cffbe248f75fc09cb0d06#0e26c11cb0ee1cd5ee8cffbe248f75fc09cb0d06"
 dependencies = [
  "embedded-storage",
  "sha2 0.11.3",
+]
+
+[[package]]
+name = "ab-boot-loader"
+version = "0.1.0"
+source = "git+https://github.com/zompinc/ab-boot?rev=0e26c11cb0ee1cd5ee8cffbe248f75fc09cb0d06#0e26c11cb0ee1cd5ee8cffbe248f75fc09cb0d06"
+dependencies = [
+ "ab-boot",
 ]
 
 [[package]]
@@ -616,6 +624,7 @@ name = "rockchip-run"
 version = "0.0.0"
 dependencies = [
  "ab-boot",
+ "ab-boot-loader",
  "flate2",
  "nerdbank-gitversioning",
  "nusb",

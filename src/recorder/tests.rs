@@ -88,12 +88,15 @@ fn frame(i: usize) -> (i16, i16) {
 /// Records `frames`, polling every `per_poll` frames, then stops and polls
 /// to the end: the file's name and length.
 fn record(card: &mut Card, rec: &mut Recorder, frames: usize, per_poll: usize) -> ([u8; 11], u32) {
-    rec.start(card).unwrap();
+    assert!(rec.start());
     for i in 0..frames {
         let (l, r) = frame(i);
         rec.push(l, r);
         if i % per_poll == 0 {
-            assert_eq!(rec.poll(card).unwrap(), Event::None);
+            assert!(matches!(
+                rec.poll(card).unwrap(),
+                Event::None | Event::Started { .. }
+            ));
         }
     }
     rec.stop();
@@ -148,12 +151,12 @@ fn a_call_is_saved_as_a_wav_a_pc_reads() {
 fn calls_follow_each_other() {
     let mut card = card();
     let mut rec = recorder(&mut card, 256);
-    record(&mut card, &mut rec, 10_000, 10);
-    record(&mut card, &mut rec, 20_000, 10);
+    record(&mut card, &mut rec, 50_000, 10);
+    record(&mut card, &mut rec, 60_000, 10);
     assert_eq!(names(&mut card.memory), ["CALL0001.WAV", "CALL0002.WAV"]);
     assert_eq!(
         frames(&contents(&mut card.memory, "CALL0002.WAV")).len(),
-        20_000
+        60_000
     );
 }
 
@@ -161,7 +164,7 @@ fn calls_follow_each_other() {
 fn a_call_cut_off_keeps_what_was_committed() {
     let mut card = card();
     let mut rec = recorder(&mut card, 1024);
-    rec.start(&mut card).unwrap();
+    assert!(rec.start());
     // 12 s, never stopped: as if the power went.
     for i in 0..12 * 48_000 {
         let (l, r) = frame(i);
@@ -181,7 +184,7 @@ fn a_call_cut_off_keeps_what_was_committed() {
 fn a_full_buffer_drops_and_counts() {
     let mut card = card();
     let mut rec = recorder(&mut card, 32);
-    rec.start(&mut card).unwrap();
+    assert!(rec.start());
     for i in 0..10_000 {
         let (l, r) = frame(i);
         rec.push(l, r);
@@ -189,7 +192,7 @@ fn a_full_buffer_drops_and_counts() {
     // 32 KiB holds 8181 frames after the header.
     assert_eq!(rec.dropped(), 10_000 - (32 * 1024 - 44) / 4);
     rec.stop();
-    while rec.poll(&mut card).unwrap() == Event::None {}
+    while !matches!(rec.poll(&mut card).unwrap(), Event::Saved { .. }) {}
     assert!(!rec.busy());
 }
 
@@ -201,4 +204,24 @@ fn nothing_is_kept_when_not_recording() {
     assert_eq!(rec.buffered(), 0);
     assert_eq!(rec.poll(&mut card).unwrap(), Event::None);
     assert_eq!(card.polls, 0);
+}
+
+#[test]
+fn a_microphone_opened_for_a_moment_leaves_nothing() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 1024);
+    assert!(rec.start());
+    for i in 0..47_000 {
+        let (l, r) = frame(i);
+        rec.push(l, r);
+        assert_eq!(rec.poll(&mut card).unwrap(), Event::None);
+    }
+    rec.stop();
+    assert_eq!(rec.poll(&mut card).unwrap(), Event::Discarded);
+    assert!(!rec.busy());
+    assert_eq!(card.polls, 0, "nothing written");
+    // The next call is still the first file.
+    let (name, _) = record(&mut card, &mut rec, 49_000, 10);
+    assert_eq!(&name, b"CALL0001WAV");
+    assert_eq!(names(&mut card.memory), ["CALL0001.WAV"]);
 }

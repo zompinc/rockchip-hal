@@ -451,19 +451,12 @@ fn main() -> ! {
         }
         // A call is on while the phone listens to the microphone: record
         // it, once the last call's file is complete.
-        if let Some((card, rec)) = recording.as_mut()
+        if let Some((_, rec)) = recording.as_mut()
             && headset.microphone_open()
             && !rec.busy()
+            && rec.start()
         {
             ear_q.clear();
-            match rec.start(card) {
-                Ok(name) => writeln!(console, "call-bridge: recording {}", Name(name)).ok(),
-                Err(e) => {
-                    writeln!(console, "call-bridge: not recording: {e}").ok();
-                    recording = None;
-                    None
-                }
-            };
         }
         while let Ok(Some(length)) = phone.iso_read(SPEAKER_OUT, &mut packet) {
             heard += 1;
@@ -564,6 +557,16 @@ fn main() -> ! {
         if let Some((card, rec)) = recording.as_mut() {
             match rec.poll(card) {
                 Ok(Event::None) => {}
+                Ok(Event::Started { name }) => {
+                    writeln!(console, "call-bridge: recording {}", Name(name)).ok();
+                }
+                Ok(Event::Discarded) => {
+                    writeln!(
+                        console,
+                        "call-bridge: microphone open under a second: not kept"
+                    )
+                    .ok();
+                }
                 Ok(Event::Saved { name, bytes }) => {
                     writeln!(console, "call-bridge: saved {}, {bytes} bytes", Name(name)).ok();
                 }
@@ -699,7 +702,7 @@ fn finish(recording: &mut Option<(Card<sdmmc::Host>, Recorder)>, console: &mut B
             Ok(Event::Saved { name, bytes }) => {
                 writeln!(console, "call-bridge: saved {}, {bytes} bytes", Name(name)).ok();
             }
-            Ok(Event::None) => {}
+            Ok(_) => {}
             Err(e) => {
                 writeln!(console, "call-bridge: recording failed: {e}").ok();
                 break;

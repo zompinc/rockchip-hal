@@ -12,6 +12,10 @@
 //! write a cluster and to finish programming, which can be hundreds of
 //! milliseconds; when it overflows, samples are dropped and counted.
 //!
+//! A file is made only once a second of audio is buffered: a microphone
+//! opened and closed again at once, as a host does when it probes, leaves
+//! nothing on the card.
+//!
 //! The WAV format is 48 kHz, 16 bits, two channels.
 
 use core::fmt;
@@ -33,6 +37,8 @@ pub const COMMIT_BYTES: u32 = 1 << 20;
 /// The largest cluster this writes a cluster at a time, in blocks: 32 KiB,
 /// what a stream may hold ([`crate::sd::MAX_STREAM_BLOCKS`] is more).
 const MAX_CLUSTER: usize = 64;
+/// What makes a file: a second of audio, after the header.
+const MIN_BYTES: usize = HEADER + RATE as usize * FRAME;
 /// The name's prefix and extension.
 const PREFIX: &[u8; 4] = b"CALL";
 const EXT: &[u8; 3] = b"WAV";
@@ -70,6 +76,13 @@ impl<B: crate::sd::Bus> StreamDisk for crate::sd::Card<B> {
 pub enum Event {
     /// Nothing to say.
     None,
+    /// A second of audio is in: its file is made.
+    Started {
+        /// Its 8.3 name, space padded.
+        name: [u8; 11],
+    },
+    /// Stopped within a second: nothing was kept.
+    Discarded,
     /// A file is complete on the card.
     Saved {
         /// Its 8.3 name, space padded.
@@ -95,7 +108,8 @@ enum Job {
 #[derive(Clone, Copy)]
 struct Recording {
     name: [u8; 11],
-    file: File,
+    /// Made once [`MIN_BYTES`] are buffered.
+    file: Option<File>,
     /// The first block's contents: the header, then samples.
     first: Option<(u64, Block)>,
     /// Bytes on the card, header included.
@@ -201,32 +215,26 @@ impl Recorder {
         self.len
     }
 
-    /// Opens the next file, `CALLnnnn.WAV`: its name. Reads its directory
-    /// block, so call it with nothing else on the card.
-    ///
-    /// # Errors
-    ///
-    /// [`fat32::Error::DirectoryFull`], or the device's error; and while a
-    /// file is still being finished, [`fat32::Error::QueueFull`].
-    pub fn start<D: StreamDisk>(&mut self, disk: &mut D) -> Result<[u8; 11], Error<D::Error>> {
+    /// Starts taking samples for the next file, `CALLnnnn.WAV`, which is
+    /// made once a second of them is in ([`Event::Started`]). Does nothing,
+    /// and says false, while the last file is still being finished.
+    pub fn start(&mut self) -> bool {
         if self.recording.is_some() || self.job.is_some() {
-            return Err(fat32::Error::QueueFull);
+            return false;
         }
-        let name = self.volume.numbered(PREFIX, EXT);
-        let file = self.volume.create(disk, name)?;
         self.head = 0;
         self.len = 0;
         // Sizes come at commit.
         self.put(&header(0));
         self.recording = Some(Recording {
-            name,
-            file,
+            name: [b' '; 11],
+            file: None,
             first: None,
             written: 0,
             committed: 0,
             closing: false,
         });
-        Ok(name)
+        true
     }
 
     /// Adds a frame to the open file: `left`, then `right`.
@@ -312,12 +320,29 @@ impl Recorder {
             self.job = Some(Job::Meta);
             return Ok(Event::None);
         }
+        let Some(mut file) = r.file else {
+            // No file yet: one once there is a second of audio, none if it
+            // stops before. Making it reads the card, idle now.
+            if r.closing && self.len < MIN_BYTES.min(self.capacity()) {
+                self.recording = None;
+                self.len = 0;
+                return Ok(Event::Discarded);
+            }
+            if self.len < MIN_BYTES.min(self.capacity()) {
+                return Ok(Event::None);
+            }
+            r.name = self.volume.numbered(PREFIX, EXT);
+            r.file = Some(self.volume.create(disk, r.name)?);
+            self.recording = Some(r);
+            return Ok(Event::Started { name: r.name });
+        };
         let per_cluster = self.volume.cluster_blocks() as usize;
         let cluster = per_cluster * BLOCK_SIZE;
         let finishing = r.closing && self.len < cluster;
         if self.len >= cluster || (finishing && self.len > 0) {
             let n = self.len.min(cluster);
-            let at = self.volume.allocate(disk, &mut r.file)?;
+            let at = self.volume.allocate(disk, &mut file)?;
+            r.file = Some(file);
             // The last block's tail is free space: zero it, not old audio.
             let end = self.head + n;
             self.ring.as_flattened_mut()[end..end.next_multiple_of(BLOCK_SIZE)].fill(0);
@@ -339,7 +364,8 @@ impl Recorder {
             #[expect(clippy::cast_possible_truncation, reason = "44")]
             let data = r.written.saturating_sub(HEADER as u32);
             first[..HEADER].copy_from_slice(&header(data));
-            self.volume.commit::<D::Error>(&mut r.file, r.written)?;
+            self.volume.commit::<D::Error>(&mut file, r.written)?;
+            r.file = Some(file);
             r.committed = r.written;
             self.meta = first;
             disk.begin_write(block, 1)?;

@@ -670,7 +670,9 @@ fn recorder() -> Result<(Card<sdmmc::Host>, Recorder, u64), CardError> {
     let (start, blocks) = if let Some(found) = found {
         found
     } else {
-        fat32::make_partition(&mut card)?
+        // Any number but zero tells this card from others.
+        let signature = u32::try_from(timer::now_us() & 0xFFFF_FFFF).unwrap_or(1);
+        fat32::make_partition(&mut card, signature)?
     };
     let mut volume = match fat32::Volume::open(&mut card, start, b"CALL") {
         // New, or its formatting cut short: the boot sector goes last.

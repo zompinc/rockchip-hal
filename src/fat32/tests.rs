@@ -119,7 +119,7 @@ impl Seek for Partition<'_> {
 /// 80 MiB, then 320 MiB of 4 KiB clusters.
 pub(crate) fn formatted() -> Memory {
     let mut disk = Memory::new(400);
-    let (start, blocks) = make_partition(&mut disk).unwrap();
+    let (start, blocks) = make_partition(&mut disk, 0xCA11_F11E).unwrap();
     format(
         &mut disk,
         start,
@@ -183,10 +183,16 @@ pub(crate) fn contents(disk: &mut Memory, name: &str) -> Vec<u8> {
 fn the_partition_starts_after_the_slots_and_is_aligned() {
     let mut disk = Memory::new(400);
     assert_eq!(partition(&mut disk), Ok(None));
-    let (start, blocks) = make_partition(&mut disk).unwrap();
+    let (start, blocks) = make_partition(&mut disk, 0xCA11_F11E).unwrap();
     assert_eq!((start, blocks), (PARTITION_START, 320 * 2048));
     assert_eq!(partition(&mut disk), Ok(Some((start, blocks))));
-    assert_eq!(make_partition(&mut Memory::new(100)), Err(Error::TooSmall));
+    let mut mbr = [[0; BLOCK_SIZE]];
+    Disk::read(&mut disk, 0, &mut mbr).unwrap();
+    assert_eq!(mbr[0][440..444], 0xCA11_F11E_u32.to_le_bytes());
+    assert_eq!(
+        make_partition(&mut Memory::new(100), 1),
+        Err(Error::TooSmall)
+    );
 }
 
 #[test]

@@ -174,12 +174,17 @@ pub fn partition<D: Disk>(disk: &mut D) -> Result<Option<(u64, u64)>, D::Error> 
 /// Writes an MBR with one FAT32 partition, from [`PARTITION_START`] to the
 /// end of the card (to a whole 4 MiB), and clears a GPT header behind it.
 /// What was in the partition table is gone; the boot area is untouched.
+/// `signature` is the disk's ID in the MBR, which Windows tells disks
+/// apart by: not zero.
 ///
 /// # Errors
 ///
 /// [`Error::TooSmall`] for a device with less than 64 MiB after the boot
 /// area, or the device's error.
-pub fn make_partition<D: Disk>(disk: &mut D) -> Result<(u64, u64), Error<D::Error>> {
+pub fn make_partition<D: Disk>(
+    disk: &mut D,
+    signature: u32,
+) -> Result<(u64, u64), Error<D::Error>> {
     let end = (disk.blocks().min(u64::from(u32::MAX)) / ALIGN) * ALIGN;
     if end < PARTITION_START + 16 * ALIGN {
         return Err(Error::TooSmall);
@@ -194,6 +199,7 @@ pub fn make_partition<D: Disk>(disk: &mut D) -> Result<(u64, u64), Error<D::Erro
     mbr[entry + 5..entry + 8].copy_from_slice(&[0xFE, 0xFF, 0xFF]);
     put32(mbr, entry + 8, lba(PARTITION_START));
     put32(mbr, entry + 12, lba(size));
+    put32(mbr, 440, signature.max(1));
     mbr[510] = 0x55;
     mbr[511] = 0xAA;
     disk.write(0, &blocks)?;

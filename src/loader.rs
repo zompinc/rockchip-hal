@@ -14,7 +14,9 @@
 //!
 //! The protocol ([`Header`], [`reply`]) runs over the loader's USB serial
 //! port; `rockchip-run` is the other end. Each command is a 24-byte header,
-//! then for [`WRITE`] its payload; each gets a 16-byte reply.
+//! then for [`WRITE`] its payload; each gets a 16-byte reply, which a long
+//! [`STORE`] precedes with [`BUSY`] replies. `docs/loader-protocol.md` has
+//! the bytes.
 
 use crate::mmio;
 
@@ -33,13 +35,19 @@ const PMU_SRAM: usize = 0xfdcd_0000;
 /// The trampoline: `ldr x1, target; br x1`, then the target.
 const TRAMPOLINE: [u32; 2] = [0x5800_0041, 0xd61f_0020];
 
-/// The magic that starts every header and reply.
+/// The magic that starts every header and reply: the protocol's, whatever
+/// the chip.
 pub const MAGIC: [u8; 4] = *b"RKL1";
 /// The protocol's version, which [`HELLO`] answers with. Version 2 added
-/// [`STORE`] and [`BOOT`].
-pub const VERSION: u32 = 2;
+/// [`STORE`] and [`BOOT`]; version 3 [`BUSY`] and the board in [`HELLO`]'s
+/// reply.
+pub const VERSION: u32 = 3;
+/// The board, in [`HELLO`]'s reply: the host knows from it where to stage a
+/// slot image and how to lay one out. Four ASCII bytes; `RZ3W` is the Radxa
+/// ZERO 3W.
+pub const BOARD: [u8; 4] = *b"RZ3W";
 
-/// Commands.
+/// Asks for the protocol's version and the board ([`hello`]).
 pub const HELLO: u32 = 1;
 /// Write the payload to `address`.
 pub const WRITE: u32 = 2;
@@ -66,6 +74,12 @@ pub const BAD_CRC: u32 = 4;
 /// [`STORE`] failed: no card, a card error, or not a valid slot image. The
 /// loader's console says which.
 pub const STORE_FAILED: u32 = 5;
+/// Not an answer: the command is still running, and its reply follows. Sent
+/// at least once a second during [`STORE`], with the image's bytes written
+/// so far as the value.
+pub const BUSY: u32 = 6;
+/// How often a long command sends [`BUSY`], at least.
+pub const BUSY_INTERVAL_US: u64 = 1_000_000;
 
 /// The memory programs may be written to and run from: DRAM below the
 /// loader, and the system SRAM above the boot ROM's first page.
@@ -127,14 +141,22 @@ impl Header {
     }
 }
 
-/// A reply: [`MAGIC`], a status and a value (the version for [`HELLO`], the
-/// CRC-32 the loader computed for [`WRITE`]).
+/// A reply: [`MAGIC`], a status and a value (the CRC-32 the loader computed
+/// for [`WRITE`], the slot for [`STORE`]), then 4 zero bytes.
 #[must_use]
 pub fn reply(status: u32, value: u32) -> [u8; 16] {
     let mut b = [0; 16];
     b[0..4].copy_from_slice(&MAGIC);
     b[4..8].copy_from_slice(&status.to_le_bytes());
     b[8..12].copy_from_slice(&value.to_le_bytes());
+    b
+}
+
+/// [`HELLO`]'s reply: [`VERSION`], then [`BOARD`] in the last 4 bytes.
+#[must_use]
+pub fn hello() -> [u8; 16] {
+    let mut b = reply(OK, VERSION);
+    b[12..16].copy_from_slice(&BOARD);
     b
 }
 
@@ -259,6 +281,14 @@ mod tests {
         let mut bad = h.to_bytes();
         bad[0] = b'X';
         assert_eq!(Header::parse(&bad), Err(BAD_MAGIC));
+    }
+
+    #[test]
+    fn hello_names_the_version_and_board() {
+        let b = hello();
+        assert_eq!(&b[0..4], b"RKL1");
+        assert_eq!(b[4..12], [0, 0, 0, 0, 3, 0, 0, 0]);
+        assert_eq!(&b[12..16], b"RZ3W");
     }
 
     #[test]

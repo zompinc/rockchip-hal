@@ -19,16 +19,16 @@
 #![no_std]
 #![no_main]
 
-use core::fmt::Write;
+use core::{cell::Cell, fmt::Write};
 use rockchip_hal::{
     dram,
     loader::{
-        self, BAD_COMMAND, BAD_CRC, BOOT, HELLO, Header, OK, OUT_OF_RANGE, RUN, STORE,
-        STORE_FAILED, VERSION, WRITE,
+        self, BAD_COMMAND, BAD_CRC, BOOT, BUSY, BUSY_INTERVAL_US, HELLO, Header, OK, OUT_OF_RANGE,
+        RUN, STORE, STORE_FAILED, WRITE,
     },
     mmu,
     slots::{
-        self, LAYOUT,
+        self, LAYOUT, Ticking,
         ab_boot::{self, Slot, slot, storage::Blocks},
     },
     timer,
@@ -66,6 +66,9 @@ const PC_WAIT_US: u64 = 3_000_000;
 const TRIES: u8 = 3;
 /// The watchdog's timeout for a program booted from a slot, at least.
 const SLOT_WATCHDOG_S: u32 = 10;
+/// How much of a slot image goes to the card at a time, so [`BUSY`] goes out
+/// between pieces.
+const STORE_PIECE: usize = 64 * 1024;
 
 /// What the bytes from the host are building.
 enum Rx {
@@ -120,6 +123,7 @@ enum Action {
     None,
     Reply([u8; 16]),
     Run(usize, [u8; 16]),
+    Store(Header),
     Boot([u8; 16]),
 }
 
@@ -197,7 +201,7 @@ fn command(parsed: Result<Header, u32>, uart: &mut Uart2) -> (Rx, Action) {
         Err(status) => return (NEW_HEADER, Action::Reply(loader::reply(status, 0))),
     };
     match header.command {
-        HELLO => (NEW_HEADER, Action::Reply(loader::reply(OK, VERSION))),
+        HELLO => (NEW_HEADER, Action::Reply(loader::hello())),
         WRITE => {
             let keep = loader::allowed(header.address, u64::from(header.length));
             if header.length == 0 {
@@ -214,7 +218,7 @@ fn command(parsed: Result<Header, u32>, uart: &mut Uart2) -> (Rx, Action) {
                 Action::None,
             )
         }
-        STORE => (NEW_HEADER, Action::Reply(store(&header, uart))),
+        STORE => (NEW_HEADER, Action::Store(header)),
         BOOT => (NEW_HEADER, Action::Boot(loader::reply(OK, 0))),
         RUN => match usize::try_from(header.address) {
             Ok(entry) if loader::allowed(header.address, 4) => {
@@ -319,6 +323,10 @@ fn main() -> ! {
                     stop(&mut controller, &mut port, &mut uart);
                     run(entry, &written, 0);
                 }
+                Action::Store(header) => {
+                    let reply = store(&header, &mut uart, &mut controller, &mut port);
+                    controller.write(DATA_IN, &reply).ok();
+                }
                 Action::Boot(reply) => {
                     controller.write(DATA_IN, &reply).ok();
                     stop(&mut controller, &mut port, &mut uart);
@@ -356,8 +364,16 @@ fn stop(
 
 /// Writes the slot image `header` names in DRAM to the card's spare slot
 /// (the one not confirmed), checks it there and sets it to boot next on
-/// trial. Replies with the slot's index.
-fn store(header: &Header, uart: &mut Uart2) -> [u8; 16] {
+/// trial. Replies with the slot's index. Serves USB as it goes, and sends
+/// the PC [`BUSY`] each [`BUSY_INTERVAL_US`] with the bytes written so far:
+/// erasing NOR flash or a large image takes longer than the PC waits for a
+/// reply.
+fn store(
+    header: &Header,
+    uart: &mut Uart2,
+    controller: &mut Controller<Dwc3, DmaArea, Timer>,
+    port: &mut SerialPort,
+) -> [u8; 16] {
     if header.length == 0 || !loader::allowed(header.address, u64::from(header.length)) {
         return loader::reply(OUT_OF_RANGE, 0);
     }
@@ -380,13 +396,31 @@ fn store(header: &Header, uart: &mut Uart2) -> [u8; 16] {
         }
     };
     let spare = log.state().confirmed.other();
-    let mut writer = slot::SlotWriter::new(Blocks::new(log.storage()), &LAYOUT, spare);
-    let written = writer
-        .write(image)
+    let progress = Cell::new(0);
+    let mut busy_at = start + BUSY_INTERVAL_US;
+    let tick = || {
+        controller.on_interrupt(port).ok();
+        if timer::now_us() >= busy_at {
+            controller
+                .write(DATA_IN, &loader::reply(BUSY, progress.get()))
+                .ok();
+            busy_at = timer::now_us() + BUSY_INTERVAL_US;
+        }
+    };
+    let storage = Ticking::new(Blocks::new(log.storage()), tick);
+    let mut writer = slot::SlotWriter::new(storage, &LAYOUT, spare);
+    let written = image
+        .chunks(STORE_PIECE)
+        .try_for_each(|piece| {
+            writer.write(piece)?;
+            progress.set(writer.written());
+            Ok(())
+        })
         .and_then(|()| writer.finish())
         .map_err(|e| writeln!(uart, "loader: store to slot {spare} failed: {e:?}").ok())
-        .and_then(|(blocks, _)| {
-            blocks
+        .and_then(|(storage, _)| {
+            storage
+                .into_inner()
                 .into_inner()
                 .map_err(|e| writeln!(uart, "loader: store failed: {e}").ok())
         });

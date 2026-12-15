@@ -309,24 +309,11 @@ impl Host {
     /// data over.
     fn write_fifo(&mut self, buf: &[u8]) -> Result<(), Error> {
         let end = timer::now_us() + DATA_TIMEOUT_US;
-        let mut words = buf.chunks(4);
-        let mut next = words.next();
+        let mut sent = 0;
         loop {
-            while let Some(chunk) = next {
-                if self.read(STATUS) & STATUS_FIFO_FULL != 0 {
-                    break;
-                }
-                let mut word = [0; 4];
-                word[..chunk.len()].copy_from_slice(chunk);
-                self.write(FIFO, u32::from_le_bytes(word));
-                next = words.next();
-            }
-            self.write(RINTSTS, INT_TXDR);
-            let status = self.read(RINTSTS);
-            data_error(status)?;
-            if status & INT_DATA_OVER != 0 {
-                self.write(RINTSTS, INT_DATA_OVER);
-                return if next.is_none() {
+            sent += self.push(&buf[sent..])?;
+            if self.write_over()? {
+                return if sent == buf.len() {
                     Ok(())
                 } else {
                     Err(Error::Data)
@@ -336,6 +323,74 @@ impl Host {
                 return Err(Error::DataTimeout);
             }
         }
+    }
+
+    /// Starts a write: sends command `index` for `len` bytes in blocks of
+    /// `block_size`, and returns its response without moving any data.
+    /// [`Host::push`] then moves it, as the FIFO takes it: while the FIFO is
+    /// empty the controller stops the card clock, for up to the data
+    /// timeout (about 1.4 s), so the caller may feed it between other work.
+    ///
+    /// # Errors
+    ///
+    /// As [`Host::command`].
+    pub fn start_write(
+        &mut self,
+        index: u8,
+        arg: u32,
+        len: usize,
+        block_size: u16,
+    ) -> Result<[u32; 4], Error> {
+        self.write(CTRL, self.read(CTRL) | CTRL_FIFO_RESET);
+        self.wait(TIMEOUT_US, |h| h.read(CTRL) & CTRL_FIFO_RESET == 0)
+            .ok_or(Error::Controller)?;
+        self.write(BLKSIZ, u32::from(block_size));
+        self.write(BYTCNT, u32::try_from(len).map_err(|_| Error::Data)?);
+        self.send(index, arg, Response::Short, CMD_DAT_EXP | CMD_DAT_WR)
+    }
+
+    /// Puts as much of `data` into the FIFO as it has room for now, a word
+    /// at a time: the bytes it took.
+    ///
+    /// # Errors
+    ///
+    /// The data error the controller reports, if any.
+    pub fn push(&mut self, data: &[u8]) -> Result<usize, Error> {
+        data_error(self.read(RINTSTS))?;
+        let mut taken = 0;
+        for chunk in data.chunks(4) {
+            if self.read(STATUS) & STATUS_FIFO_FULL != 0 {
+                break;
+            }
+            let mut word = [0; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write(FIFO, u32::from_le_bytes(word));
+            taken += chunk.len();
+        }
+        self.write(RINTSTS, INT_TXDR);
+        Ok(taken)
+    }
+
+    /// Whether the write's data is over: all of it sent, and the card's CRC
+    /// status back.
+    ///
+    /// # Errors
+    ///
+    /// The data error the controller reports, if any.
+    pub fn write_over(&mut self) -> Result<bool, Error> {
+        let status = self.read(RINTSTS);
+        data_error(status)?;
+        if status & INT_DATA_OVER != 0 {
+            self.write(RINTSTS, INT_DATA_OVER);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Whether the card holds data line 0 low: busy programming.
+    #[must_use]
+    pub fn card_busy(&self) -> bool {
+        self.read(STATUS) & STATUS_DATA_BUSY != 0
     }
 
     fn send(
@@ -457,6 +512,28 @@ impl sd::Bus for Host {
         block_size: u16,
     ) -> Result<[u32; 4], Error> {
         Host::data_command(self, index, arg, response, data, block_size)
+    }
+
+    fn start_write(
+        &mut self,
+        index: u8,
+        arg: u32,
+        len: usize,
+        block_size: u16,
+    ) -> Result<[u32; 4], Error> {
+        Host::start_write(self, index, arg, len, block_size)
+    }
+
+    fn push(&mut self, data: &[u8]) -> Result<usize, Error> {
+        Host::push(self, data)
+    }
+
+    fn write_over(&mut self) -> Result<bool, Error> {
+        Host::write_over(self)
+    }
+
+    fn card_busy(&mut self) -> bool {
+        Host::card_busy(self)
     }
 
     fn set_clock(&mut self, hz: u32) -> Result<u32, Error> {

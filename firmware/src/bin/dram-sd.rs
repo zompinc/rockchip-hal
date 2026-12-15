@@ -1,5 +1,6 @@
 //! The SD card slot (SDMMC0) through [`rockchip_hal::sd`]: brings the card
-//! up, reads its boot header and times reads and writes.
+//! up, reads its boot header and times reads and writes, blocking and a
+//! step at a time.
 //!
 //! What it writes it restores: the speed test writes back the blocks it just
 //! read, and the pattern test saves 8 blocks near the end of the card,
@@ -13,7 +14,7 @@
 use core::fmt::Write;
 use rockchip_hal::{
     loader,
-    sd::{Block, Card},
+    sd::{Block, Card, Progress},
     sdmmc::Host,
     timer,
     uart::{CONSOLE_BAUD, Uart2},
@@ -106,6 +107,8 @@ fn run(uart: &mut Uart2) -> Result<(), rockchip_hal::sd::Error<rockchip_hal::sdm
     )
     .ok();
 
+    stepwise(uart, &mut card, buf, end)?;
+
     // Pattern: 8 blocks just before the speed test's, saved and restored.
     let at = end - 8;
     let (saved, test) = buf.split_at_mut(8);
@@ -134,6 +137,40 @@ fn run(uart: &mut Uart2) -> Result<(), rockchip_hal::sd::Error<rockchip_hal::sdm
             "data did not read back",
         ));
     }
+    Ok(())
+}
+
+/// The 1 MiB at `end` written back again, a step at a time: how long one
+/// poll keeps the caller, which is what audio would wait.
+fn stepwise(
+    uart: &mut Uart2,
+    card: &mut Card<Host>,
+    buf: &mut [Block; CHUNK],
+    end: u64,
+) -> Result<(), rockchip_hal::sd::Error<rockchip_hal::sdmmc::Error>> {
+    let (mut polls, mut longest, mut write_us) = (0u32, 0u64, 0);
+    for at in (end..end + SPEED_BLOCKS).step_by(CHUNK) {
+        card.read(at, buf)?;
+        let start = timer::now_us();
+        card.begin_write(at, CHUNK)?;
+        loop {
+            let before = timer::now_us();
+            let progress = card.poll_write(buf)?;
+            longest = longest.max(timer::now_us() - before);
+            polls += 1;
+            if progress == Progress::Done {
+                break;
+            }
+        }
+        write_us += timer::now_us() - start;
+    }
+    writeln!(
+        uart,
+        "sd: 1 MiB written a step at a time in {} ms ({} KB/s): {polls} polls, the longest {longest} us",
+        write_us / 1000,
+        1_048_576_000 / write_us.max(1),
+    )
+    .ok();
     Ok(())
 }
 

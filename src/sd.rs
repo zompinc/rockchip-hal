@@ -4,7 +4,9 @@
 //! [`Card::new`] takes the card through identification and leaves it
 //! selected on a 4-bit bus, at high speed if it has it. [`Card::write`]
 //! returns once the card has finished programming, so a write that
-//! returned survives a power cut.
+//! returned survives a power cut. [`Card::begin_write`] and
+//! [`Card::poll_write`] do the same a step at a time, so a program that
+//! must not stall (one moving audio) can write between its other work.
 //!
 //! Nothing here knows the RK3566: the controller is behind [`Bus`]
 //! ([`crate::sdmmc::Host`] on this chip), so this module can move to a crate
@@ -105,6 +107,39 @@ pub trait Bus {
         block_size: u16,
     ) -> Result<[u32; 4], Self::Error>;
 
+    /// Sends write command `index` for `len` bytes in blocks of
+    /// `block_size` without moving the data, and returns its response:
+    /// [`Bus::push`] moves the data.
+    ///
+    /// # Errors
+    ///
+    /// The controller's.
+    fn start_write(
+        &mut self,
+        index: u8,
+        arg: u32,
+        len: usize,
+        block_size: u16,
+    ) -> Result<[u32; 4], Self::Error>;
+
+    /// Moves as much of `data`, the rest of a started write, as the
+    /// controller takes now without waiting: the bytes it took.
+    ///
+    /// # Errors
+    ///
+    /// The controller's.
+    fn push(&mut self, data: &[u8]) -> Result<usize, Self::Error>;
+
+    /// Whether a started write's data is over: all sent and acknowledged.
+    ///
+    /// # Errors
+    ///
+    /// The controller's.
+    fn write_over(&mut self) -> Result<bool, Self::Error>;
+
+    /// Whether the card is busy (programming), holding data line 0 low.
+    fn card_busy(&mut self) -> bool;
+
     /// Sets the card clock to at most `hz`, returning the rate it runs at.
     ///
     /// # Errors
@@ -140,6 +175,8 @@ pub enum Error<E> {
     Timeout(&'static str),
     /// A transfer of no blocks, or past the end of the card.
     OutOfRange,
+    /// A write begun with [`Card::begin_write`] has not finished.
+    InProgress,
 }
 
 impl<E> From<E> for Error<E> {
@@ -157,6 +194,7 @@ impl<E: fmt::Debug> fmt::Display for Error<E> {
             Self::Card { status } => write!(f, "SD card error (status {status:#010x})"),
             Self::Timeout(step) => write!(f, "SD card timed out: {step}"),
             Self::OutOfRange => f.write_str("SD transfer out of range"),
+            Self::InProgress => f.write_str("an SD write is in progress"),
         }
     }
 }
@@ -172,7 +210,51 @@ pub struct Card<B> {
     blocks: u64,
     high_speed: bool,
     clock_hz: u32,
+    /// The write [`Card::begin_write`] began, until it finishes.
+    stream: Option<Stream>,
 }
+
+/// A write that moves a step at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stream {
+    start: u64,
+    count: usize,
+    /// Bytes handed to the controller.
+    sent: usize,
+    phase: Phase,
+}
+
+/// Where a [`Stream`] has got to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// Waiting for the card to be free, to send the command.
+    Start,
+    /// Moving the data.
+    Data,
+    /// Waiting for the last block's acknowledgement.
+    Over,
+    /// A multi-block write: waiting to send CMD12.
+    Stop,
+    /// Waiting for the card to finish programming.
+    Programming,
+}
+
+/// What [`Card::poll_write`] reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    /// Still writing: call again.
+    Pending,
+    /// The card has programmed the blocks.
+    Done,
+}
+
+/// The most blocks [`Card::begin_write`] takes at once.
+pub const MAX_STREAM_BLOCKS: usize = MAX_BLOCKS;
+/// The most bytes one [`Card::poll_write`] hands the controller. The
+/// RK3566 writes its FIFO more slowly than a 12 MHz card empties it, so the
+/// FIFO never fills: without a limit one poll would move a whole write
+/// (21 ms for 32 KiB, measured). A block takes about 0.35 ms.
+const PUSH_BYTES: usize = BLOCK_SIZE;
 
 impl<B: Bus> Card<B> {
     /// Initializes the card on `bus`, which must be reset, with the card
@@ -190,6 +272,7 @@ impl<B: Bus> Card<B> {
             blocks: 0,
             high_speed: false,
             clock_hz: 0,
+            stream: None,
         };
         card.identify()?;
         Ok(card)
@@ -225,6 +308,7 @@ impl<B: Bus> Card<B> {
     /// [`Error::OutOfRange`] past the end of the card (or for no blocks),
     /// or the [`Error`] of a failed transfer.
     pub fn read(&mut self, start: u64, buf: &mut [Block]) -> Result<(), Error<B::Error>> {
+        self.idle()?;
         self.address(start, buf.len())?;
         let mut at = start;
         for chunk in buf.chunks_mut(MAX_BLOCKS) {
@@ -242,6 +326,7 @@ impl<B: Bus> Card<B> {
     /// [`Error::OutOfRange`] past the end of the card (or for no blocks),
     /// or the [`Error`] of a failed transfer.
     pub fn write(&mut self, start: u64, buf: &[Block]) -> Result<(), Error<B::Error>> {
+        self.idle()?;
         self.address(start, buf.len())?;
         let mut at = start;
         for chunk in buf.chunks(MAX_BLOCKS) {
@@ -249,6 +334,146 @@ impl<B: Bus> Card<B> {
             at += chunk.len() as u64;
         }
         Ok(())
+    }
+
+    /// Begins writing `count` blocks at block `start`, at most
+    /// [`MAX_STREAM_BLOCKS`], without waiting for anything: call
+    /// [`Card::poll_write`] with the blocks until it reports them done.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InProgress`] while another write is unfinished, and
+    /// [`Error::OutOfRange`] for no blocks, too many, or past the end.
+    pub fn begin_write(&mut self, start: u64, count: usize) -> Result<(), Error<B::Error>> {
+        self.idle()?;
+        if count > MAX_STREAM_BLOCKS {
+            return Err(Error::OutOfRange);
+        }
+        self.address(start, count)?;
+        self.stream = Some(Stream {
+            start,
+            count,
+            sent: 0,
+            phase: Phase::Start,
+        });
+        Ok(())
+    }
+
+    /// Moves the write [`Card::begin_write`] began as far as it goes now,
+    /// without waiting: `data` must be the same blocks on every call. Done
+    /// once the card has programmed them; with nothing begun, done at once.
+    ///
+    /// # Errors
+    ///
+    /// The [`Error`] of a failed transfer, which ends the write.
+    ///
+    /// # Panics
+    ///
+    /// If `data` is not as many blocks as were begun.
+    pub fn poll_write(&mut self, data: &[Block]) -> Result<Progress, Error<B::Error>> {
+        let Some(mut stream) = self.stream else {
+            return Ok(Progress::Done);
+        };
+        assert_eq!(data.len(), stream.count, "the blocks begun");
+        match self.step(&mut stream, data.as_flattened()) {
+            Ok(Progress::Pending) => {
+                self.stream = Some(stream);
+                Ok(Progress::Pending)
+            }
+            Ok(Progress::Done) => {
+                self.stream = None;
+                Ok(Progress::Done)
+            }
+            Err(e) => {
+                self.stream = None;
+                // Leave the card ready for the next command, if it will.
+                if stream.count > 1 && stream.phase != Phase::Start {
+                    self.bus.command(12, 0, Response::Short).ok();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Whether a write begun with [`Card::begin_write`] is unfinished.
+    #[must_use]
+    pub fn writing(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    fn idle(&self) -> Result<(), Error<B::Error>> {
+        if self.stream.is_some() {
+            return Err(Error::InProgress);
+        }
+        Ok(())
+    }
+
+    /// One step of a [`Stream`], or several while none has to wait.
+    fn step(&mut self, s: &mut Stream, bytes: &[u8]) -> Result<Progress, Error<B::Error>> {
+        let multi = s.count > 1;
+        loop {
+            match s.phase {
+                Phase::Start => {
+                    if self.bus.card_busy() {
+                        return Ok(Progress::Pending);
+                    }
+                    let addr = self.address(s.start, s.count)?;
+                    let status = self.bus.start_write(
+                        if multi { 25 } else { 24 },
+                        addr,
+                        bytes.len(),
+                        BLOCK_LEN,
+                    )?[0];
+                    if status & R1_ERRORS != 0 {
+                        return Err(Error::Card { status });
+                    }
+                    s.phase = Phase::Data;
+                }
+                Phase::Data => {
+                    let end = (s.sent + PUSH_BYTES).min(bytes.len());
+                    s.sent += self.bus.push(&bytes[s.sent..end])?;
+                    if s.sent < bytes.len() {
+                        return Ok(Progress::Pending);
+                    }
+                    s.phase = Phase::Over;
+                }
+                Phase::Over => {
+                    if !self.bus.write_over()? {
+                        return Ok(Progress::Pending);
+                    }
+                    s.phase = if multi {
+                        Phase::Stop
+                    } else {
+                        Phase::Programming
+                    };
+                }
+                Phase::Stop => {
+                    // Sent once the card has taken the last block, so the
+                    // controller does not hold it until then.
+                    if self.bus.card_busy() {
+                        return Ok(Progress::Pending);
+                    }
+                    let status = self.bus.command(12, 0, Response::Short)?[0];
+                    if status & R1_ERRORS != 0 {
+                        return Err(Error::Card { status });
+                    }
+                    s.phase = Phase::Programming;
+                }
+                Phase::Programming => {
+                    if self.bus.card_busy() {
+                        return Ok(Progress::Pending);
+                    }
+                    let status = self.command_r1(13, self.rca << 16, Response::Short)?;
+                    let ready = status & R1_READY_FOR_DATA != 0
+                        && (status >> R1_STATE_SHIFT) & 0xF == R1_STATE_TRAN;
+                    return Ok(if ready {
+                        Progress::Done
+                    } else {
+                        Progress::Pending
+                    });
+                }
+            }
+        }
     }
 
     /// One read command, of at most [`MAX_BLOCKS`].
@@ -516,6 +741,11 @@ mod tests {
         log: Vec<u8>,
         /// R1 error bits to set on the next status.
         pending_error: u32,
+        /// A started write: its command, first block, length and the data
+        /// pushed so far.
+        started: Option<(u8, u64, usize, Vec<u8>)>,
+        /// The most bytes one push takes, as a controller's FIFO would.
+        fifo: usize,
     }
 
     impl Model {
@@ -537,6 +767,8 @@ mod tests {
                 now: 0,
                 log: Vec::new(),
                 pending_error: 0,
+                started: None,
+                fifo: 64,
             }
         }
 
@@ -717,10 +949,14 @@ mod tests {
                 0 => Response::None,
                 2 | 9 => Response::Long,
                 41 => Response::ShortNoCrc,
-                7 | 12 => Response::ShortBusy,
+                // R1b, which a step-at-a-time write takes as R1 for CMD12
+                // and then waits for the busy signal itself.
+                7 => Response::ShortBusy,
+                12 if response != Response::Short => Response::ShortBusy,
                 _ => Response::Short,
             };
             assert_eq!(response, expected, "CMD{index}'s response type");
+            assert!(self.started.is_none(), "CMD{index} during a write's data");
             self.answer(index, arg)
         }
 
@@ -770,6 +1006,61 @@ mod tests {
                 (index, _) => panic!("unexpected data command {index}"),
             }
             Ok(r)
+        }
+
+        fn start_write(
+            &mut self,
+            index: u8,
+            arg: u32,
+            len: usize,
+            block_size: u16,
+        ) -> Result<[u32; 4], ModelError> {
+            assert_eq!(block_size, 512);
+            assert!(self.started.is_none(), "a write over another");
+            assert!(!self.card_busy(), "a write while the card is busy");
+            assert_eq!(index == 25, len > 512, "CMD24 for one block only");
+            let r = self.answer(index, arg)?;
+            self.started = Some((index, self.block(arg), len, Vec::new()));
+            Ok(r)
+        }
+
+        fn push(&mut self, data: &[u8]) -> Result<usize, ModelError> {
+            let fifo = self.fifo;
+            let (_, _, len, buf) = self.started.as_mut().expect("push without a write");
+            let n = data.len().min(fifo).min(*len - buf.len());
+            buf.extend_from_slice(&data[..n]);
+            Ok(n)
+        }
+
+        fn write_over(&mut self) -> Result<bool, ModelError> {
+            let Some((_, _, len, buf)) = &self.started else {
+                panic!("write_over without a write");
+            };
+            if buf.len() < *len {
+                return Ok(false);
+            }
+            let (index, first, _, buf) = self.started.take().unwrap();
+            for (i, chunk) in buf.chunks(512).enumerate() {
+                self.data
+                    .insert(first + i as u64, chunk.try_into().unwrap());
+            }
+            if index == 24 {
+                self.state = State::Prg;
+                self.programming = 2;
+            }
+            Ok(true)
+        }
+
+        fn card_busy(&mut self) -> bool {
+            if self.state != State::Prg {
+                return false;
+            }
+            if self.programming == 0 {
+                self.state = State::Tran;
+                return false;
+            }
+            self.programming -= 1;
+            true
         }
 
         fn set_clock(&mut self, hz: u32) -> Result<u32, ModelError> {
@@ -918,6 +1209,74 @@ mod tests {
         assert_eq!(
             Card::new(&mut model).err(),
             Some(Error::Timeout("card power-up (ACMD41)"))
+        );
+    }
+
+    /// Polls a begun write to the end: how many polls it took.
+    fn poll_to_done(card: &mut Card<&mut Model>, data: &[Block]) -> usize {
+        for polls in 1..10_000 {
+            if card.poll_write(data).unwrap() == Progress::Done {
+                return polls;
+            }
+        }
+        panic!("the write never finished");
+    }
+
+    #[test]
+    fn a_write_moves_a_step_at_a_time() {
+        let mut model = Model::sdhc(1024 * 1024);
+        let mut card = Card::new(&mut model).unwrap();
+        let blocks: Vec<Block> = (0..3).map(pattern).collect();
+        card.begin_write(300, 3).unwrap();
+        assert!(card.writing());
+        // 1536 bytes, 64 a poll.
+        assert!(poll_to_done(&mut card, &blocks) > 24);
+        assert!(!card.writing());
+        let mut back = [[0; 512]; 3];
+        card.read(300, &mut back).unwrap();
+        assert_eq!(back.as_slice(), blocks.as_slice());
+        let log = &model.log;
+        let at = log.iter().rposition(|&c| c == 25).unwrap();
+        assert_eq!(&log[at..at + 3], [25, 12, 13], "stop, then status");
+    }
+
+    #[test]
+    fn a_one_block_write_needs_no_stop() {
+        let mut model = Model::sdhc(1024 * 1024);
+        let mut card = Card::new(&mut model).unwrap();
+        card.begin_write(9, 1).unwrap();
+        poll_to_done(&mut card, &[pattern(5)]);
+        assert_eq!(model.data[&9], pattern(5));
+        assert_eq!(times(&model.log, 12), 0);
+        assert_eq!(model.log.last(), Some(&13));
+    }
+
+    #[test]
+    fn writes_follow_each_other_after_programming() {
+        let mut model = Model::sdhc(1024 * 1024);
+        let mut card = Card::new(&mut model).unwrap();
+        for i in 0..4u8 {
+            card.begin_write(u64::from(i) * 2, 2).unwrap();
+            poll_to_done(&mut card, &[pattern(i), pattern(i + 10)]);
+        }
+        assert_eq!(model.data.len(), 8);
+        assert_eq!(model.data[&7], pattern(13));
+    }
+
+    #[test]
+    fn nothing_else_runs_during_a_write() {
+        let mut model = Model::sdhc(1024 * 1024);
+        let mut card = Card::new(&mut model).unwrap();
+        card.begin_write(0, 2).unwrap();
+        let mut one = [[0; 512]];
+        assert_eq!(card.read(0, &mut one), Err(Error::InProgress));
+        assert_eq!(card.write(0, &one), Err(Error::InProgress));
+        assert_eq!(card.begin_write(4, 1), Err(Error::InProgress));
+        poll_to_done(&mut card, &[pattern(1), pattern(2)]);
+        card.read(0, &mut one).unwrap();
+        assert_eq!(
+            card.begin_write(0, MAX_STREAM_BLOCKS + 1),
+            Err(Error::OutOfRange)
         );
     }
 

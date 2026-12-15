@@ -280,3 +280,43 @@ fn the_root_directory_grows_past_a_cluster() {
     assert_eq!(names.len(), 200);
     assert_eq!(names[199], "CALL0200.WAV");
 }
+
+#[test]
+fn space_a_pc_freed_is_found_at_mount() {
+    let mut disk = formatted();
+    let mut volume = open(&mut disk);
+    record(&mut disk, &mut volume, 10, 10);
+    record(&mut disk, &mut volume, 10, 10);
+    {
+        let fs =
+            fatfs::FileSystem::new(Partition::new(&mut disk), fatfs::FsOptions::new()).unwrap();
+        fs.root_dir().remove("CALL0001.WAV").unwrap();
+    }
+    let mut volume = open(&mut disk);
+    let mut blocks = 0;
+    volume.seek_free(&mut disk, || blocks += 1).unwrap();
+    let name = volume.numbered(b"CALL", b"WAV");
+    let mut file = volume.create(&mut disk, name).unwrap();
+    let at = volume.allocate(&mut disk, &mut file).unwrap();
+    // Clusters 2 and 3 are the root directory, grown at the first mount;
+    // CALL0001 had 4 to 13.
+    assert_eq!(at, volume.cluster_start(4));
+}
+
+#[test]
+fn a_full_volume_says_so() {
+    let mut disk = formatted();
+    let mut volume = open(&mut disk);
+    let name = volume.numbered(b"CALL", b"WAV");
+    let mut file = volume.create(&mut disk, name).unwrap();
+    let mut error = None;
+    for _ in 0..100_000 {
+        if let Err(e) = volume.allocate(&mut disk, &mut file) {
+            error = Some(e);
+            break;
+        }
+        volume.sync(&mut disk).unwrap();
+    }
+    assert_eq!(error, Some(Error::Full));
+    assert_eq!(volume.allocate(&mut disk, &mut file), Err(Error::Full));
+}

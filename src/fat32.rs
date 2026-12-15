@@ -532,7 +532,7 @@ impl Volume {
         }
         self.set(disk, cluster, EOC)?;
         file.last = cluster;
-        self.hint = if cluster == self.max { 2 } else { cluster + 1 };
+        self.hint = cluster + 1;
         Ok(self.cluster_start(cluster))
     }
 
@@ -653,15 +653,41 @@ impl Volume {
         Ok(())
     }
 
-    /// The first free cluster from the hint on, wrapping once.
+    /// The first free cluster from the hint on. Space freed before the
+    /// hint is found only by [`Volume::seek_free`]: looking back over the
+    /// whole FAT here would stall a recording on a full card.
     fn find_free<D: Disk>(&mut self, disk: &mut D) -> Result<u32, Error<D::Error>> {
-        let span = self.max - 1;
-        for i in 0..span {
-            let cluster = 2 + (self.hint - 2 + i) % span;
+        for cluster in self.hint..=self.max {
             if self.get(disk, cluster)? == FREE {
+                self.hint = cluster;
                 return Ok(cluster);
             }
         }
+        Err(Error::Full)
+    }
+
+    /// Finds the first free cluster from the start, so that growing files
+    /// later reads little of the FAT. A FAT block a call of `progress`, for
+    /// a watchdog: a full 64 GB card's FAT is 15 MB.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Full`], or the device's error.
+    pub fn seek_free<D: Disk>(
+        &mut self,
+        disk: &mut D,
+        mut progress: impl FnMut(),
+    ) -> Result<(), Error<D::Error>> {
+        for cluster in 2..=self.max {
+            if cluster % PER_BLOCK == 0 {
+                progress();
+            }
+            if self.get(disk, cluster)? == FREE {
+                self.hint = cluster;
+                return Ok(());
+            }
+        }
+        self.hint = self.max + 1;
         Err(Error::Full)
     }
 

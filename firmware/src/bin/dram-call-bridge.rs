@@ -31,6 +31,16 @@
 //! Its two channels are averaged, a high-pass filter takes out its DC
 //! offset, and it is raised by 20 dB: the Linux prototype's `asound.conf`.
 //!
+//! # Recording
+//!
+//! While the phone has the microphone open, a call is on, and goes to the
+//! SD card as a stereo WAV file, `CALLnnnn.WAV` ([`Recorder`]): the left
+//! channel is what the microphone said (after the filter), the right what
+//! went to the earpiece. Both run on the earphones' clock, so each
+//! microphone sample is paired with the earpiece sample of its turn. The
+//! card gets a FAT32 partition after the program slots the first time
+//! ([`fat32::make_partition`]), and a PC reads it.
+//!
 //! Every ten seconds the console prints both buffers' levels, the
 //! feedback, packets each way and intervals missed, without stalling the
 //! streams ([`Backlog`]).
@@ -40,7 +50,10 @@
 
 use core::fmt::Write;
 use rockchip_hal::{
-    loader, mmu, slots, timer, typec,
+    fat32, loader, mmu,
+    recorder::{Event, Recorder},
+    sd::{self, BLOCK_SIZE, Block, Card},
+    sdmmc, slots, timer, typec,
     uac::{self, Stream},
     uart::{Backlog, CONSOLE_BAUD, Uart2},
     usb::{
@@ -109,6 +122,14 @@ const GAIN: i32 = 10;
 struct Area([u8; AREA_BYTES]);
 
 static mut AREA: Area = Area([0; AREA_BYTES]);
+
+/// The recording's buffer: 1 MiB, 5.5 s, past the longest a card takes to
+/// write a cluster.
+static mut RECORDING: [Block; 2048] = [[0; BLOCK_SIZE]; 2048];
+/// The recordings' volume label.
+const LABEL: [u8; 11] = *b"CALLS      ";
+/// How long a recording gets to reach the card at the end of a run.
+const FINISH_US: u64 = 5_000_000;
 
 /// Samples waiting to go one way. It hands out nothing until it has
 /// reached its target (primed), and starts over when it runs empty.
@@ -182,6 +203,8 @@ impl Samples {
 
 static mut DOWN: Samples = Samples::new(DOWN_TARGET);
 static mut UP: Samples = Samples::new(UP_TARGET);
+/// Earpiece samples waiting for the microphone's, to be recorded with them.
+static mut EAR: Samples = Samples::new(1);
 
 /// The downlink's level, averaged over about 32 ms (256 earpiece
 /// packets): longer than the phone's groups of packets.
@@ -297,6 +320,18 @@ fn main() -> ! {
         Ok(None) => None,
         Err(e) => writeln!(uart, "call-bridge: confirming the slot: {e}").ok(),
     };
+    // The recordings' card: still before the phone, as formatting it the
+    // first time takes seconds.
+    let mut recording = match recorder() {
+        Ok((card, recorder, mib)) => {
+            writeln!(uart, "call-bridge: recording calls to the card's {mib} MiB").ok();
+            Some((card, recorder))
+        }
+        Err(e) => {
+            writeln!(uart, "call-bridge: not recording: {e}").ok();
+            None
+        }
+    };
 
     // Then the phone's side.
     if let Err(status) = usb::stop_boot_rom_device() {
@@ -314,10 +349,15 @@ fn main() -> ! {
     let area: &'static mut [u8] = unsafe { &mut (*core::ptr::addr_of_mut!(AREA)).0 };
     #[allow(unsafe_code)]
     // SAFETY: as above, for the buffers.
-    let (down, up): (&'static mut Samples, &'static mut Samples) = unsafe {
+    let (down, up, ear_q): (
+        &'static mut Samples,
+        &'static mut Samples,
+        &'static mut Samples,
+    ) = unsafe {
         (
             &mut *core::ptr::addr_of_mut!(DOWN),
             &mut *core::ptr::addr_of_mut!(UP),
+            &mut *core::ptr::addr_of_mut!(EAR),
         )
     };
     let mut phone = match Device::start(DeviceParts {
@@ -367,13 +407,19 @@ fn main() -> ! {
             }
         };
         if headset.hand_back_requested() {
-            hand_back(&mut phone, &mut headset);
+            hand_back(&mut phone, &mut headset, || {
+                finish(&mut recording, &mut console);
+                console.finish(&mut uart);
+            });
         }
         if let Some(speed) = notice.connected {
             writeln!(console, "call-bridge: phone connected at {speed:?}").ok();
         }
         if notice.disconnected {
             writeln!(console, "call-bridge: phone disconnected").ok();
+            if let Some((_, rec)) = recording.as_mut() {
+                rec.stop();
+            }
         }
         if notice.interface {
             writeln!(
@@ -397,6 +443,27 @@ fn main() -> ! {
             if !headset.microphone_open() {
                 up.clear();
             }
+            if let Some((_, rec)) = recording.as_mut()
+                && !headset.microphone_open()
+            {
+                rec.stop();
+            }
+        }
+        // A call is on while the phone listens to the microphone: record
+        // it, once the last call's file is complete.
+        if let Some((card, rec)) = recording.as_mut()
+            && headset.microphone_open()
+            && !rec.busy()
+        {
+            ear_q.clear();
+            match rec.start(card) {
+                Ok(name) => writeln!(console, "call-bridge: recording {}", Name(name)).ok(),
+                Err(e) => {
+                    writeln!(console, "call-bridge: not recording: {e}").ok();
+                    recording = None;
+                    None
+                }
+            };
         }
         while let Ok(Some(length)) = phone.iso_read(SPEAKER_OUT, &mut packet) {
             heard += 1;
@@ -442,6 +509,11 @@ fn main() -> ! {
                 if headset.microphone_open() {
                     up.push(sample);
                 }
+                if let Some((_, rec)) = recording.as_mut()
+                    && rec.recording()
+                {
+                    rec.push(sample, ear_q.take());
+                }
             }
         }
         while hc.iso_queued(ear) < EARPIECE_QUEUED {
@@ -475,14 +547,31 @@ fn main() -> ! {
                         down.take()
                     }
                     _ => down.take(),
+                };
+                if recording.as_ref().is_some_and(|(_, rec)| rec.recording()) {
+                    ear_q.push(sample);
                 }
-                .to_le_bytes();
+                let sample = sample.to_le_bytes();
                 *frame = [sample[0], sample[1], sample[0], sample[1]];
             }
             if !hc.iso_write(ear, &packet[..bytes]) {
                 break;
             }
             to_ear += 1;
+        }
+
+        // The card's side: a step of the recording's writes.
+        if let Some((card, rec)) = recording.as_mut() {
+            match rec.poll(card) {
+                Ok(Event::None) => {}
+                Ok(Event::Saved { name, bytes }) => {
+                    writeln!(console, "call-bridge: saved {}, {bytes} bytes", Name(name)).ok();
+                }
+                Err(e) => {
+                    writeln!(console, "call-bridge: recording failed: {e}").ok();
+                    recording = None;
+                }
+            }
         }
 
         console.drain(&mut uart);
@@ -514,9 +603,20 @@ fn main() -> ! {
                 hc.iso_missed(mic),
             )
             .ok();
+            if let Some((_, rec)) = recording.as_ref() {
+                writeln!(
+                    console,
+                    "call-bridge: recording {}, buffered {} bytes, dropped {} frames",
+                    rec.recording(),
+                    rec.buffered(),
+                    rec.dropped()
+                )
+                .ok();
+            }
         }
     }
     let stopped = phone.stop();
+    finish(&mut recording, &mut console);
     hc.control(
         &target,
         &setup(uac::set_interface(microphone.interface, 0), 0),
@@ -551,6 +651,73 @@ fn main() -> ! {
         .ok(),
     };
     end();
+}
+
+/// The card's error, as the recorder sees it.
+type CardError = fat32::Error<sd::Error<sdmmc::Error>>;
+
+/// Brings up the card, gives it a FAT32 partition after the program slots
+/// and formats it if it has none, and finds its free space: the card, a
+/// recorder on it, and the partition's size in MiB.
+fn recorder() -> Result<(Card<sdmmc::Host>, Recorder, u64), CardError> {
+    let mut card = slots::card()?;
+    // A FAT partition over the boot area, as a PC makes them, is already
+    // overwritten by the slots: replace it.
+    let found = fat32::partition(&mut card)?.filter(|&(start, _)| start >= fat32::PARTITION_START);
+    let (start, blocks) = if let Some(found) = found {
+        found
+    } else {
+        fat32::make_partition(&mut card)?
+    };
+    let mut volume = match fat32::Volume::open(&mut card, start, b"CALL") {
+        // New, or its formatting cut short: the boot sector goes last.
+        Err(fat32::Error::NoFileSystem) => {
+            let serial = u32::try_from(timer::now_us() & 0xFFFF_FFFF).unwrap_or(0);
+            fat32::format(&mut card, start, blocks, LABEL, serial, wdt::feed)?;
+            fat32::Volume::open(&mut card, start, b"CALL")?
+        }
+        other => other?,
+    };
+    volume.seek_free(&mut card, wdt::feed)?;
+    #[allow(unsafe_code)]
+    // SAFETY: the one reference to the buffer, taken once.
+    let ring: &'static mut [Block] = unsafe { &mut *core::ptr::addr_of_mut!(RECORDING) };
+    Ok((card, Recorder::new(volume, ring), blocks / 2048))
+}
+
+/// Ends the recording, if one is on, and waits a while for it to reach
+/// the card.
+fn finish(recording: &mut Option<(Card<sdmmc::Host>, Recorder)>, console: &mut Backlog) {
+    let Some((card, rec)) = recording.as_mut() else {
+        return;
+    };
+    rec.stop();
+    let until = timer::now_us() + FINISH_US;
+    while rec.busy() && timer::now_us() < until {
+        wdt::feed();
+        match rec.poll(card) {
+            Ok(Event::Saved { name, bytes }) => {
+                writeln!(console, "call-bridge: saved {}, {bytes} bytes", Name(name)).ok();
+            }
+            Ok(Event::None) => {}
+            Err(e) => {
+                writeln!(console, "call-bridge: recording failed: {e}").ok();
+                break;
+            }
+        }
+    }
+}
+
+/// An 8.3 name as a PC shows it.
+struct Name([u8; 11]);
+
+impl core::fmt::Display for Name {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        fn part(b: &[u8]) -> &str {
+            core::str::from_utf8(b).unwrap_or("?").trim_end()
+        }
+        write!(f, "{}.{}", part(&self.0[..8]), part(&self.0[8..]))
+    }
 }
 
 /// Wait for the earphones on a root port, reset and enumerate them: their
@@ -716,7 +883,11 @@ fn setup(r: uac::Request, length: u16) -> Setup {
 /// The PC asked for the loader (`usb::hand_back`): finishes the request,
 /// leaves the bus, and goes back to the loader as a program the PC sent,
 /// so it waits for the PC rather than boot a slot again.
-fn hand_back(phone: &mut Device<Dwc3, DmaArea, DeviceTimer>, headset: &mut Headset) -> ! {
+fn hand_back(
+    phone: &mut Device<Dwc3, DmaArea, DeviceTimer>,
+    headset: &mut Headset,
+    finish: impl FnOnce(),
+) -> ! {
     let mut uart = Uart2::steal();
     writeln!(uart, "call-bridge: the PC asked for the loader").ok();
     // The request's status stage.
@@ -727,6 +898,7 @@ fn hand_back(phone: &mut Device<Dwc3, DmaArea, DeviceTimer>, headset: &mut Heads
     if let Err(e) = phone.stop() {
         writeln!(uart, "call-bridge: stopping the phone's side: {e:?}").ok();
     }
+    finish();
     loader::set_slot_boot(false);
     end();
 }

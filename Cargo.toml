@@ -37,6 +37,10 @@ dwc3-device = { git = "https://github.com/zompinc/usb-drivers", rev = "c32ad3771
 # timer.
 xhci-host = { git = "https://github.com/zompinc/usb-drivers", rev = "c32ad3771a89ab90b856c0d37d4b7cddf822176c", optional = true }
 
+[dev-dependencies]
+# Reads the FAT32 volumes `fat32`'s tests make, as a PC would.
+fatfs = "0.3"
+
 [features]
 default = ["rt"]
 # Boot code (`_start`), the linker script and the `entry!` macro.

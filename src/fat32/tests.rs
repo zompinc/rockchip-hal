@@ -13,13 +13,13 @@ use std::{
 };
 
 /// A card in memory, with only the blocks written stored.
-struct Memory {
+pub(crate) struct Memory {
     blocks: u64,
     data: BTreeMap<u64, Block>,
 }
 
 impl Memory {
-    fn new(mib: u64) -> Self {
+    pub(crate) fn new(mib: u64) -> Self {
         Self {
             blocks: mib * 2048,
             data: BTreeMap::new(),
@@ -55,7 +55,7 @@ impl Disk for Memory {
 }
 
 /// The partition as a byte stream, for fatfs.
-struct Partition<'a> {
+pub(crate) struct Partition<'a> {
     disk: &'a mut Memory,
     start: u64,
     len: u64,
@@ -117,7 +117,7 @@ impl Seek for Partition<'_> {
 
 /// The smallest card that takes a FAT32 partition after the boot area:
 /// 80 MiB, then 320 MiB of 4 KiB clusters.
-fn formatted() -> Memory {
+pub(crate) fn formatted() -> Memory {
     let mut disk = Memory::new(400);
     let (start, blocks) = make_partition(&mut disk).unwrap();
     format(
@@ -160,7 +160,7 @@ fn record(disk: &mut Memory, volume: &mut Volume, clusters: usize, commit_every:
     bytes
 }
 
-fn names(disk: &mut Memory) -> Vec<std::string::String> {
+pub(crate) fn names(disk: &mut Memory) -> Vec<std::string::String> {
     let fs = fatfs::FileSystem::new(Partition::new(disk), fatfs::FsOptions::new()).unwrap();
     fs.root_dir()
         .iter()
@@ -168,7 +168,7 @@ fn names(disk: &mut Memory) -> Vec<std::string::String> {
         .collect()
 }
 
-fn contents(disk: &mut Memory, name: &str) -> Vec<u8> {
+pub(crate) fn contents(disk: &mut Memory, name: &str) -> Vec<u8> {
     let fs = fatfs::FileSystem::new(Partition::new(disk), fatfs::FsOptions::new()).unwrap();
     let mut out = Vec::new();
     fs.root_dir()

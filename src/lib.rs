@@ -27,6 +27,7 @@ pub mod loader;
 mod mmio;
 pub mod mmu;
 pub mod net;
+pub mod recorder;
 pub mod rk817;
 pub mod rng;
 #[cfg(feature = "rt")]

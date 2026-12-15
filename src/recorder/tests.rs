@@ -1,0 +1,204 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "test patterns and sizes, all small"
+)]
+
+extern crate std;
+
+use super::*;
+use crate::fat32::{
+    partition,
+    tests::{Memory, contents, formatted, names},
+};
+use std::{boxed::Box, vec::Vec};
+
+/// A card that writes a step at a time: each write takes a few polls, and
+/// nothing else may touch it meanwhile.
+struct Card {
+    memory: Memory,
+    /// The write begun: where, how many blocks, polls left.
+    active: Option<(u64, usize, u32)>,
+    polls: u32,
+}
+
+impl Disk for Card {
+    type Error = ();
+
+    fn blocks(&self) -> u64 {
+        self.memory.blocks()
+    }
+
+    fn read(&mut self, start: u64, buf: &mut [Block]) -> Result<(), ()> {
+        assert!(self.active.is_none(), "a read during a write");
+        self.memory.read(start, buf)
+    }
+
+    fn write(&mut self, start: u64, buf: &[Block]) -> Result<(), ()> {
+        assert!(self.active.is_none(), "a write during a write");
+        self.memory.write(start, buf)
+    }
+}
+
+impl StreamDisk for Card {
+    fn begin_write(&mut self, start: u64, count: usize) -> Result<(), ()> {
+        assert!(self.active.is_none(), "a write over a write");
+        self.active = Some((start, count, 3));
+        Ok(())
+    }
+
+    fn poll_write(&mut self, data: &[Block]) -> Result<Progress, ()> {
+        self.polls += 1;
+        let (start, count, left) = self.active.as_mut().expect("a poll with no write");
+        assert_eq!(data.len(), *count);
+        if *left > 0 {
+            *left -= 1;
+            return Ok(Progress::Pending);
+        }
+        let start = *start;
+        self.active = None;
+        self.memory.write(start, data)?;
+        Ok(Progress::Done)
+    }
+}
+
+fn card() -> Card {
+    Card {
+        memory: formatted(),
+        active: None,
+        polls: 0,
+    }
+}
+
+fn recorder(card: &mut Card, ring_kib: usize) -> Recorder {
+    let (start, _) = partition(card).unwrap().unwrap();
+    let volume = Volume::open(card, start, b"CALL").unwrap();
+    Recorder::new(
+        volume,
+        Box::leak(std::vec![[0u8; BLOCK_SIZE]; ring_kib * 2].into_boxed_slice()),
+    )
+}
+
+/// Frame `i`: a ramp on the left, its negative on the right.
+fn frame(i: usize) -> (i16, i16) {
+    let v = (i % 30_000) as i16;
+    (v, -v)
+}
+
+/// Records `frames`, polling every `per_poll` frames, then stops and polls
+/// to the end: the file's name and length.
+fn record(card: &mut Card, rec: &mut Recorder, frames: usize, per_poll: usize) -> ([u8; 11], u32) {
+    rec.start(card).unwrap();
+    for i in 0..frames {
+        let (l, r) = frame(i);
+        rec.push(l, r);
+        if i % per_poll == 0 {
+            assert_eq!(rec.poll(card).unwrap(), Event::None);
+        }
+    }
+    rec.stop();
+    for _ in 0..100_000 {
+        if let Event::Saved { name, bytes } = rec.poll(card).unwrap() {
+            return (name, bytes);
+        }
+    }
+    panic!("never saved");
+}
+
+/// The frames of a WAV file, checking its header.
+fn frames(wav: &[u8]) -> Vec<(i16, i16)> {
+    assert_eq!(&wav[..4], b"RIFF");
+    assert_eq!(
+        u32::from_le_bytes(wav[4..8].try_into().unwrap()) as usize,
+        wav.len() - 8
+    );
+    assert_eq!(&wav[8..16], b"WAVEfmt ");
+    assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 2, "channels");
+    assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 48_000);
+    assert_eq!(&wav[36..40], b"data");
+    let data = u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize;
+    assert_eq!(data, wav.len() - 44);
+    wav[44..]
+        .chunks(4)
+        .map(|f| {
+            (
+                i16::from_le_bytes([f[0], f[1]]),
+                i16::from_le_bytes([f[2], f[3]]),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_call_is_saved_as_a_wav_a_pc_reads() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 1024);
+    // 3 s: past two commits, and a last cluster that is not full.
+    let (name, bytes) = record(&mut card, &mut rec, 3 * 48_000 + 123, 48);
+    assert_eq!(&name, b"CALL0001WAV");
+    assert_eq!(bytes as usize, 44 + 4 * (3 * 48_000 + 123));
+    let wav = contents(&mut card.memory, "CALL0001.WAV");
+    assert_eq!(wav.len(), bytes as usize);
+    let got = frames(&wav);
+    assert!(got.iter().enumerate().all(|(i, f)| *f == frame(i)));
+    assert_eq!(rec.dropped(), 0);
+}
+
+#[test]
+fn calls_follow_each_other() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 256);
+    record(&mut card, &mut rec, 10_000, 10);
+    record(&mut card, &mut rec, 20_000, 10);
+    assert_eq!(names(&mut card.memory), ["CALL0001.WAV", "CALL0002.WAV"]);
+    assert_eq!(
+        frames(&contents(&mut card.memory, "CALL0002.WAV")).len(),
+        20_000
+    );
+}
+
+#[test]
+fn a_call_cut_off_keeps_what_was_committed() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 1024);
+    rec.start(&mut card).unwrap();
+    // 12 s, never stopped: as if the power went.
+    for i in 0..12 * 48_000 {
+        let (l, r) = frame(i);
+        rec.push(l, r);
+        if i % 48 == 0 {
+            rec.poll(&mut card).unwrap();
+        }
+    }
+    let wav = contents(&mut card.memory, "CALL0001.WAV");
+    let got = frames(&wav);
+    // Two commits of 1 MiB at least.
+    assert!(wav.len() >= 2 << 20, "{} bytes", wav.len());
+    assert!(got.iter().enumerate().all(|(i, f)| *f == frame(i)));
+}
+
+#[test]
+fn a_full_buffer_drops_and_counts() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 32);
+    rec.start(&mut card).unwrap();
+    for i in 0..10_000 {
+        let (l, r) = frame(i);
+        rec.push(l, r);
+    }
+    // 32 KiB holds 8181 frames after the header.
+    assert_eq!(rec.dropped(), 10_000 - (32 * 1024 - 44) / 4);
+    rec.stop();
+    while rec.poll(&mut card).unwrap() == Event::None {}
+    assert!(!rec.busy());
+}
+
+#[test]
+fn nothing_is_kept_when_not_recording() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 32);
+    rec.push(1, 2);
+    assert_eq!(rec.buffered(), 0);
+    assert_eq!(rec.poll(&mut card).unwrap(), Event::None);
+    assert_eq!(card.polls, 0);
+}

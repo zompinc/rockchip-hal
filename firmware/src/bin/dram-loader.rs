@@ -19,17 +19,17 @@
 #![no_std]
 #![no_main]
 
-use core::{cell::Cell, fmt::Write};
+use core::fmt::Write;
 use rockchip_hal::{
-    dram,
-    loader::{
-        self, BAD_COMMAND, BAD_CRC, BOOT, BUSY, BUSY_INTERVAL_US, HELLO, Header, OK, OUT_OF_RANGE,
-        RUN, STORE, STORE_FAILED, WRITE,
-    },
-    mmu,
+    dram, loader, mmu,
     slots::{
-        self, LAYOUT, Ticking,
+        self, LAYOUT,
         ab_boot::{self, Slot, slot, storage::Blocks},
+        ab_boot_loader::{
+            BUSY, OK, REPLY_BYTES, STORE_FAILED,
+            device::{self, Action, BusyTimer, Memory, Receiver},
+            reply,
+        },
     },
     timer,
     uart::{CONSOLE_BAUD, Uart2},
@@ -66,32 +66,6 @@ const PC_WAIT_US: u64 = 3_000_000;
 const TRIES: u8 = 3;
 /// The watchdog's timeout for a program booted from a slot, at least.
 const SLOT_WATCHDOG_S: u32 = 10;
-/// How much of a slot image goes to the card at a time, so [`BUSY`] goes out
-/// between pieces.
-const STORE_PIECE: usize = 64 * 1024;
-
-/// What the bytes from the host are building.
-enum Rx {
-    /// A header, `got` bytes of it so far.
-    Header {
-        got: usize,
-        bytes: [u8; Header::BYTES],
-    },
-    /// A write's payload: `done` bytes of `header.length` so far, and their
-    /// CRC; `keep` false to read past one that was refused.
-    Payload {
-        header: Header,
-        done: u32,
-        crc: u32,
-        keep: bool,
-    },
-}
-
-const NEW_HEADER: Rx = Rx::Header {
-    got: 0,
-    bytes: [0; Header::BYTES],
-};
-
 /// The lowest and highest addresses written, per area, to clean before
 /// running.
 struct Written([(usize, usize); 2]);
@@ -118,116 +92,39 @@ impl Written {
     }
 }
 
-/// What a command asks of the main loop.
-enum Action {
-    None,
-    Reply([u8; 16]),
-    Run(usize, [u8; 16]),
-    Store(Header),
-    Boot([u8; 16]),
+/// The memory the PC may write: [`loader::AREAS`], through raw pointers,
+/// with what was written kept to clean before running.
+struct Ram {
+    written: Written,
 }
 
-/// Takes `bytes` from the host; returns what to do once all are taken.
-fn feed(rx: &mut Rx, bytes: &[u8], written: &mut Written, uart: &mut Uart2) -> Action {
-    let mut action = Action::None;
-    let mut rest = bytes;
-    while !rest.is_empty() {
-        match rx {
-            Rx::Header { got, bytes } => {
-                let n = (Header::BYTES - *got).min(rest.len());
-                bytes[*got..*got + n].copy_from_slice(&rest[..n]);
-                *got += n;
-                rest = &rest[n..];
-                if *got == Header::BYTES {
-                    let parsed = Header::parse(bytes);
-                    let (next, a) = command(parsed, uart);
-                    *rx = next;
-                    if !matches!(a, Action::None) {
-                        action = a;
-                    }
-                }
-            }
-            Rx::Payload {
-                header,
-                done,
-                crc,
-                keep,
-            } => {
-                let left = (header.length - *done) as usize;
-                let n = left.min(rest.len());
-                let chunk = &rest[..n];
-                if *keep {
-                    let at = usize::try_from(header.address).unwrap_or(0) + *done as usize;
-                    // SAFETY: `loader::allowed` checked the whole write lies
-                    // in memory programs may use, which the loader is not in.
-                    #[allow(unsafe_code)]
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(chunk.as_ptr(), at as *mut u8, n);
-                    }
-                    written.add(at, n);
-                    *crc = loader::crc32(*crc, chunk);
-                }
-                #[allow(clippy::cast_possible_truncation, reason = "n <= length, a u32")]
-                {
-                    *done += n as u32;
-                }
-                rest = &rest[n..];
-                if *done == header.length {
-                    action = Action::Reply(if !*keep {
-                        loader::reply(OUT_OF_RANGE, 0)
-                    } else if *crc == header.crc {
-                        writeln!(
-                            uart,
-                            "loader: wrote {} bytes at {:#x}",
-                            header.length, header.address
-                        )
-                        .ok();
-                        loader::reply(OK, *crc)
-                    } else {
-                        loader::reply(BAD_CRC, *crc)
-                    });
-                    *rx = NEW_HEADER;
-                }
-            }
-        }
+/// An address the protocol checked with [`loader::allowed`], which keeps
+/// below 4 GiB.
+fn at(address: u64) -> usize {
+    usize::try_from(address).unwrap_or(0)
+}
+
+impl Memory for Ram {
+    fn allowed(&self, address: u64, len: u64) -> bool {
+        loader::allowed(address, len)
     }
-    action
-}
 
-/// Acts on a header: the next state, and what to reply.
-fn command(parsed: Result<Header, u32>, uart: &mut Uart2) -> (Rx, Action) {
-    let header = match parsed {
-        Ok(h) => h,
-        Err(status) => return (NEW_HEADER, Action::Reply(loader::reply(status, 0))),
-    };
-    match header.command {
-        HELLO => (NEW_HEADER, Action::Reply(loader::hello())),
-        WRITE => {
-            let keep = loader::allowed(header.address, u64::from(header.length));
-            if header.length == 0 {
-                let status = if keep { OK } else { OUT_OF_RANGE };
-                return (NEW_HEADER, Action::Reply(loader::reply(status, 0)));
-            }
-            (
-                Rx::Payload {
-                    header,
-                    done: 0,
-                    crc: 0,
-                    keep,
-                },
-                Action::None,
-            )
+    fn write(&mut self, address: u64, bytes: &[u8]) {
+        // SAFETY: the protocol checked the range with `allowed`: memory
+        // programs may use, which the loader is not in.
+        #[allow(unsafe_code)]
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), at(address) as *mut u8, bytes.len());
         }
-        STORE => (NEW_HEADER, Action::Store(header)),
-        BOOT => (NEW_HEADER, Action::Boot(loader::reply(OK, 0))),
-        RUN => match usize::try_from(header.address) {
-            Ok(entry) if loader::allowed(header.address, 4) => {
-                writeln!(uart, "loader: running {entry:#x}").ok();
-                (NEW_HEADER, Action::Run(entry, loader::reply(OK, 0)))
-            }
-            _ => (NEW_HEADER, Action::Reply(loader::reply(OUT_OF_RANGE, 0))),
-        },
-        _ => (NEW_HEADER, Action::Reply(loader::reply(BAD_COMMAND, 0))),
+        self.written.add(at(address), bytes.len());
+    }
+
+    fn read(&self, address: u64, len: usize) -> &[u8] {
+        // SAFETY: as for `write`; the PC wrote it there with WRITE.
+        #[allow(unsafe_code)]
+        unsafe {
+            core::slice::from_raw_parts(at(address) as *const u8, len)
+        }
     }
 }
 
@@ -283,8 +180,10 @@ fn main() -> ! {
     writeln!(uart, "loader: ready").ok();
 
     let mut port = SerialPort::new("rockchip-hal-loader");
-    let mut rx = NEW_HEADER;
-    let mut written = Written::NONE;
+    let mut rx = Receiver::new(loader::BOARD);
+    let mut ram = Ram {
+        written: Written::NONE,
+    };
     let mut buffer = [0u8; 512];
     loop {
         let notice = match controller.on_interrupt(&mut port) {
@@ -313,26 +212,53 @@ fn main() -> ! {
                     break;
                 }
             };
-            match feed(&mut rx, &buffer[..n], &mut written, &mut uart) {
-                Action::None => {}
-                Action::Reply(reply) => {
-                    controller.write(DATA_IN, &reply).ok();
-                }
-                Action::Run(entry, reply) => {
-                    controller.write(DATA_IN, &reply).ok();
-                    stop(&mut controller, &mut port, &mut uart);
-                    run(entry, &written, 0);
-                }
-                Action::Store(header) => {
-                    let reply = store(&header, &mut uart, &mut controller, &mut port);
-                    controller.write(DATA_IN, &reply).ok();
-                }
-                Action::Boot(reply) => {
-                    controller.write(DATA_IN, &reply).ok();
-                    stop(&mut controller, &mut port, &mut uart);
-                    boot_slot(&mut uart);
-                }
+            let mut rest = &buffer[..n];
+            while !rest.is_empty() {
+                let (taken, action) = rx.feed(rest, &mut ram);
+                rest = &rest[taken..];
+                act(action, &ram, &mut uart, &mut controller, &mut port);
             }
+        }
+    }
+}
+
+/// Does what a command asks: sends its reply, and for some, more first or
+/// after.
+fn act(
+    action: Action,
+    ram: &Ram,
+    uart: &mut Uart2,
+    controller: &mut Controller<Dwc3, DmaArea, Timer>,
+    port: &mut SerialPort,
+) {
+    match action {
+        Action::None => {}
+        Action::Reply(reply) => {
+            controller.write(DATA_IN, &reply).ok();
+        }
+        Action::Wrote {
+            address,
+            length,
+            reply,
+        } => {
+            writeln!(uart, "loader: wrote {length} bytes at {address:#x}").ok();
+            controller.write(DATA_IN, &reply).ok();
+        }
+        Action::Run { entry, reply } => {
+            writeln!(uart, "loader: running {entry:#x}").ok();
+            controller.write(DATA_IN, &reply).ok();
+            stop(controller, port, uart);
+            run(at(entry), &ram.written, 0);
+        }
+        Action::Store { address, length } => {
+            let image = ram.read(address, length as usize);
+            let reply = store(image, uart, controller, port);
+            controller.write(DATA_IN, &reply).ok();
+        }
+        Action::Boot(reply) => {
+            controller.write(DATA_IN, &reply).ok();
+            stop(controller, port, uart);
+            boot_slot(uart);
         }
     }
 }
@@ -362,74 +288,45 @@ fn stop(
     }
 }
 
-/// Writes the slot image `header` names in DRAM to the card's spare slot
-/// (the one not confirmed), checks it there and sets it to boot next on
-/// trial. Replies with the slot's index. Serves USB as it goes, and sends
-/// the PC [`BUSY`] each [`BUSY_INTERVAL_US`] with the bytes written so far:
-/// erasing NOR flash or a large image takes longer than the PC waits for a
-/// reply.
+/// Writes `image` to the card's spare slot (the one not confirmed), checks
+/// it there and sets it to boot next on trial. Replies with the slot's
+/// index. Serves USB as it goes, and sends the PC `BUSY` each second with
+/// the bytes written so far: a large image takes longer than the PC waits
+/// for a reply.
 fn store(
-    header: &Header,
+    image: &[u8],
     uart: &mut Uart2,
     controller: &mut Controller<Dwc3, DmaArea, Timer>,
     port: &mut SerialPort,
-) -> [u8; 16] {
-    if header.length == 0 || !loader::allowed(header.address, u64::from(header.length)) {
-        return loader::reply(OUT_OF_RANGE, 0);
-    }
-    let (Ok(at), Ok(len)) = (
-        usize::try_from(header.address),
-        usize::try_from(header.length),
-    ) else {
-        return loader::reply(OUT_OF_RANGE, 0);
-    };
-    // SAFETY: `allowed` checked the image lies in memory programs may use,
-    // which the loader is not in, and the PC wrote it there with WRITE.
-    #[allow(unsafe_code)]
-    let image = unsafe { core::slice::from_raw_parts(at as *const u8, len) };
+) -> [u8; REPLY_BYTES] {
     let start = timer::now_us();
     let mut log = match slots::open() {
         Ok(log) => log,
         Err(e) => {
             writeln!(uart, "loader: store failed: {e}").ok();
-            return loader::reply(STORE_FAILED, 0);
+            return reply(STORE_FAILED, 0);
         }
     };
     let spare = log.state().confirmed.other();
-    let progress = Cell::new(0);
-    let mut busy_at = start + BUSY_INTERVAL_US;
-    let tick = || {
+    let mut busy = BusyTimer::new(start);
+    let stored = device::store(Blocks::new(log.storage()), &LAYOUT, spare, image, |done| {
         controller.on_interrupt(port).ok();
-        if timer::now_us() >= busy_at {
-            controller
-                .write(DATA_IN, &loader::reply(BUSY, progress.get()))
-                .ok();
-            busy_at = timer::now_us() + BUSY_INTERVAL_US;
+        if busy.due(timer::now_us()) {
+            controller.write(DATA_IN, &reply(BUSY, done)).ok();
         }
-    };
-    let storage = Ticking::new(Blocks::new(log.storage()), tick);
-    let mut writer = slot::SlotWriter::new(storage, &LAYOUT, spare);
-    let written = image
-        .chunks(STORE_PIECE)
-        .try_for_each(|piece| {
-            writer.write(piece)?;
-            progress.set(writer.written());
-            Ok(())
-        })
-        .and_then(|()| writer.finish())
-        .map_err(|e| writeln!(uart, "loader: store to slot {spare} failed: {e:?}").ok())
-        .and_then(|(storage, _)| {
-            storage
-                .into_inner()
-                .into_inner()
-                .map_err(|e| writeln!(uart, "loader: store failed: {e}").ok())
-        });
-    if written.is_err() {
-        return loader::reply(STORE_FAILED, 0);
+    })
+    .map_err(|e| writeln!(uart, "loader: store to slot {spare} failed: {e:?}").ok())
+    .and_then(|blocks| {
+        blocks
+            .into_inner()
+            .map_err(|e| writeln!(uart, "loader: store failed: {e}").ok())
+    });
+    if stored.is_err() {
+        return reply(STORE_FAILED, 0);
     }
     if let Err(e) = log.try_slot(spare, TRIES) {
         writeln!(uart, "loader: boot log failed: {e}").ok();
-        return loader::reply(STORE_FAILED, 0);
+        return reply(STORE_FAILED, 0);
     }
     writeln!(
         uart,
@@ -438,7 +335,7 @@ fn store(
         (timer::now_us() - start) / 1000
     )
     .ok();
-    loader::reply(OK, u32::from(spare.index()))
+    reply(OK, u32::from(spare.index()))
 }
 
 /// Boots the slot the card's boot log names, or the other if that one does

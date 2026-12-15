@@ -20,6 +20,7 @@
 //! A file system for recordings can start at 80 MiB.
 
 pub use ab_boot;
+pub use ab_boot_loader;
 
 use crate::{
     dram,
@@ -122,94 +123,4 @@ pub fn confirm() -> Result<Option<ab_boot::Slot>, Error> {
     };
     open()?.confirm(slot)?;
     Ok(Some(slot))
-}
-
-/// Storage that calls `tick` before each read, write and erase, so a long
-/// store or check can serve something else (USB, a watchdog) as it goes.
-pub struct Ticking<S, F> {
-    storage: S,
-    tick: F,
-}
-
-impl<S, F: FnMut()> Ticking<S, F> {
-    /// Wraps `storage`.
-    pub fn new(storage: S, tick: F) -> Self {
-        Self { storage, tick }
-    }
-
-    /// The storage, unwrapped.
-    pub fn into_inner(self) -> S {
-        self.storage
-    }
-}
-
-impl<S: ab_boot::storage::Storage, F: FnMut()> ab_boot::storage::Storage for Ticking<S, F> {
-    type Error = S::Error;
-    const ERASE_SIZE: u32 = S::ERASE_SIZE;
-
-    fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
-        (self.tick)();
-        self.storage.read(offset, bytes)
-    }
-
-    fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
-        (self.tick)();
-        self.storage.erase(from, to)
-    }
-
-    fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
-        (self.tick)();
-        self.storage.write(offset, bytes)
-    }
-
-    fn flush(&mut self) -> Result<(), Self::Error> {
-        (self.tick)();
-        self.storage.flush()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ab_boot::storage::Storage;
-
-    struct Ram([u8; 64]);
-
-    impl Storage for Ram {
-        type Error = ();
-        const ERASE_SIZE: u32 = 0;
-
-        fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), ()> {
-            let at = offset as usize;
-            bytes.copy_from_slice(&self.0[at..at + bytes.len()]);
-            Ok(())
-        }
-
-        fn erase(&mut self, _: u32, _: u32) -> Result<(), ()> {
-            Ok(())
-        }
-
-        fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), ()> {
-            let at = offset as usize;
-            self.0[at..at + bytes.len()].copy_from_slice(bytes);
-            Ok(())
-        }
-
-        fn flush(&mut self) -> Result<(), ()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn ticks_before_each_operation() {
-        let mut ticks = 0;
-        let mut s = Ticking::new(Ram([0; 64]), || ticks += 1);
-        s.write(4, b"abc").unwrap();
-        let mut back = [0; 3];
-        s.read(4, &mut back).unwrap();
-        s.flush().unwrap();
-        assert_eq!(&back, b"abc");
-        drop(s);
-        assert_eq!(ticks, 3);
-    }
 }

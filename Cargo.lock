@@ -5,10 +5,18 @@ version = 4
 [[package]]
 name = "ab-boot"
 version = "0.1.0"
-source = "git+https://github.com/zompinc/ab-boot?rev=86b9c692659f0cb04ac9492fdeee526d8bdd0b47#86b9c692659f0cb04ac9492fdeee526d8bdd0b47"
+source = "git+https://github.com/zompinc/ab-boot?rev=824ac0b84afe3e9499cc577ec1fdfcf2dc4f4117#824ac0b84afe3e9499cc577ec1fdfcf2dc4f4117"
 dependencies = [
  "embedded-storage",
  "sha2",
+]
+
+[[package]]
+name = "ab-boot-loader"
+version = "0.1.0"
+source = "git+https://github.com/zompinc/ab-boot?rev=824ac0b84afe3e9499cc577ec1fdfcf2dc4f4117#824ac0b84afe3e9499cc577ec1fdfcf2dc4f4117"
+dependencies = [
+ "ab-boot",
 ]
 
 [[package]]
@@ -700,6 +708,7 @@ name = "rockchip-hal"
 version = "0.1.0"
 dependencies = [
  "ab-boot",
+ "ab-boot-loader",
  "aes",
  "critical-section",
  "dwc3-device",

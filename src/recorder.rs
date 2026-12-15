@@ -1,0 +1,388 @@
+//! Recording stereo audio to WAV files on the SD card, without ever making
+//! the caller wait on the card.
+//!
+//! The caller hands over samples as they come ([`Recorder::push`]) and calls
+//! [`Recorder::poll`] between its other work. Samples go into a buffer; once
+//! a cluster's worth is there, it is written from the buffer to the file's
+//! next cluster a step at a time ([`StreamDisk::poll_write`]), each poll
+//! holding the caller well under a millisecond. Every [`COMMIT_BYTES`] the
+//! WAV header, the FAT and the directory entry are brought up to date
+//! through the same queue ([`crate::fat32::Volume::commit`]), so a power cut
+//! loses only the audio since. The buffer covers what the card takes to
+//! write a cluster and to finish programming, which can be hundreds of
+//! milliseconds; when it overflows, samples are dropped and counted.
+//!
+//! A file is made only once a second of audio is buffered: a microphone
+//! opened and closed again at once, as a host does when it probes, leaves
+//! nothing on the card.
+//!
+//! The WAV format is 48 kHz, 16 bits, two channels.
+
+use core::fmt;
+
+use crate::{
+    fat32::{self, Disk, File, Volume},
+    sd::{BLOCK_SIZE, Block, Progress},
+};
+
+/// The sample rate.
+pub const RATE: u32 = 48_000;
+/// Bytes a frame: two 16-bit samples.
+const FRAME: usize = 4;
+/// The header's bytes, before the samples.
+const HEADER: usize = 44;
+/// How often a file is brought up to date on the card while it grows:
+/// about 5.5 s of audio.
+pub const COMMIT_BYTES: u32 = 1 << 20;
+/// The largest cluster this writes a cluster at a time, in blocks: 32 KiB,
+/// what a stream may hold ([`crate::sd::MAX_STREAM_BLOCKS`] is more).
+const MAX_CLUSTER: usize = 64;
+/// What makes a file: a second of audio, after the header.
+const MIN_BYTES: usize = HEADER + RATE as usize * FRAME;
+/// The name's prefix and extension.
+const PREFIX: &[u8; 4] = b"CALL";
+const EXT: &[u8; 3] = b"WAV";
+
+/// A [`Disk`] that also writes a step at a time, as [`crate::sd::Card`]
+/// does.
+pub trait StreamDisk: Disk {
+    /// Begins writing `count` blocks at block `start`.
+    ///
+    /// # Errors
+    ///
+    /// The device's.
+    fn begin_write(&mut self, start: u64, count: usize) -> Result<(), Self::Error>;
+
+    /// Moves the begun write along; `data` is the same blocks each call.
+    ///
+    /// # Errors
+    ///
+    /// The device's.
+    fn poll_write(&mut self, data: &[Block]) -> Result<Progress, Self::Error>;
+}
+
+impl<B: crate::sd::Bus> StreamDisk for crate::sd::Card<B> {
+    fn begin_write(&mut self, start: u64, count: usize) -> Result<(), Self::Error> {
+        crate::sd::Card::begin_write(self, start, count)
+    }
+
+    fn poll_write(&mut self, data: &[Block]) -> Result<Progress, Self::Error> {
+        crate::sd::Card::poll_write(self, data)
+    }
+}
+
+/// What [`Recorder::poll`] reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// Nothing to say.
+    None,
+    /// A second of audio is in: its file is made.
+    Started {
+        /// Its 8.3 name, space padded.
+        name: [u8; 11],
+    },
+    /// Stopped within a second: nothing was kept.
+    Discarded,
+    /// A file is complete on the card.
+    Saved {
+        /// Its 8.3 name, space padded.
+        name: [u8; 11],
+        /// Its length in bytes.
+        bytes: u32,
+    },
+}
+
+/// What can go wrong; recording stops.
+pub type Error<E> = fat32::Error<E>;
+
+/// The write in progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Job {
+    /// Bytes from the buffer's head, a cluster at most.
+    Data(usize),
+    /// One block of the volume's metadata, or the header.
+    Meta,
+}
+
+/// Where a file's data has got to.
+#[derive(Clone, Copy)]
+struct Recording {
+    name: [u8; 11],
+    /// Made once [`MIN_BYTES`] are buffered.
+    file: Option<File>,
+    /// The first block's contents: the header, then samples.
+    first: Option<(u64, Block)>,
+    /// Bytes on the card, header included.
+    written: u32,
+    /// `written` at the last commit.
+    committed: u32,
+    /// Stop once everything buffered is written.
+    closing: bool,
+}
+
+/// The recorder: a volume, a buffer and at most one file.
+pub struct Recorder {
+    volume: Volume,
+    ring: &'static mut [Block],
+    /// The ring's oldest byte, and how many it holds, those being written
+    /// included. The head is on a cluster boundary while a file grows.
+    head: usize,
+    len: usize,
+    meta: Block,
+    job: Option<Job>,
+    recording: Option<Recording>,
+    dropped: u32,
+}
+
+impl fmt::Debug for Recorder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Recorder")
+            .field("buffered", &self.len)
+            .field("dropped", &self.dropped)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The WAV header for `data` bytes of samples.
+fn header(data: u32) -> [u8; HEADER] {
+    let mut h = [0u8; HEADER];
+    let mut put = |at: usize, bytes: &[u8]| h[at..at + bytes.len()].copy_from_slice(bytes);
+    put(0, b"RIFF");
+    put(4, &(36 + data).to_le_bytes());
+    put(8, b"WAVEfmt ");
+    put(16, &16u32.to_le_bytes());
+    put(20, &1u16.to_le_bytes()); // PCM
+    put(22, &2u16.to_le_bytes()); // channels
+    put(24, &RATE.to_le_bytes());
+    #[expect(clippy::cast_possible_truncation, reason = "4")]
+    let frame = FRAME as u16;
+    put(28, &(RATE * u32::from(frame)).to_le_bytes());
+    put(32, &frame.to_le_bytes());
+    put(34, &16u16.to_le_bytes());
+    put(36, b"data");
+    put(40, &data.to_le_bytes());
+    h
+}
+
+impl Recorder {
+    /// A recorder on `volume`, buffering in `ring`, a whole number of
+    /// clusters (1 MiB holds 5.5 s).
+    ///
+    /// # Panics
+    ///
+    /// If the volume's clusters are larger than 32 KiB, or `ring` is not a
+    /// whole number of them.
+    #[must_use]
+    pub fn new(volume: Volume, ring: &'static mut [Block]) -> Self {
+        let cluster = volume.cluster_blocks() as usize;
+        assert!(
+            cluster <= MAX_CLUSTER && !ring.is_empty() && ring.len().is_multiple_of(cluster),
+            "clusters up to 32 KiB, and a buffer of whole ones"
+        );
+        Self {
+            volume,
+            ring,
+            head: 0,
+            len: 0,
+            meta: [0; BLOCK_SIZE],
+            job: None,
+            recording: None,
+            dropped: 0,
+        }
+    }
+
+    /// Whether a file is open, or still being finished.
+    #[must_use]
+    pub fn busy(&self) -> bool {
+        self.recording.is_some()
+    }
+
+    /// Whether a file is open for samples.
+    #[must_use]
+    pub fn recording(&self) -> bool {
+        self.recording.is_some_and(|r| !r.closing)
+    }
+
+    /// Frames dropped because the buffer was full.
+    #[must_use]
+    pub fn dropped(&self) -> u32 {
+        self.dropped
+    }
+
+    /// Bytes waiting in the buffer.
+    #[must_use]
+    pub fn buffered(&self) -> usize {
+        self.len
+    }
+
+    /// Starts taking samples for the next file, `CALLnnnn.WAV`, which is
+    /// made once a second of them is in ([`Event::Started`]). Does nothing,
+    /// and says false, while the last file is still being finished.
+    pub fn start(&mut self) -> bool {
+        if self.recording.is_some() || self.job.is_some() {
+            return false;
+        }
+        self.head = 0;
+        self.len = 0;
+        // Sizes come at commit.
+        self.put(&header(0));
+        self.recording = Some(Recording {
+            name: [b' '; 11],
+            file: None,
+            first: None,
+            written: 0,
+            committed: 0,
+            closing: false,
+        });
+        true
+    }
+
+    /// Adds a frame to the open file: `left`, then `right`.
+    pub fn push(&mut self, left: i16, right: i16) {
+        if !self.recording() {
+            return;
+        }
+        if self.capacity() - self.len < FRAME {
+            self.dropped += 1;
+            return;
+        }
+        let [l0, l1] = left.to_le_bytes();
+        let [r0, r1] = right.to_le_bytes();
+        self.put(&[l0, l1, r0, r1]);
+    }
+
+    /// Ends the open file once what is buffered is on the card.
+    pub fn stop(&mut self) {
+        if let Some(r) = self.recording.as_mut() {
+            r.closing = true;
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.ring.len() * BLOCK_SIZE
+    }
+
+    fn put(&mut self, bytes: &[u8]) {
+        let capacity = self.capacity();
+        let flat = self.ring.as_flattened_mut();
+        for &b in bytes {
+            flat[(self.head + self.len) % capacity] = b;
+            self.len += 1;
+        }
+    }
+
+    /// The `n` bytes at the head, as whole blocks. A cluster never wraps.
+    fn head_blocks(&self, n: usize) -> &[Block] {
+        let first = self.head / BLOCK_SIZE;
+        &self.ring[first..first + n.div_ceil(BLOCK_SIZE)]
+    }
+
+    /// Moves the card's work along, starting the next write when one ends:
+    /// never waits on the card, though starting a cluster may read a FAT
+    /// block.
+    ///
+    /// # Errors
+    ///
+    /// The device's error, or the volume's ([`fat32::Error::Full`]); the
+    /// file is abandoned, with what was last committed.
+    pub fn poll<D: StreamDisk>(&mut self, disk: &mut D) -> Result<Event, Error<D::Error>> {
+        let result = self.step(disk);
+        if result.is_err() {
+            self.recording = None;
+            self.job = None;
+            while self.volume.take_write().is_some() {}
+        }
+        result
+    }
+
+    fn step<D: StreamDisk>(&mut self, disk: &mut D) -> Result<Event, Error<D::Error>> {
+        if let Some(job) = self.job {
+            let blocks = match job {
+                Job::Data(n) => self.head_blocks(n),
+                Job::Meta => core::slice::from_ref(&self.meta),
+            };
+            if disk.poll_write(blocks)? == Progress::Pending {
+                return Ok(Event::None);
+            }
+            self.job = None;
+            if let Job::Data(n) = job {
+                self.head = (self.head + n) % self.capacity();
+                self.len -= n;
+            }
+        }
+        let Some(mut r) = self.recording else {
+            return Ok(Event::None);
+        };
+        // Metadata first, as the volume queued it.
+        if let Some(w) = self.volume.take_write() {
+            self.meta = w.data;
+            disk.begin_write(w.block, 1)?;
+            self.job = Some(Job::Meta);
+            return Ok(Event::None);
+        }
+        let Some(mut file) = r.file else {
+            // No file yet: one once there is a second of audio, none if it
+            // stops before. Making it reads the card, idle now.
+            if r.closing && self.len < MIN_BYTES.min(self.capacity()) {
+                self.recording = None;
+                self.len = 0;
+                return Ok(Event::Discarded);
+            }
+            if self.len < MIN_BYTES.min(self.capacity()) {
+                return Ok(Event::None);
+            }
+            r.name = self.volume.numbered(PREFIX, EXT);
+            r.file = Some(self.volume.create(disk, r.name)?);
+            self.recording = Some(r);
+            return Ok(Event::Started { name: r.name });
+        };
+        let per_cluster = self.volume.cluster_blocks() as usize;
+        let cluster = per_cluster * BLOCK_SIZE;
+        let finishing = r.closing && self.len < cluster;
+        if self.len >= cluster || (finishing && self.len > 0) {
+            let n = self.len.min(cluster);
+            let at = self.volume.allocate(disk, &mut file)?;
+            r.file = Some(file);
+            // The last block's tail is free space: zero it, not old audio.
+            let end = self.head + n;
+            self.ring.as_flattened_mut()[end..end.next_multiple_of(BLOCK_SIZE)].fill(0);
+            if r.first.is_none() {
+                r.first = Some((at, self.head_blocks(n)[0]));
+            }
+            disk.begin_write(at, n.div_ceil(BLOCK_SIZE))?;
+            self.job = Some(Job::Data(n));
+            #[expect(clippy::cast_possible_truncation, reason = "at most 32 KiB")]
+            {
+                r.written += n as u32;
+            }
+            self.recording = Some(r);
+            return Ok(Event::None);
+        }
+        let due =
+            r.written - r.committed >= COMMIT_BYTES || (finishing && r.written != r.committed);
+        if due && let Some((block, mut first)) = r.first {
+            #[expect(clippy::cast_possible_truncation, reason = "44")]
+            let data = r.written.saturating_sub(HEADER as u32);
+            first[..HEADER].copy_from_slice(&header(data));
+            self.volume.commit::<D::Error>(&mut file, r.written)?;
+            r.file = Some(file);
+            r.committed = r.written;
+            self.meta = first;
+            disk.begin_write(block, 1)?;
+            self.job = Some(Job::Meta);
+            self.recording = Some(r);
+            return Ok(Event::None);
+        }
+        if finishing {
+            self.recording = None;
+            return Ok(Event::Saved {
+                name: r.name,
+                bytes: r.written,
+            });
+        }
+        Ok(Event::None)
+    }
+}
+
+#[cfg(test)]
+mod tests;

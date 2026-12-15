@@ -17,7 +17,7 @@ use rockchip_hal::{
     uart::{CONSOLE_BAUD, Uart2},
     usb_host::{
         self, Timer, Uncached, Xhci,
-        ferrix_usb_host::{
+        xhci_host::{
             Parts,
             host::{Data, Endpoint, Error, Host, Place, RootReset, Target},
             hub::{

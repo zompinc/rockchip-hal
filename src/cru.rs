@@ -44,34 +44,48 @@ pub fn uart1_clock_24m() {
     mmio::write_masked(CLKSEL_CON52, UART_SEL_MASK, UART_SEL_XIN24M);
 }
 
-/// `CRU_CLKSEL_CON30`: bits 14:12 pick SDMMC1's controller clock
-/// (`clk_sdmmc1`), 0 being the 24 MHz oscillator.
+/// `CRU_CLKSEL_CON30`: bits 10:8 pick SDMMC0's controller clock
+/// (`clk_sdmmc0`), bits 14:12 SDMMC1's, 0 being the 24 MHz oscillator.
 const CLKSEL_CON30: usize = BASE + 0x100 + 30 * 4;
-const SDMMC1_SEL_MASK: u16 = 0b111 << 12;
-/// `CRU_CLKGATE_CON15`: bit 2 gates SDMMC1's bus clock (`hclk_sdmmc1`), bit 3
-/// its controller clock.
+/// `CRU_CLKGATE_CON15`: bits 0 and 1 gate SDMMC0's bus clock (`hclk_sdmmc0`)
+/// and controller clock, bits 2 and 3 SDMMC1's.
 const CLKGATE_CON15: usize = BASE + 0x300 + 15 * 4;
-const SDMMC1_GATES: u16 = 1 << 2 | 1 << 3;
 
-/// Runs SDMMC1 from the 24 MHz oscillator, with its clocks on. The controller
-/// halves its clock, so it works from 12 MHz.
-pub fn sdmmc1_clock_24m() {
-    mmio::write_masked(CLKGATE_CON15, SDMMC1_GATES, 0);
-    mmio::write_masked(CLKSEL_CON30, SDMMC1_SEL_MASK, 0);
+/// Runs SDMMC0 or SDMMC1 (`n`) from the 24 MHz oscillator, with its clocks
+/// on. The controller halves its clock, so it works from 12 MHz.
+///
+/// # Panics
+///
+/// If `n` is not 0 or 1.
+pub fn sdmmc_clock_24m(n: u8) {
+    let (gates, sel) = match n {
+        0 => (0b11, 0b111 << 8),
+        1 => (0b11 << 2, 0b111 << 12),
+        _ => panic!("no SDMMC{n} clock here"),
+    };
+    mmio::write_masked(CLKGATE_CON15, gates, 0);
+    mmio::write_masked(CLKSEL_CON30, sel, 0);
 }
 
-/// `CRU_SDMMC1_CON0` and `CON1`: the phase of SDMMC1's card clock at which
-/// the controller drives the bus, and at which it samples the card. Bits
-/// 2:1 count 90-degree steps; bits 11:3 add a fine delay line (off here).
-const SDMMC1_CON0: usize = BASE + 0x588;
-const SDMMC1_CON1: usize = BASE + 0x58C;
+/// `CRU_SDMMC0_CON0` and `CON1`, then SDMMC1's at `+ 8`: the phase of the
+/// card clock at which the controller drives the bus, and at which it
+/// samples the card. Bits 2:1 count 90-degree steps; bits 11:3 add a fine
+/// delay line (off here).
+const SDMMC0_CON0: usize = BASE + 0x580;
 const PHASE_MASK: u16 = 0x07FF << 1;
 
-/// Sets SDMMC1's drive and sample phases, in 90-degree steps (0-3). Linux
-/// drives at 90 degrees and samples at 0 at these speeds.
-pub fn sdmmc1_phases(drive: u8, sample: u8) {
-    mmio::write_masked(SDMMC1_CON0, PHASE_MASK, u16::from(drive & 0b11) << 1);
-    mmio::write_masked(SDMMC1_CON1, PHASE_MASK, u16::from(sample & 0b11) << 1);
+/// Sets SDMMC0's or SDMMC1's (`n`) drive and sample phases, in 90-degree
+/// steps (0-3). Linux drives at 90 degrees and samples at 0 at these
+/// speeds.
+///
+/// # Panics
+///
+/// If `n` is not 0 or 1.
+pub fn sdmmc_phases(n: u8, drive: u8, sample: u8) {
+    assert!(n <= 1, "no SDMMC{n} phases here");
+    let con0 = SDMMC0_CON0 + 8 * usize::from(n);
+    mmio::write_masked(con0, PHASE_MASK, u16::from(drive & 0b11) << 1);
+    mmio::write_masked(con0 + 4, PHASE_MASK, u16::from(sample & 0b11) << 1);
 }
 
 /// The PMU domain's CRU (`PMUCRU`).
@@ -156,4 +170,44 @@ const CLKGATE_CON9: usize = BASE + 0x300 + 9 * 4;
 pub fn trng_clocks_on() {
     mmio::write_masked(CLKGATE_CON8, 1 << 8, 0);
     mmio::write_masked(CLKGATE_CON9, 1 << 10 | 1 << 11, 0);
+}
+
+/// `CRU_CLKGATE_CON26`: bit 13 gates the watchdog's bus clock
+/// (`pclk_wdt_ns`), bit 14 its counter's (`tclk_wdt_ns`, the 24 MHz
+/// oscillator). `CRU_SOFTRST_CON26`: bits 5 and 6 reset the same two sides.
+const CLKGATE_CON26: usize = BASE + 0x300 + 26 * 4;
+const WDT_GATES: u16 = 1 << 13 | 1 << 14;
+const SOFTRST_CON26: usize = BASE + 0x400 + 26 * 4;
+const WDT_RESETS: u16 = 1 << 5 | 1 << 6;
+
+/// `CRU_GLB_RST_CON`: bits 0 and 1 make the temperature sensor's and the
+/// watchdog's resets the first global reset, and bit 8 is set with them in
+/// upstream TF-A's RK3568 port (`0x01030103`), as here.
+const GLB_RST_CON: usize = BASE + 0xDC;
+const GLB_RST_TF_A: u16 = 0x0103;
+
+/// Routes the watchdog's reset to the first global reset, as TF-A does.
+pub fn wdt_reset_routing() {
+    mmio::write_masked(GLB_RST_CON, GLB_RST_TF_A, GLB_RST_TF_A);
+}
+
+/// Turns on the watchdog's clocks.
+pub fn wdt_clocks_on() {
+    mmio::write_masked(CLKGATE_CON26, WDT_GATES, 0);
+}
+
+/// Whether the watchdog's clocks are on.
+#[must_use]
+pub fn wdt_clocks_are_on() -> bool {
+    mmio::read(CLKGATE_CON26) & u32::from(WDT_GATES) == 0
+}
+
+/// Resets the watchdog, which stops it: nothing else does once it runs.
+pub fn wdt_reset() {
+    mmio::write_masked(SOFTRST_CON26, WDT_RESETS, WDT_RESETS);
+    // A few of its bus clock's cycles.
+    for _ in 0..100 {
+        core::hint::spin_loop();
+    }
+    mmio::write_masked(SOFTRST_CON26, WDT_RESETS, 0);
 }

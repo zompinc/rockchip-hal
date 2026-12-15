@@ -1,5 +1,5 @@
-//! The host port's USB controller, through ferrix's xHCI logic
-//! ([`ferrix_usb_host`]): this module is the RK3566's side of it.
+//! The host port's USB controller, through usb-drivers' xHCI logic
+//! ([`xhci_host`]): this module is the RK3566's side of it.
 //!
 //! The ZERO 3W's second USB-C port is `usbhost`: a Synopsys DWC3 at
 //! `0xfd000000` whose xHCI registers start at its base, behind the host port
@@ -22,8 +22,8 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-pub use ferrix_usb_host;
-use ferrix_usb_host::{Clock, Dma, Registers};
+pub use xhci_host;
+use xhci_host::{Clock, Dma, Registers};
 
 use crate::{dram, mmio, timer};
 
@@ -47,10 +47,6 @@ const USBTRDTIM_16_BIT: u32 = 5 << 10;
 /// port off, `0x1100` (the boot ROM's) on; values from Linux's combo PHY
 /// driver.
 const PIPE_GRF_USB3OTG1_CON1: usize = 0xfdc5_0144;
-/// The DDR firewall's region 0: its top and base, in 128 KiB blocks.
-const FIREWALL_DDR_RGN0: usize = 0xfe20_0000;
-/// Region 0 as the first 1 MiB: top 8 blocks (less one) and base 0.
-const RGN0_FIRST_MIB: u32 = 7 << 16;
 const USB3_PORT_OFF: u16 = 0x0181;
 
 /// The controller's registers, by offset from its base.
@@ -68,15 +64,11 @@ impl Registers for Xhci {
 }
 
 /// Makes the controller a USB 2 host, ready for
-/// [`ferrix_usb_host::xhci::Controller::start`]: its USB 3 port off, then a
+/// [`xhci_host::xhci::Controller::start`]: its USB 3 port off, then a
 /// core reset into host mode.
 pub fn power_up() {
-    // The boot ROM leaves the DDR firewall's region 0 over all of DRAM, as
-    // secure, which the controller, a non-secure master, gets bus errors from
-    // on its first DMA. TF-A's `sgrf_init` shrinks it to the first 1 MiB
-    // before Linux runs; this does the same. It stays so, for every
-    // non-secure master, until the chip resets, as under Linux.
-    mmio::write(FIREWALL_DDR_RGN0, RGN0_FIRST_MIB);
+    // The controller is a non-secure master.
+    dram::open_firewall();
     mmio::write_masked(PIPE_GRF_USB3OTG1_CON1, 0xffff, USB3_PORT_OFF);
     let control = mmio::read(BASE + GCTL);
     mmio::write(BASE + GCTL, control | GCTL_CORESOFTRESET);

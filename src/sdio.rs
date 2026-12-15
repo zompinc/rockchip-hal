@@ -242,7 +242,8 @@ impl<'h> Card<'h> {
     ///
     /// The host's.
     pub fn set_clock(&mut self, hz: u32) -> Result<(), Error> {
-        Ok(self.host.set_clock(hz)?)
+        self.host.set_clock(hz)?;
+        Ok(())
     }
 
     /// Enables I/O function `function` (1-7) and waits for it to report

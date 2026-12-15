@@ -5,12 +5,15 @@
 //! reads their responses and moves their data through the FIFO, polled (no
 //! DMA). Register map from Linux's `dw_mmc.h`.
 
-use crate::{cru, grf, mmio, timer};
+pub use crate::sd::{Data, Response};
+use crate::{cru, grf, mmio, sd, timer};
 
+/// Base address of SDMMC0.
+pub const SDMMC0_BASE: usize = 0xFE2B_0000;
 /// Base address of SDMMC1.
 pub const SDMMC1_BASE: usize = 0xFE2C_0000;
 
-/// The controller's clock: [`cru::sdmmc1_clock_24m`]'s 24 MHz, halved inside
+/// The controller's clock: [`cru::sdmmc_clock_24m`]'s 24 MHz, halved inside
 /// the controller on Rockchip (Linux's `RK3288_CLKGEN_DIV`).
 const BUS_HZ: u32 = 12_000_000;
 
@@ -102,43 +105,35 @@ pub enum Error {
     Data,
 }
 
-/// The data a command moves.
-pub enum Data<'a> {
-    /// From the card into the buffer.
-    Read(&'a mut [u8]),
-    /// From the buffer to the card.
-    Write(&'a [u8]),
-}
-
-/// The response a command expects, as the SD specifications name them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Response {
-    /// No response (CMD0).
-    None,
-    /// 48 bits with a CRC: R1, R5, R6, R7.
-    Short,
-    /// R1 followed by a busy signal on data line 0 (CMD7).
-    ShortBusy,
-    /// 48 bits without a valid CRC: R3, R4 (CMD5).
-    ShortNoCrc,
-    /// 136 bits: R2.
-    Long,
-}
-
 /// One SD/MMC host controller.
 pub struct Host {
     base: usize,
 }
 
 impl Host {
+    /// SDMMC0, the SD card slot, with its clock and pins set up. Call
+    /// [`timer::init`] first: the driver times out with the counter.
+    ///
+    /// The card clock tops out at 12 MHz, from the 24 MHz oscillator: 6 MB/s
+    /// on 4 bits. The card's supply and I/O voltage stay as the boot ROM
+    /// left them, which reads the slot on every boot.
+    #[must_use]
+    pub fn sdmmc0() -> Self {
+        cru::sdmmc_clock_24m(0);
+        // As Linux at these speeds: drive at 90 degrees, sample at 0.
+        cru::sdmmc_phases(0, 1, 0);
+        grf::sdmmc0();
+        Self { base: SDMMC0_BASE }
+    }
+
     /// SDMMC1, with its clock and pins set up. Call [`timer::init`] first:
     /// the driver times out with the counter.
     #[must_use]
     pub fn sdmmc1() -> Self {
-        cru::sdmmc1_clock_24m();
+        cru::sdmmc_clock_24m(1);
         // As Linux at these speeds: drive at 90 degrees (180 at reset),
         // sample at 0.
-        cru::sdmmc1_phases(1, 0);
+        cru::sdmmc_phases(1, 1, 0);
         grf::sdmmc1();
         Self { base: SDMMC1_BASE }
     }
@@ -183,15 +178,16 @@ impl Host {
         // Half of the 256-word FIFO as both watermarks.
         self.write(FIFOTH, (2 << 28) | (127 << 16) | 128);
         self.write(CTYPE, 0);
-        self.set_clock(400_000)
+        self.set_clock(400_000)?;
+        Ok(())
     }
 
-    /// Sets the card clock to at most `hz`.
+    /// Sets the card clock to at most `hz`, and returns the rate it runs at.
     ///
     /// # Errors
     ///
     /// [`Error::Controller`] if the controller does not take the change.
-    pub fn set_clock(&mut self, hz: u32) -> Result<(), Error> {
+    pub fn set_clock(&mut self, hz: u32) -> Result<u32, Error> {
         // The card clock is BUS_HZ / (2 * CLKDIV), or BUS_HZ when CLKDIV is 0.
         let div = if hz >= BUS_HZ {
             0
@@ -204,7 +200,8 @@ impl Host {
         self.write(CLKSRC, 0);
         self.update_clock()?;
         self.write(CLKENA, 1);
-        self.update_clock()
+        self.update_clock()?;
+        Ok(if div == 0 { BUS_HZ } else { BUS_HZ / (2 * div) })
     }
 
     /// Sets the data bus to 4 lines, or back to 1. The card must be told
@@ -312,24 +309,11 @@ impl Host {
     /// data over.
     fn write_fifo(&mut self, buf: &[u8]) -> Result<(), Error> {
         let end = timer::now_us() + DATA_TIMEOUT_US;
-        let mut words = buf.chunks(4);
-        let mut next = words.next();
+        let mut sent = 0;
         loop {
-            while let Some(chunk) = next {
-                if self.read(STATUS) & STATUS_FIFO_FULL != 0 {
-                    break;
-                }
-                let mut word = [0; 4];
-                word[..chunk.len()].copy_from_slice(chunk);
-                self.write(FIFO, u32::from_le_bytes(word));
-                next = words.next();
-            }
-            self.write(RINTSTS, INT_TXDR);
-            let status = self.read(RINTSTS);
-            data_error(status)?;
-            if status & INT_DATA_OVER != 0 {
-                self.write(RINTSTS, INT_DATA_OVER);
-                return if next.is_none() {
+            sent += self.push(&buf[sent..])?;
+            if self.write_over()? {
+                return if sent == buf.len() {
                     Ok(())
                 } else {
                     Err(Error::Data)
@@ -339,6 +323,74 @@ impl Host {
                 return Err(Error::DataTimeout);
             }
         }
+    }
+
+    /// Starts a write: sends command `index` for `len` bytes in blocks of
+    /// `block_size`, and returns its response without moving any data.
+    /// [`Host::push`] then moves it, as the FIFO takes it: while the FIFO is
+    /// empty the controller stops the card clock, for up to the data
+    /// timeout (about 1.4 s), so the caller may feed it between other work.
+    ///
+    /// # Errors
+    ///
+    /// As [`Host::command`].
+    pub fn start_write(
+        &mut self,
+        index: u8,
+        arg: u32,
+        len: usize,
+        block_size: u16,
+    ) -> Result<[u32; 4], Error> {
+        self.write(CTRL, self.read(CTRL) | CTRL_FIFO_RESET);
+        self.wait(TIMEOUT_US, |h| h.read(CTRL) & CTRL_FIFO_RESET == 0)
+            .ok_or(Error::Controller)?;
+        self.write(BLKSIZ, u32::from(block_size));
+        self.write(BYTCNT, u32::try_from(len).map_err(|_| Error::Data)?);
+        self.send(index, arg, Response::Short, CMD_DAT_EXP | CMD_DAT_WR)
+    }
+
+    /// Puts as much of `data` into the FIFO as it has room for now, a word
+    /// at a time: the bytes it took.
+    ///
+    /// # Errors
+    ///
+    /// The data error the controller reports, if any.
+    pub fn push(&mut self, data: &[u8]) -> Result<usize, Error> {
+        data_error(self.read(RINTSTS))?;
+        let mut taken = 0;
+        for chunk in data.chunks(4) {
+            if self.read(STATUS) & STATUS_FIFO_FULL != 0 {
+                break;
+            }
+            let mut word = [0; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write(FIFO, u32::from_le_bytes(word));
+            taken += chunk.len();
+        }
+        self.write(RINTSTS, INT_TXDR);
+        Ok(taken)
+    }
+
+    /// Whether the write's data is over: all of it sent, and the card's CRC
+    /// status back.
+    ///
+    /// # Errors
+    ///
+    /// The data error the controller reports, if any.
+    pub fn write_over(&mut self) -> Result<bool, Error> {
+        let status = self.read(RINTSTS);
+        data_error(status)?;
+        if status & INT_DATA_OVER != 0 {
+            self.write(RINTSTS, INT_DATA_OVER);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Whether the card holds data line 0 low: busy programming.
+    #[must_use]
+    pub fn card_busy(&self) -> bool {
+        self.read(STATUS) & STATUS_DATA_BUSY != 0
     }
 
     fn send(
@@ -432,6 +484,72 @@ impl Host {
 
     fn write(&self, reg: usize, value: u32) {
         mmio::write(self.base + reg, value);
+    }
+}
+
+/// The controller half of an SD memory card driver: see [`crate::sd`].
+impl sd::Bus for Host {
+    type Error = Error;
+
+    fn timed_out(error: &Error) -> bool {
+        *error == Error::ResponseTimeout
+    }
+
+    fn first_command(&mut self, index: u8, arg: u32) -> Result<[u32; 4], Error> {
+        Host::first_command(self, index, arg)
+    }
+
+    fn command(&mut self, index: u8, arg: u32, response: Response) -> Result<[u32; 4], Error> {
+        Host::command(self, index, arg, response)
+    }
+
+    fn data_command(
+        &mut self,
+        index: u8,
+        arg: u32,
+        response: Response,
+        data: Data<'_>,
+        block_size: u16,
+    ) -> Result<[u32; 4], Error> {
+        Host::data_command(self, index, arg, response, data, block_size)
+    }
+
+    fn start_write(
+        &mut self,
+        index: u8,
+        arg: u32,
+        len: usize,
+        block_size: u16,
+    ) -> Result<[u32; 4], Error> {
+        Host::start_write(self, index, arg, len, block_size)
+    }
+
+    fn push(&mut self, data: &[u8]) -> Result<usize, Error> {
+        Host::push(self, data)
+    }
+
+    fn write_over(&mut self) -> Result<bool, Error> {
+        Host::write_over(self)
+    }
+
+    fn card_busy(&mut self) -> bool {
+        Host::card_busy(self)
+    }
+
+    fn set_clock(&mut self, hz: u32) -> Result<u32, Error> {
+        Host::set_clock(self, hz)
+    }
+
+    fn set_bus_width_4(&mut self, four: bool) {
+        Host::set_bus_width_4(self, four);
+    }
+
+    fn now_us(&self) -> u64 {
+        timer::now_us()
+    }
+
+    fn delay_us(&mut self, us: u64) {
+        timer::delay_us(us);
     }
 }
 

@@ -49,6 +49,8 @@ const LSR_ERRORS: u32 = 0b1_1110;
 const LSR_THR_EMPTY: u32 = 1 << 5;
 const LSR_TX_IDLE: u32 = 1 << 6;
 const USR_BUSY: u32 = 1 << 0;
+/// The transmit FIFO has room for a byte.
+const USR_TFNF: u32 = 1 << 1;
 
 /// The registers of one UART, behind the per-UART types.
 #[derive(Clone, Copy)]
@@ -75,6 +77,14 @@ impl Regs {
     fn write_byte(self, byte: u8) {
         while mmio::read(self.base + LSR) & LSR_THR_EMPTY == 0 {}
         mmio::write(self.base + RBR_THR_DLL, u32::from(byte));
+    }
+
+    fn try_write_byte(self, byte: u8) -> bool {
+        if mmio::read(self.base + USR) & USR_TFNF == 0 {
+            return false;
+        }
+        mmio::write(self.base + RBR_THR_DLL, u32::from(byte));
+        true
     }
 
     fn read_byte(self) -> Option<u8> {
@@ -120,6 +130,14 @@ impl Uart2 {
         self.regs.write_byte(byte);
     }
 
+    /// Sends one byte if the transmit FIFO has room, without waiting:
+    /// whether it went. For a program that must not stall, such as one
+    /// streaming audio, whose rings outlast a byte but not a line.
+    #[must_use]
+    pub fn try_write_byte(&mut self, byte: u8) -> bool {
+        self.regs.try_write_byte(byte)
+    }
+
     /// Returns a received byte, if one is waiting.
     #[must_use]
     pub fn read_byte(&mut self) -> Option<u8> {
@@ -139,6 +157,83 @@ impl fmt::Write for Uart2 {
                 self.write_byte(b'\r');
             }
             self.write_byte(byte);
+        }
+        Ok(())
+    }
+}
+
+/// Console output waiting for [`Uart2`], for a program that must not stall
+/// on it: lines are written here, and [`Backlog::drain`] hands the UART
+/// what its FIFO takes, between the program's other work. A line printed
+/// in one go takes about 15 ms at 115,200 baud, longer than a USB audio
+/// stream's queue lasts. What does not fit is dropped, and counted.
+pub struct Backlog {
+    bytes: [u8; 1024],
+    start: usize,
+    fill: usize,
+    dropped: usize,
+}
+
+impl Backlog {
+    /// Empty.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            bytes: [0; 1024],
+            start: 0,
+            fill: 0,
+            dropped: 0,
+        }
+    }
+
+    fn push(&mut self, byte: u8) {
+        let capacity = self.bytes.len();
+        if self.fill == capacity {
+            self.dropped += 1;
+            return;
+        }
+        self.bytes[(self.start + self.fill) % capacity] = byte;
+        self.fill += 1;
+    }
+
+    /// Hand `uart` what its FIFO takes now, without waiting.
+    pub fn drain(&mut self, uart: &mut Uart2) {
+        while self.fill > 0 && uart.try_write_byte(self.bytes[self.start]) {
+            self.start = (self.start + 1) % self.bytes.len();
+            self.fill -= 1;
+        }
+    }
+
+    /// Send everything waiting, waiting for `uart`: once nothing else
+    /// needs the processor.
+    pub fn finish(&mut self, uart: &mut Uart2) {
+        while self.fill > 0 {
+            uart.write_byte(self.bytes[self.start]);
+            self.start = (self.start + 1) % self.bytes.len();
+            self.fill -= 1;
+        }
+    }
+
+    /// Bytes dropped because the backlog was full.
+    #[must_use]
+    pub const fn dropped(&self) -> usize {
+        self.dropped
+    }
+}
+
+impl Default for Backlog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Write for Backlog {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for byte in s.bytes() {
+            if byte == b'\n' {
+                self.push(b'\r');
+            }
+            self.push(byte);
         }
         Ok(())
     }

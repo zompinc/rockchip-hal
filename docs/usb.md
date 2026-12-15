@@ -41,7 +41,7 @@ After a run of `dram-usb-serial`, the next hibernate once left the boot ROM unab
 
 The ZERO 3W's second USB-C port belongs to a second DWC3, `usbhost` at `0xfd000000`, which Linux runs in host mode over USB2 PHY 0's host port and, for USB 3, combo PHY 0. The boot ROM leaves it powered (the pipe domain), clocked (`CRU_CLKGATE_CON10`) and out of reset, but in device mode (`GCTL` `0x30c12004`), with its USB 3 port on (`PIPE_GRF + 0x144` `0x1100`). The PHY's host port is already as Linux sets it (`USB2PHY_GRF + 0x04` `0x1d2`, suspend controlled by the controller). `usb-host-regs` prints all this, reading the controller only once its power, clocks and reset allow it.
 
-`usb_host::power_up` turns the USB 3 port off (`0x0181`, as Linux does on the OTG controller), resets the core into host mode and sets `GUSB2PHYCFG` for the PHY's 16-bit UTMI (PHYIF 1, turnaround 5, Linux's `utmi_wide`; out of reset it is set for 8 bits, and every transaction failed). It also shrinks the DDR firewall's region 0 (`0xfe200000`) to the first 1 MiB, as TF-A's `sgrf_init` does: the boot ROM leaves it over all of DRAM as secure, and the controller, a non-secure master, got a bus error (`GBUSERRADDR`) on its first DMA, halting with `USBSTS` HSE and HCE. A full-speed mouse (`3554:f55e`) enumerates with both fixes, on 2026-12-08.
+`usb_host::power_up` turns the USB 3 port off (`0x0181`, as Linux does on the OTG controller), resets the core into host mode and sets `GUSB2PHYCFG` for the PHY's 16-bit UTMI (PHYIF 1, turnaround 5, Linux's `utmi_wide`; out of reset it is set for 8 bits, and every transaction failed). It also shrinks the DDR firewall's region 0 (`0xfe200000`) to one unused 128 KiB block at 64 MiB, above the programs' stack (TF-A's `sgrf_init` shrinks it to the first 1 MiB, but a program's own buffers are there): the boot ROM leaves it over all of DRAM as secure, and the controller, a non-secure master, got a bus error (`GBUSERRADDR`) on its first DMA, halting with `USBSTS` HSE and HCE. A full-speed mouse (`3554:f55e`) enumerates with both fixes, on 2026-12-08.
 
 The host port's CC pins belong to an ET7301B (an FUSB302 work-alike, U6 on sheet 17 of the V1.11 schematic) at `0x22` on I2C3's M1 pins; the power port's have plain 5.1 kΩ pull-downs. The ET7301B powers up with its pull-downs on, so the port says it is a device: a phone plugged in makes itself the host (the T90 did), and a hub waits. `typec::source` switches it to its pull-ups (Rp), as a host's port; with nothing plugged in both pins then read above 2.65 V. VBUS is always on (U11's enable is tied high), 4.6 to 5 V from the PC. The pull-ups advertise 1.5 A: with the default USB current the T90 makes itself the source and host on this port (it is a sink and device on a PC), and it turns sink only when the CC pins open for a moment and come back with 1.5 A. So `source` opens them for 1 s first, unless the controller already advertises 1.5 A: it keeps its registers while the board has power, and the device chose its role then. The ET7301B's pull-ups are weaker than the FUSB302's: into the T90's Rd, `HOST_CUR` 01 reads 0.42 V, 10 (the FUSB302's 1.5 A) only 0.59 V, which a sink still takes as default current, and 11 0.92 V, the 1.5 A level, so `source` sets 11 (measured with `dram-typec-probe`, which reads the CC pins through the controller's comparator). After a detach the T90 does not always come up as the device: once it connected and failed its first transfer, and once it turned host again about 1 s after attaching. So when nothing has been set up on the port 5 s after start, `dram-usb-host` detaches again (`typec::detach`), at most three times; from a T90 that came up as the host it needed one. An I2C3 write that follows a read must clear `MRXADDR` first: the read leaves its address marked valid, and the write's START is then sometimes never sent.
 
@@ -58,3 +58,50 @@ cargo run --release --features usb --bin dram-usb-host -- --until "usb-host: don
 ```
 
 The board runs from the PC's USB port. The device tree names no switchable regulator for the host port, so its VBUS is likely the same 5 V, and a phone that charges from it would add its draw to the PC port's; not measured.
+
+## USB audio earphones on the host port
+
+`uac::Headset` reads a USB Audio Class 2.0 device's configuration, every alternate setting of it: the audio control interface's clock sources, terminals and feature units, and for each direction the first streaming setting with 16-bit samples. `uac` also has the class requests to set a clock's rate and a feature unit's mute, and `SET_INTERFACE`. ferrix's xHCI driver moves the samples on isochronous endpoints (`open_iso`, `iso_write`, `iso_read`), which are on its `feature/xhci-isochronous` branch and not published yet.
+
+```sh
+cargo run --release --features usb --bin dram-usb-earphones -- --until "usb-earphones: done|usb-earphones: failed" --timeout 90
+```
+
+`dram-usb-earphones` waits for a device on the host port, sets both clocks to 48 kHz, unmutes both paths, opens both endpoints and selects their alternate settings. It then plays a 1 kHz tone at -30 dBFS into the earpiece for 20 s and reads the microphone. Each second it prints the packets each way, the intervals missed, and the microphone's peak, RMS and mean in 16-bit counts.
+
+The call recorder's earphones (LUDOS USB-C, `3302:3b77`, high speed): a microphone on interface 1, alternate setting 1 (isochronous IN `0x83`, 24 bytes, stereo 16-bit), and an earpiece on interface 2, alternate settings 1 to 9 (isochronous OUT `0x03`; setting 1 is 16-bit stereo, 48 bytes). Both endpoints are synchronous and run every microframe, so the host's frames pace them, six frames each at 48 kHz, with no feedback. Each path has its own programmable clock source (1 and 2) and a feature unit with mute and volume (4 and 7). A HID interface (3) carries the buttons.
+
+On 2026-12-14 `dram-usb-earphones` moved 8000 packets a second each way for 20 s: 160031 out with nothing missed, 160024 in with 1 interval missed at the start. Both clocks read back 48000 Hz. The microphone in a quiet room read an RMS of about 73 (-53 dBFS) with a mean of about 63, the DC offset the call recorder's Linux prototype also filters out.
+
+`dram-call-bridge` joins the two sides: the board is a USB headset on the OTG port and drives the earphones on the host port, and moves audio between them for two minutes. The microphone is averaged to mono, high-passed and raised by 12 dB. Feedback steers the downlink, and a repeated or skipped sample catches what feedback does not: Windows follows it only part of the way. Each 10 s it prints both buffers' levels, the feedback, and what was dropped, missed and slipped.
+
+```sh
+cargo run --release --features usb --bin dram-call-bridge -- --until "call-bridge: done|call-bridge: failed" --timeout 180
+```
+
+On 2026-12-14, with the PC as the phone, 90 s of a tone went through with neither buffer running dry and nothing dropped or missed.
+
+## Booting from an SD card
+
+`rockchip-run <elf> --sd-image FILE` writes a card image the boot ROM boots on its own: Rockchip's RKNS v2 header at sector 64 (as U-Boot's `rkcommon.c` writes it: SHA-256 over each image and the header), then the DDR blob and the program, which the boot ROM loads at the start of DRAM as in MaskROM mode. The checks matched the header of a Radxa OS card, byte for byte in format. Write the image to a card with nothing else on it; its first 64 sectors are zeros, so it also clears the partition table.
+
+Booted so, the boot ROM never starts its USB, and the OTG port's device needs two things MaskROM mode had done for it (2026-12-14, `dram-usb-regs` against the table above):
+
+- **The DDR firewall.** In MaskROM mode the OTG controller is evidently a secure master; from SD it is not, and with region 0 over the first 1 MiB, where a program's buffers are, its event writes failed: the PC saw a device attach that answered nothing ("USB device not recognized") and the program saw no event at all. Moving region 0 to an unused block fixed it.
+- **The PHY's settings**, which `usb::set_up_phy` writes as the boot ROM leaves them: a 16-bit UTMI, the USB 3 clock domain run from the USB 2 PHY's clock (`GUCTL1` bit 26), the USB 3 port off. Not yet tested without them.
+
+`dram-call-bridge` booted from a card in about a second and bridged the PC to the earphones as it does through the loader.
+
+Swapping devices on the host port while the board runs hung the resident loader once (2026-12-14): its port stayed listed, and would not open. Plug and unplug on the host port with the board off.
+
+## A USB audio headset
+
+`usb::audio::Headset` is a USB Audio Class 2.0 function: what a phone sees when it is plugged into the call recorder. One mono 48 kHz 16-bit stream each way, each opened and closed by its interface's alternate setting: the downlink (isochronous OUT, asynchronous, with a feedback endpoint so the host follows the device's clock) and the uplink (isochronous IN). Its layout mirrors the Linux `f_uac2` gadget that worked with an Android phone in the call recorder's Linux prototype, without the feature units, and with headphone and microphone terminal types instead of a speaker, which Android classes as a headset. It needs ferrix's isochronous endpoints (`feature/dwc3-isochronous`), which are not published yet.
+
+```sh
+cargo run --release --features usb --bin dram-usb-audio -- --until "usb-audio: done|usb-audio: failed" --timeout 660
+```
+
+`dram-usb-audio` sends back what it hears: the PC plays into "Call Recorder" and records from it at once, and hears itself about 15 ms late. It prints the packets each way and the intervals missed each second, for ten minutes. A PC that makes the device its default audio input and output when it appears needs them put back afterwards.
+
+On 2026-12-14 a Windows PC played a 1 kHz tone into it for 60 s and recorded it back through WDM-KS: every packet came back, 1000 a second each way at high speed, with nothing missed and no gap in the tone. Record through WDM-KS or exclusive WASAPI: Windows' shared-mode capture runs its voice processing, which faded the steady tone to silence within a second. The console's lines wait in a buffer and go out a byte at a time between USB events, because a line printed in one go took about 15 ms at 115,200 baud, longer than the 12 ms the rings hold, and the uplink lost 4 ms each second.

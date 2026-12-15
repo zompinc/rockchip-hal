@@ -13,7 +13,7 @@ use rockchip_hal::{
     uart::{CONSOLE_BAUD, Uart2},
     usb::{
         self, DmaArea, Dwc3, Timer,
-        ferrix_dwc3::{Controller, Parts, layout::AREA_BYTES},
+        dwc3_device::{Controller, Parts, layout::AREA_BYTES},
         serial::{DATA_IN, DATA_OUT, SerialPort},
     },
 };

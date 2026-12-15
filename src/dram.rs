@@ -17,6 +17,24 @@ pub const UNCACHED_SIZE: usize = 1 << 21;
 /// loader are above.
 pub const PROGRAM_END: usize = UNCACHED;
 
+/// The DDR firewall's region 0: its top and base, in 128 KiB blocks.
+const FIREWALL_DDR_RGN0: usize = 0xfe20_0000;
+/// Region 0 as the one block at 64 MiB, just above the programs' stack
+/// (`link-dram.x`), which nothing uses: top and base both block 512.
+const RGN0_UNUSED_BLOCK: u32 = (512 << 16) | 512;
+
+/// Lets non-secure DMA masters (the USB controllers) at DRAM. The boot ROM
+/// leaves the DDR firewall's region 0 over all of DRAM, as secure, and a
+/// non-secure master gets bus errors on its first DMA: the host controller
+/// always, the OTG controller when booted from an SD card (in MaskROM mode
+/// the boot ROM makes it secure). TF-A's `sgrf_init` shrinks the region to
+/// the first 1 MiB before Linux runs, but a program's own buffers are
+/// there; this shrinks it to one unused block. It stays so until the chip
+/// resets.
+pub fn open_firewall() {
+    mmio::write(FIREWALL_DDR_RGN0, RGN0_UNUSED_BLOCK);
+}
+
 /// `PMU_GRF_OS_REG0` to `11`: scratch registers that survive a reset. The DDR
 /// blob describes the DRAM it found in `OS_REG2` and `OS_REG3`, which U-Boot's
 /// `rockchip_sdram_size` decodes.

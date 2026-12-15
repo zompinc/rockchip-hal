@@ -25,13 +25,21 @@ sha1 = { version = "0.10", default-features = false, optional = true }
 hmac = { version = "0.12", optional = true }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], optional = true }
 aes = { version = "0.8", optional = true }
-# The `usb-device` feature: ferrix's DWC3 device-mode driver (MIT; not on
-# crates.io, so a pinned commit), which `usb` gives the RK3566's registers,
-# memory and timer.
-ferrix-dwc3 = { git = "https://github.com/ferrix-os/ferrix", rev = "e29336d25a0a1a094218688e708e8c7a57b8664d", optional = true }
-# The `usb-host` feature: ferrix's xHCI host logic (MIT, the same commit),
-# which `usb::host` gives the host port's registers, memory and timer.
-ferrix-usb-host = { git = "https://github.com/ferrix-os/ferrix", rev = "e29336d25a0a1a094218688e708e8c7a57b8664d", optional = true }
+# The `slots` feature: A/B program slots on the SD card, a boot log and
+# trial boots (`slots`).
+ab-boot = { git = "https://github.com/zompinc/ab-boot", rev = "86b9c692659f0cb04ac9492fdeee526d8bdd0b47", optional = true }
+# The `usb-device` feature: the DWC3 device-mode driver from Zomp's
+# usb-drivers (MIT, taken from ferrix; not on crates.io, so a pinned
+# commit), which `usb` gives the RK3566's registers, memory and timer.
+dwc3-device = { git = "https://github.com/zompinc/usb-drivers", rev = "c32ad3771a89ab90b856c0d37d4b7cddf822176c", optional = true }
+# The `usb-host` feature: the xHCI host logic from usb-drivers (the same
+# commit), which `usb::host` gives the host port's registers, memory and
+# timer.
+xhci-host = { git = "https://github.com/zompinc/usb-drivers", rev = "c32ad3771a89ab90b856c0d37d4b7cddf822176c", optional = true }
+
+[dev-dependencies]
+# Reads the FAT32 volumes `fat32`'s tests make, as a PC would.
+fatfs = "0.3"
 
 [features]
 default = ["rt"]
@@ -44,10 +52,12 @@ embedded-io = ["dep:embedded-io", "dep:embedded-io-async"]
 critical-section = ["dep:critical-section"]
 # WPA2-Personal's four-way handshake, access point side (`wpa`).
 wpa = ["dep:sha1", "dep:hmac", "dep:pbkdf2", "dep:aes"]
-# The OTG port in device mode (`usb`), through ferrix's DWC3 driver.
-usb-device = ["dep:ferrix-dwc3"]
-# The host port (`usb::host`), through ferrix's xHCI driver.
-usb-host = ["dep:ferrix-usb-host"]
+# Program slots on the SD card through ab-boot (`slots`).
+slots = ["dep:ab-boot"]
+# The OTG port in device mode (`usb`), through usb-drivers' DWC3 driver.
+usb-device = ["dep:dwc3-device"]
+# The host port (`usb::host`), through usb-drivers' xHCI driver.
+usb-host = ["dep:xhci-host"]
 
 [lints]
 workspace = true

@@ -1,0 +1,801 @@
+//! FAT32 for recordings: a partition after the boot area, formatting it,
+//! and files that only grow, written a cluster at a time.
+//!
+//! The card's first 80 MiB hold the boot ROM's idblock, the boot log and
+//! the program slots ([`crate::slots`]), none of them in the partition
+//! table. [`partition`] finds, and [`make_partition`] writes, one FAT32
+//! partition (type `0x0C`) from [`PARTITION_START`] to the end of the card,
+//! which a PC mounts as an ordinary drive. [`format`] formats it as
+//! Microsoft's FAT specification does, with the data area aligned to 4 MiB,
+//! the erase unit of most cards.
+//!
+//! [`Volume`] keeps files in the root directory only, with 8.3 names, and
+//! no time stamps (there is no clock): enough for one file per call. A
+//! file's data goes straight to the clusters [`Volume::allocate`] hands out,
+//! written by the caller in whatever way suits it; the FAT and the
+//! directory entry change only in memory, and come out as block writes
+//! ([`Volume::take_write`]) when the caller [`Volume::commit`]s. So nothing
+//! here writes while a file grows, and a caller that must not stall can put
+//! those writes in the same queue as its data. Reads are synchronous, and
+//! small: a FAT block every 4 MiB of data, a directory block per file.
+//!
+//! Nothing here knows the RK3566; the card is behind [`Disk`].
+
+use core::fmt;
+
+use crate::sd::{BLOCK_SIZE, Block};
+
+/// Where the partition starts: 80 MiB, past the program slots, in blocks.
+pub const PARTITION_START: u64 = 80 * 2048;
+/// Blocks in 4 MiB: what the data area is aligned to.
+const ALIGN: u64 = 8192;
+/// Reserved blocks before the FATs, at least: the boot sector, `FSInfo` and
+/// their backups.
+const MIN_RESERVED: u64 = 32;
+const FATS: u32 = 2;
+/// The FAT's end-of-chain mark, and what makes a FAT entry free.
+const EOC: u32 = 0x0FFF_FFFF;
+const FREE: u32 = 0;
+const ENTRY_MASK: u32 = 0x0FFF_FFFF;
+/// FAT entries in a block.
+#[expect(clippy::cast_possible_truncation, reason = "128")]
+const PER_BLOCK: u32 = (BLOCK_SIZE / 4) as u32;
+/// Directory entries in a block.
+const DIR_PER_BLOCK: usize = BLOCK_SIZE / 32;
+/// The date of every entry: 1980-01-01, as there is no clock.
+const DATE: u16 = (1 << 5) | 1;
+const ATTR_ARCHIVE: u8 = 0x20;
+const ATTR_VOLUME: u8 = 0x08;
+const ATTR_LONG_NAME: u8 = 0x0F;
+/// Pending block writes [`Volume`] holds at most.
+const QUEUE: usize = 8;
+
+/// A device of 512-byte blocks.
+pub trait Disk {
+    /// What a failed transfer reports.
+    type Error: Copy + fmt::Debug;
+
+    /// Its size in blocks.
+    fn blocks(&self) -> u64;
+
+    /// Reads `buf.len()` blocks from block `start`.
+    ///
+    /// # Errors
+    ///
+    /// The device's.
+    fn read(&mut self, start: u64, buf: &mut [Block]) -> Result<(), Self::Error>;
+
+    /// Writes `buf` from block `start`, and returns once it is stored.
+    ///
+    /// # Errors
+    ///
+    /// The device's.
+    fn write(&mut self, start: u64, buf: &[Block]) -> Result<(), Self::Error>;
+}
+
+impl<B: crate::sd::Bus> Disk for crate::sd::Card<B> {
+    type Error = crate::sd::Error<B::Error>;
+
+    fn blocks(&self) -> u64 {
+        crate::sd::Card::blocks(self)
+    }
+
+    fn read(&mut self, start: u64, buf: &mut [Block]) -> Result<(), Self::Error> {
+        crate::sd::Card::read(self, start, buf)
+    }
+
+    fn write(&mut self, start: u64, buf: &[Block]) -> Result<(), Self::Error> {
+        crate::sd::Card::write(self, start, buf)
+    }
+}
+
+/// What can go wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error<E> {
+    /// The device failed.
+    Disk(E),
+    /// No FAT32 partition, or not one this module reads.
+    NoFileSystem,
+    /// The device is too small for a partition after the boot area.
+    TooSmall,
+    /// No free cluster left.
+    Full,
+    /// No free entry in the root directory.
+    DirectoryFull,
+    /// Pending writes would overflow the queue: take them first.
+    QueueFull,
+}
+
+impl<E> From<E> for Error<E> {
+    fn from(e: E) -> Self {
+        Self::Disk(e)
+    }
+}
+
+impl<E: fmt::Debug> fmt::Display for Error<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disk(e) => write!(f, "disk: {e:?}"),
+            Self::NoFileSystem => f.write_str("no FAT32 partition"),
+            Self::TooSmall => f.write_str("the card is too small for recordings"),
+            Self::Full => f.write_str("the card is full"),
+            Self::DirectoryFull => f.write_str("the root directory is full"),
+            Self::QueueFull => f.write_str("too many writes pending"),
+        }
+    }
+}
+
+fn u16_at(b: &Block, at: usize) -> u16 {
+    u16::from_le_bytes([b[at], b[at + 1]])
+}
+
+fn u32_at(b: &Block, at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+fn put16(b: &mut [u8], at: usize, v: u16) {
+    b[at..at + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put32(b: &mut [u8], at: usize, v: u32) {
+    b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// A block number as the 32 bits the on-disk structures hold.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "callers keep below 2 TiB, the MBR's limit"
+)]
+const fn lba(v: u64) -> u32 {
+    v as u32
+}
+
+/// The FAT32 partition in the MBR, if there is one: its first block and
+/// size in blocks.
+///
+/// # Errors
+///
+/// If the read fails.
+pub fn partition<D: Disk>(disk: &mut D) -> Result<Option<(u64, u64)>, D::Error> {
+    let mut mbr = [[0; BLOCK_SIZE]];
+    disk.read(0, &mut mbr)?;
+    let mbr = &mbr[0];
+    if mbr[510..512] != [0x55, 0xAA] {
+        return Ok(None);
+    }
+    Ok((0..4).find_map(|i| {
+        let entry = 446 + 16 * i;
+        let start = u64::from(u32_at(mbr, entry + 8));
+        let size = u64::from(u32_at(mbr, entry + 12));
+        (matches!(mbr[entry + 4], 0x0B | 0x0C) && size > 0).then_some((start, size))
+    }))
+}
+
+/// Writes an MBR with one FAT32 partition, from [`PARTITION_START`] to the
+/// end of the card (to a whole 4 MiB), and clears a GPT header behind it.
+/// What was in the partition table is gone; the boot area is untouched.
+/// `signature` is the disk's ID in the MBR, which Windows tells disks
+/// apart by: not zero.
+///
+/// # Errors
+///
+/// [`Error::TooSmall`] for a device with less than 64 MiB after the boot
+/// area, or the device's error.
+pub fn make_partition<D: Disk>(
+    disk: &mut D,
+    signature: u32,
+) -> Result<(u64, u64), Error<D::Error>> {
+    let end = (disk.blocks().min(u64::from(u32::MAX)) / ALIGN) * ALIGN;
+    if end < PARTITION_START + 16 * ALIGN {
+        return Err(Error::TooSmall);
+    }
+    let size = end - PARTITION_START;
+    let mut blocks = [[0; BLOCK_SIZE]; 2];
+    let mbr = &mut blocks[0];
+    let entry = 446;
+    // Not bootable; CHS fields saturated, as for any partition past 8 GB.
+    mbr[entry + 1..entry + 4].copy_from_slice(&[0xFE, 0xFF, 0xFF]);
+    mbr[entry + 4] = 0x0C;
+    mbr[entry + 5..entry + 8].copy_from_slice(&[0xFE, 0xFF, 0xFF]);
+    put32(mbr, entry + 8, lba(PARTITION_START));
+    put32(mbr, entry + 12, lba(size));
+    put32(mbr, 440, signature.max(1));
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    disk.write(0, &blocks)?;
+    Ok((PARTITION_START, size))
+}
+
+/// Blocks a cluster for a FAT32 volume of `blocks`, as Microsoft's table
+/// gives them: 4 KiB up to 8 GB, 8 KiB to 16 GB, 16 KiB to 32 GB, then 32 KiB.
+const fn cluster_blocks(blocks: u64) -> u32 {
+    if blocks <= 16_777_216 {
+        8
+    } else if blocks <= 33_554_432 {
+        16
+    } else if blocks <= 67_108_864 {
+        32
+    } else {
+        64
+    }
+}
+
+/// The layout [`format`] gives `blocks` blocks from `start`: reserved
+/// blocks, blocks a FAT, blocks a cluster, and clusters.
+fn layout(start: u64, blocks: u64) -> (u64, u32, u32, u32) {
+    let per_cluster = cluster_blocks(blocks);
+    // Microsoft's FAT size, then reserved blocks enough to put the data
+    // area on a 4 MiB boundary of the card.
+    // Microsoft's (256 * per_cluster + FATS) / 2: blocks of data and FAT
+    // that one FAT block covers.
+    let covered = 128 * u64::from(per_cluster) + u64::from(FATS) / 2;
+    let fat_blocks = (blocks - MIN_RESERVED).div_ceil(covered);
+    let fats = u64::from(FATS) * fat_blocks;
+    let data = (start + MIN_RESERVED + fats).div_ceil(ALIGN) * ALIGN;
+    let reserved = data - start - fats;
+    let clusters = (blocks - reserved - fats) / u64::from(per_cluster);
+    #[expect(clippy::cast_possible_truncation, reason = "below 2^28 entries")]
+    (
+        reserved,
+        fat_blocks as u32,
+        per_cluster,
+        clusters.min(u64::from(ENTRY_MASK - 16)) as u32,
+    )
+}
+
+/// Formats `blocks` blocks from block `start` as FAT32, labelled `label`:
+/// the boot sector and `FSInfo` with their backups, zeroed FATs and an
+/// empty root directory. Zeroing the FATs is most of it: 15 MB for 64 GB.
+/// `progress` runs between writes, for a watchdog.
+///
+/// # Errors
+///
+/// [`Error::TooSmall`] below 65525 clusters, or the device's error.
+pub fn format<D: Disk>(
+    disk: &mut D,
+    start: u64,
+    blocks: u64,
+    label: [u8; 11],
+    serial: u32,
+    mut progress: impl FnMut(),
+) -> Result<(), Error<D::Error>> {
+    let (reserved, fat_blocks, per_cluster, clusters) = layout(start, blocks);
+    if clusters < 65_525 {
+        return Err(Error::TooSmall);
+    }
+    let mut boot = [0u8; BLOCK_SIZE];
+    boot[0..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+    boot[3..11].copy_from_slice(b"MSWIN4.1");
+    put16(&mut boot, 11, 512);
+    #[expect(clippy::cast_possible_truncation, reason = "at most 64")]
+    {
+        boot[13] = per_cluster as u8;
+    }
+    #[expect(clippy::cast_possible_truncation, reason = "below 4 MiB of blocks")]
+    put16(&mut boot, 14, reserved as u16);
+    #[expect(clippy::cast_possible_truncation, reason = "2")]
+    {
+        boot[16] = FATS as u8;
+    }
+    boot[21] = 0xF8;
+    put16(&mut boot, 24, 63);
+    put16(&mut boot, 26, 255);
+    put32(&mut boot, 28, lba(start));
+    put32(&mut boot, 32, lba(blocks));
+    put32(&mut boot, 36, fat_blocks);
+    put32(&mut boot, 44, 2); // the root directory's cluster
+    put16(&mut boot, 48, 1); // FSInfo
+    put16(&mut boot, 50, 6); // the backup boot sector
+    boot[64] = 0x80;
+    boot[66] = 0x29;
+    put32(&mut boot, 67, serial);
+    boot[71..82].copy_from_slice(&label);
+    boot[82..90].copy_from_slice(b"FAT32   ");
+    boot[510] = 0x55;
+    boot[511] = 0xAA;
+    let mut info = [0u8; BLOCK_SIZE];
+    put32(&mut info, 0, 0x4161_5252);
+    put32(&mut info, 484, 0x6141_7272);
+    // Free count and next free cluster unknown: a PC works them out.
+    put32(&mut info, 488, u32::MAX);
+    put32(&mut info, 492, u32::MAX);
+    put32(&mut info, 508, 0xAA55_0000);
+
+    // Zero the reserved area's first blocks, the FATs and the root
+    // directory's cluster, then write the structures over them.
+    let zeros = [[0u8; BLOCK_SIZE]; 32];
+    let fat_start = start + reserved;
+    let root = fat_start + u64::from(FATS) * u64::from(fat_blocks);
+    for (from, len) in [
+        (start, 16),
+        (fat_start, u64::from(FATS) * u64::from(fat_blocks)),
+        (root, u64::from(per_cluster)),
+    ] {
+        let mut at = from;
+        while at < from + len {
+            let n = (from + len - at).min(zeros.len() as u64);
+            #[expect(clippy::cast_possible_truncation, reason = "at most 32")]
+            disk.write(at, &zeros[..n as usize])?;
+            at += n;
+            progress();
+        }
+    }
+    let mut fat = [0u8; BLOCK_SIZE];
+    put32(&mut fat, 0, 0x0FFF_FFF8);
+    put32(&mut fat, 4, EOC);
+    put32(&mut fat, 8, EOC);
+    for copy in 0..u64::from(FATS) {
+        disk.write(fat_start + copy * u64::from(fat_blocks), &[fat])?;
+    }
+    let mut dir = [0u8; BLOCK_SIZE];
+    dir[0..11].copy_from_slice(&label);
+    dir[11] = ATTR_VOLUME;
+    put16(&mut dir, 24, DATE);
+    disk.write(root, &[dir])?;
+    disk.write(start + 1, &[info])?;
+    disk.write(start + 7, &[info])?;
+    disk.write(start + 6, &[boot])?;
+    disk.write(start, &[boot])?;
+    Ok(())
+}
+
+/// A block to write, which [`Volume::take_write`] hands out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Write {
+    /// Where.
+    pub block: u64,
+    /// What.
+    pub data: Block,
+}
+
+impl fmt::Debug for Write {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Write({})", self.block)
+    }
+}
+
+/// One FAT block, held while files grow.
+#[derive(Clone, Copy)]
+struct Cached {
+    /// Its index within the FAT.
+    index: u32,
+    data: Block,
+    dirty: bool,
+}
+
+/// A file that grows.
+#[derive(Clone, Copy)]
+pub struct File {
+    /// Its directory entry: the block, a copy of it, and the entry's index.
+    dir_block: u64,
+    dir: Block,
+    entry: usize,
+    first: u32,
+    last: u32,
+}
+
+impl File {
+    /// Its first block on the card, once it has a cluster.
+    #[must_use]
+    pub fn first_cluster(&self) -> u32 {
+        self.first
+    }
+}
+
+/// A mounted FAT32 volume.
+pub struct Volume {
+    fat_start: u64,
+    fat_blocks: u32,
+    data_start: u64,
+    per_cluster: u32,
+    /// The highest cluster number.
+    max: u32,
+    root: u32,
+    /// Where the next free cluster is looked for.
+    hint: u32,
+    cache: Option<Cached>,
+    /// The next free directory entry: its block and index.
+    free_entry: Option<(u64, usize)>,
+    /// The highest number in a name made with [`Volume::numbered`] so far.
+    last_number: u32,
+    queue: [Option<Write>; QUEUE],
+}
+
+impl Volume {
+    /// Mounts the FAT32 volume at block `start`, and scans the root
+    /// directory for a free entry and the highest numbered name with
+    /// `prefix` (as [`Volume::numbered`] makes them).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoFileSystem`] if the boot sector is not FAT32's, or the
+    /// device's error.
+    pub fn open<D: Disk>(
+        disk: &mut D,
+        start: u64,
+        prefix: &[u8; 4],
+    ) -> Result<Self, Error<D::Error>> {
+        let mut b = [[0; BLOCK_SIZE]];
+        disk.read(start, &mut b)?;
+        let boot = &b[0];
+        let fat_blocks = u32_at(boot, 36);
+        let per_cluster = u32::from(boot[13]);
+        let fats = u32::from(boot[16]);
+        let fat32 = boot[510..512] == [0x55, 0xAA]
+            && u16_at(boot, 11) == 512
+            && per_cluster.is_power_of_two()
+            && fats > 0
+            && u16_at(boot, 17) == 0
+            && fat_blocks > 0;
+        if !fat32 {
+            return Err(Error::NoFileSystem);
+        }
+        let fat_start = start + u64::from(u16_at(boot, 14));
+        let data_start = fat_start + u64::from(fats) * u64::from(fat_blocks);
+        let total = u64::from(u32_at(boot, 32));
+        let clusters = (start + total).saturating_sub(data_start) / u64::from(per_cluster);
+        #[expect(clippy::cast_possible_truncation, reason = "a FAT32 count")]
+        let max = (clusters.min(u64::from(fat_blocks) * u64::from(PER_BLOCK) - 2) + 1) as u32;
+        if fats != FATS {
+            // One FAT, or more than two: commit writes two.
+            return Err(Error::NoFileSystem);
+        }
+        let mut volume = Self {
+            fat_start,
+            fat_blocks,
+            data_start,
+            per_cluster,
+            max,
+            root: u32_at(boot, 44),
+            hint: 2,
+            cache: None,
+            free_entry: None,
+            last_number: 0,
+            queue: [None; QUEUE],
+        };
+        volume.scan_root(disk, *prefix)?;
+        Ok(volume)
+    }
+
+    /// Blocks a cluster.
+    #[must_use]
+    pub fn cluster_blocks(&self) -> u32 {
+        self.per_cluster
+    }
+
+    /// The first block of cluster `cluster`.
+    #[must_use]
+    pub fn cluster_start(&self, cluster: u32) -> u64 {
+        self.data_start + u64::from(cluster - 2) * u64::from(self.per_cluster)
+    }
+
+    /// The next name for a file: `prefix`, four digits, then `ext`, as in
+    /// `CALL0001.WAV`.
+    pub fn numbered(&mut self, prefix: &[u8; 4], ext: &[u8; 3]) -> [u8; 11] {
+        self.last_number = (self.last_number + 1) % 10_000;
+        let mut name = [b' '; 11];
+        name[..4].copy_from_slice(prefix);
+        let mut n = self.last_number;
+        for digit in name[4..8].iter_mut().rev() {
+            *digit = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+        name[8..].copy_from_slice(ext);
+        name
+    }
+
+    /// Makes an empty file named `name` (8.3, space padded) in the root
+    /// directory; its entry is written at its first [`Volume::commit`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DirectoryFull`], or the device's error.
+    pub fn create<D: Disk>(
+        &mut self,
+        disk: &mut D,
+        name: [u8; 11],
+    ) -> Result<File, Error<D::Error>> {
+        let (block, entry) = self.free_entry.ok_or(Error::DirectoryFull)?;
+        let mut b = [[0; BLOCK_SIZE]];
+        disk.read(block, &mut b)?;
+        let mut dir = b[0];
+        let e = &mut dir[entry * 32..entry * 32 + 32];
+        e.fill(0);
+        e[..11].copy_from_slice(&name);
+        e[11] = ATTR_ARCHIVE;
+        put16(e, 16, DATE);
+        put16(e, 18, DATE);
+        put16(e, 24, DATE);
+        // The next free entry: further in this block, or past it.
+        self.free_entry = self.next_free_entry(disk, block, entry + 1)?;
+        Ok(File {
+            dir_block: block,
+            dir,
+            entry,
+            first: 0,
+            last: 0,
+        })
+    }
+
+    /// Adds a cluster to `file`, and returns its first block. Only the FAT
+    /// in memory changes; writes may queue up as it moves to another FAT
+    /// block.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Full`], [`Error::QueueFull`] (take the pending writes
+    /// first), or the device's error.
+    pub fn allocate<D: Disk>(
+        &mut self,
+        disk: &mut D,
+        file: &mut File,
+    ) -> Result<u64, Error<D::Error>> {
+        let cluster = self.find_free(disk)?;
+        if file.last == 0 {
+            file.first = cluster;
+        } else {
+            self.set(disk, file.last, cluster)?;
+        }
+        self.set(disk, cluster, EOC)?;
+        file.last = cluster;
+        self.hint = cluster + 1;
+        Ok(self.cluster_start(cluster))
+    }
+
+    /// Queues the writes that make `file` `size` bytes long on the card:
+    /// its FAT block (both copies) and its directory entry. The data must
+    /// be written by then.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::QueueFull`]: take the pending writes first.
+    pub fn commit<E>(&mut self, file: &mut File, size: u32) -> Result<(), Error<E>> {
+        if self.queue.iter().filter(|w| w.is_none()).count() < 3 {
+            return Err(Error::QueueFull);
+        }
+        self.flush_cache();
+        let e = &mut file.dir[file.entry * 32..file.entry * 32 + 32];
+        let [lo0, lo1, hi0, hi1] = file.first.to_le_bytes();
+        e[20..22].copy_from_slice(&[hi0, hi1]);
+        e[26..28].copy_from_slice(&[lo0, lo1]);
+        put32(e, 28, size);
+        self.push(&Write {
+            block: file.dir_block,
+            data: file.dir,
+        });
+        Ok(())
+    }
+
+    /// The next pending write, oldest first.
+    pub fn take_write(&mut self) -> Option<Write> {
+        let first = self.queue.iter().position(Option::is_some)?;
+        let write = self.queue[first].take();
+        self.queue[first..].rotate_left(1);
+        write
+    }
+
+    /// Writes everything pending, synchronously.
+    ///
+    /// # Errors
+    ///
+    /// The device's error.
+    pub fn sync<D: Disk>(&mut self, disk: &mut D) -> Result<(), Error<D::Error>> {
+        while let Some(w) = self.take_write() {
+            disk.write(w.block, &[w.data])?;
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, write: &Write) {
+        // Callers checked for room.
+        if let Some(slot) = self.queue.iter_mut().find(|w| w.is_none()) {
+            *slot = Some(*write);
+        }
+    }
+
+    /// Queues the cached FAT block, both copies, if it changed.
+    fn flush_cache(&mut self) {
+        let Some(cache) = self.cache.as_mut().filter(|c| c.dirty) else {
+            return;
+        };
+        cache.dirty = false;
+        let (index, data) = (cache.index, cache.data);
+        for copy in 0..u64::from(FATS) {
+            let block = self.fat_start + copy * u64::from(self.fat_blocks) + u64::from(index);
+            self.push(&Write { block, data });
+        }
+    }
+
+    /// Makes FAT block `index` the cached one.
+    fn load<D: Disk>(&mut self, disk: &mut D, index: u32) -> Result<(), Error<D::Error>> {
+        if self.cache.is_some_and(|c| c.index == index) {
+            return Ok(());
+        }
+        if self.cache.is_some_and(|c| c.dirty) {
+            if self.queue.iter().filter(|w| w.is_none()).count() < 2 {
+                return Err(Error::QueueFull);
+            }
+            self.flush_cache();
+        }
+        // A queued write of the block is newer than the card's copy.
+        let block = self.fat_start + u64::from(index);
+        let mut b = [[0; BLOCK_SIZE]];
+        match self.queue.iter().rev().flatten().find(|w| w.block == block) {
+            Some(w) => b[0] = w.data,
+            None => disk.read(block, &mut b)?,
+        }
+        self.cache = Some(Cached {
+            index,
+            data: b[0],
+            dirty: false,
+        });
+        Ok(())
+    }
+
+    fn get<D: Disk>(&mut self, disk: &mut D, cluster: u32) -> Result<u32, Error<D::Error>> {
+        self.load(disk, cluster / PER_BLOCK)?;
+        let data = self.cache.as_ref().map_or([0; BLOCK_SIZE], |c| c.data);
+        Ok(u32_at(&data, (cluster % PER_BLOCK) as usize * 4) & ENTRY_MASK)
+    }
+
+    fn set<D: Disk>(
+        &mut self,
+        disk: &mut D,
+        cluster: u32,
+        value: u32,
+    ) -> Result<(), Error<D::Error>> {
+        self.load(disk, cluster / PER_BLOCK)?;
+        if let Some(cache) = self.cache.as_mut() {
+            let at = (cluster % PER_BLOCK) as usize * 4;
+            // The top four bits are reserved: keep them.
+            let old = u32_at(&cache.data, at);
+            put32(
+                &mut cache.data,
+                at,
+                (old & !ENTRY_MASK) | (value & ENTRY_MASK),
+            );
+            cache.dirty = true;
+        }
+        Ok(())
+    }
+
+    /// The first free cluster from the hint on. Space freed before the
+    /// hint is found only by [`Volume::seek_free`]: looking back over the
+    /// whole FAT here would stall a recording on a full card.
+    fn find_free<D: Disk>(&mut self, disk: &mut D) -> Result<u32, Error<D::Error>> {
+        for cluster in self.hint..=self.max {
+            if self.get(disk, cluster)? == FREE {
+                self.hint = cluster;
+                return Ok(cluster);
+            }
+        }
+        Err(Error::Full)
+    }
+
+    /// Finds the first free cluster from the start, so that growing files
+    /// later reads little of the FAT. A FAT block a call of `progress`, for
+    /// a watchdog: a full 64 GB card's FAT is 15 MB.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Full`], or the device's error.
+    pub fn seek_free<D: Disk>(
+        &mut self,
+        disk: &mut D,
+        mut progress: impl FnMut(),
+    ) -> Result<(), Error<D::Error>> {
+        for cluster in 2..=self.max {
+            if cluster % PER_BLOCK == 0 {
+                progress();
+            }
+            if self.get(disk, cluster)? == FREE {
+                self.hint = cluster;
+                return Ok(());
+            }
+        }
+        self.hint = self.max + 1;
+        Err(Error::Full)
+    }
+
+    /// Finds where the root directory's entries end, and the highest
+    /// `prefix` number before that. Entries go after the end only: one
+    /// freed earlier is not reused, so every entry after a free one is
+    /// free too. If the end is in the directory's last cluster, adds a
+    /// cluster, so there is room for at least a cluster's entries.
+    fn scan_root<D: Disk>(&mut self, disk: &mut D, prefix: [u8; 4]) -> Result<(), Error<D::Error>> {
+        let mut highest = 0;
+        let mut cluster = self.root;
+        let mut b = [[0; BLOCK_SIZE]];
+        let mut end = None;
+        let mut last = cluster;
+        for _ in 0..self.max {
+            if !(2..=self.max).contains(&cluster) {
+                break;
+            }
+            last = cluster;
+            for i in 0..u64::from(self.per_cluster) {
+                let block = self.cluster_start(cluster) + i;
+                disk.read(block, &mut b)?;
+                for (index, e) in b[0].chunks(32).enumerate() {
+                    if e[0] == 0 {
+                        end = end.or(Some((block, index, cluster)));
+                    }
+                    if end.is_some()
+                        || e[0] == 0xE5
+                        || e[11] & ATTR_LONG_NAME == ATTR_LONG_NAME
+                        || e[..4] != prefix
+                    {
+                        continue;
+                    }
+                    let digits = &e[4..8];
+                    if digits.iter().all(u8::is_ascii_digit) {
+                        let n = digits.iter().fold(0, |n, d| n * 10 + u32::from(d - b'0'));
+                        highest = highest.max(n);
+                    }
+                }
+                if end.is_some() {
+                    break;
+                }
+            }
+            if end.is_some() {
+                break;
+            }
+            cluster = self.get(disk, cluster)?;
+        }
+        self.last_number = highest;
+        let at_end = end.is_none_or(|(_, _, c)| {
+            self.get(disk, c)
+                .is_ok_and(|n| !(2..=self.max).contains(&n))
+        });
+        if at_end {
+            let added = self.grow_root(disk, last)?;
+            end = end.or(Some((added, 0, 0)));
+        }
+        self.free_entry = end.map(|(block, index, _)| (block, index));
+        Ok(())
+    }
+
+    /// Adds a zeroed cluster after `last`, the root directory's last, and
+    /// writes it all now: its first block.
+    fn grow_root<D: Disk>(&mut self, disk: &mut D, last: u32) -> Result<u64, Error<D::Error>> {
+        let cluster = self.find_free(disk)?;
+        let start = self.cluster_start(cluster);
+        let zeros = [[0u8; BLOCK_SIZE]; 16];
+        for at in (0..u64::from(self.per_cluster)).step_by(zeros.len()) {
+            let n = (u64::from(self.per_cluster) - at).min(zeros.len() as u64);
+            #[expect(clippy::cast_possible_truncation, reason = "at most 16")]
+            disk.write(start + at, &zeros[..n as usize])?;
+        }
+        self.set(disk, cluster, EOC)?;
+        self.set(disk, last, cluster)?;
+        self.flush_cache();
+        self.sync(disk)?;
+        Ok(start)
+    }
+
+    /// The first free entry from `index` in `block` on, within the root.
+    fn next_free_entry<D: Disk>(
+        &mut self,
+        disk: &mut D,
+        block: u64,
+        index: usize,
+    ) -> Result<Option<(u64, usize)>, Error<D::Error>> {
+        if index < DIR_PER_BLOCK {
+            return Ok(Some((block, index)));
+        }
+        // The next block: in the same cluster, or the next one of the root.
+        let start = block + 1;
+        let cluster = u32::try_from((block - self.data_start) / u64::from(self.per_cluster))
+            .map_or(0, |c| c + 2);
+        if start < self.cluster_start(cluster) + u64::from(self.per_cluster) {
+            return Ok(Some((start, 0)));
+        }
+        let next = self.get(disk, cluster)?;
+        Ok((2..=self.max)
+            .contains(&next)
+            .then(|| (self.cluster_start(next), 0)))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

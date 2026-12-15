@@ -17,10 +17,14 @@ pub const PID: u16 = 0x0010;
 const SERIAL: &str = "rockchip-hal-loader";
 
 const MAGIC: [u8; 4] = *b"RKL1";
-const VERSION: u32 = 1;
+/// The newest version this speaks; it also speaks version 1, which has no
+/// STORE or BOOT.
+const VERSION: u32 = 2;
 const HELLO: u32 = 1;
 const WRITE: u32 = 2;
 const RUN: u32 = 3;
+const STORE: u32 = 4;
+const BOOT: u32 = 5;
 /// How long the loader may take to answer; a write's reply comes after the
 /// whole payload.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -101,6 +105,7 @@ fn status_text(status: u32) -> &'static str {
 pub struct Loader {
     port: Box<dyn serialport::SerialPort>,
     name: String,
+    version: u32,
 }
 
 impl Loader {
@@ -113,21 +118,36 @@ impl Loader {
         let mut loader = Loader {
             port,
             name: name.to_owned(),
+            version: 0,
         };
         let version = loader.command(HELLO, 0, &[])?;
-        if version != VERSION {
+        if !(1..=VERSION).contains(&version) {
             return Err(format!(
-                "the loader speaks version {version}, rockchip-run {VERSION}"
+                "the loader speaks version {version}, rockchip-run up to {VERSION}"
             ));
         }
+        loader.version = version;
         Ok(loader)
     }
 
     fn command(&mut self, command: u32, address: u64, payload: &[u8]) -> Result<u32> {
+        self.command_header(
+            header(command, address, payload)?,
+            command,
+            address,
+            payload,
+        )
+    }
+
+    fn command_header(
+        &mut self,
+        header: [u8; 24],
+        command: u32,
+        address: u64,
+        payload: &[u8],
+    ) -> Result<u32> {
         let io = |e: std::io::Error| format!("the loader's port {}: {e}", self.name);
-        self.port
-            .write_all(&header(command, address, payload)?)
-            .map_err(io)?;
+        self.port.write_all(&header).map_err(io)?;
         for chunk in payload.chunks(64 * 1024) {
             self.port.write_all(chunk).map_err(io)?;
         }
@@ -165,6 +185,33 @@ impl Loader {
     /// Runs the program at `address`. The loader then leaves USB.
     pub fn run(mut self, address: u64) -> Result<()> {
         self.command(RUN, address, &[]).map(|_| ())
+    }
+
+    fn needs_v2(&self, what: &str) -> Result<()> {
+        if self.version < 2 {
+            return Err(format!(
+                "{what} needs loader version 2; the board's is version {}: update the card's \
+                 loader with --sd-boot",
+                self.version
+            ));
+        }
+        Ok(())
+    }
+
+    /// Stores the slot image of `length` bytes already written at `address`
+    /// to the SD card's spare slot, to boot next on trial. Returns the
+    /// slot's index.
+    pub fn store(&mut self, address: u64, length: u32) -> Result<u32> {
+        self.needs_v2("storing a slot")?;
+        let mut h = header(STORE, address, &[])?;
+        h[16..20].copy_from_slice(&length.to_le_bytes());
+        self.command_header(h, STORE, address, &[])
+    }
+
+    /// Boots the slot the card's boot log names. The loader then leaves USB.
+    pub fn boot(mut self) -> Result<()> {
+        self.needs_v2("booting a slot")?;
+        self.command(BOOT, 0, &[]).map(|_| ())
     }
 }
 

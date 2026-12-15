@@ -28,6 +28,10 @@ const PMU_GRF_GPIO0C_IOMUX_L: usize = PMU_GRF_BASE + 0x10;
 /// `rk3568_iodomain_write`.
 const PMU_GRF_IO_VSEL0: usize = PMU_GRF_BASE + 0x140;
 const PMU_GRF_IO_VSEL1: usize = PMU_GRF_BASE + 0x144;
+/// `GRF_GPIO1D_IOMUX_H`: functions of `GPIO1_D4` to `D7`.
+const GRF_GPIO1D_IOMUX_H: usize = GRF_BASE + 0x1C;
+/// `GRF_GPIO1D_P`: `GPIO1_D`'s pulls, as `GRF_GPIO2A_P`.
+const GRF_GPIO1D_P: usize = GRF_BASE + 0x8C;
 /// `GRF_GPIO2A_IOMUX_L`, `_H` and `GRF_GPIO2B_IOMUX_L`: GPIO2's functions,
 /// four pins a register. Bank n's start at `0x20 * (n - 1)`.
 const GRF_GPIO2A_IOMUX_L: usize = GRF_BASE + 0x20;
@@ -47,6 +51,19 @@ pub fn uart2_m0() {
     mmio::write_masked(GRF_IOFUNC_SEL3, 0b11 << 10, 0);
     // Function 1 on both pins: GPIO0_D1 is UART2_TX_M0, GPIO0_D0 UART2_RX_M0.
     mmio::write_masked(PMU_GRF_GPIO0D_IOMUX_L, 0x0077, 0x0011);
+}
+
+/// Sets up the pins of SDMMC0, the SD card slot: `GPIO1_D5` to `D7` and
+/// `GPIO2_A0` (data 0-3), `GPIO2_A1` (command) and `GPIO2_A2` (clock),
+/// function 1, pulled up, as Linux's `sdmmc0_bus4`, `sdmmc0_cmd` and
+/// `sdmmc0_clk`. Their I/O voltage stays as the boot ROM set it.
+pub fn sdmmc0() {
+    // D5-D7 in bits 14:4 of GPIO1D's high register; A0-A2 bits 10:0 of
+    // GPIO2A's low one.
+    mmio::write_masked(GRF_GPIO1D_IOMUX_H, 0x7770, 0x1110);
+    mmio::write_masked(GRF_GPIO2A_IOMUX_L, 0x0777, 0x0111);
+    mmio::write_masked(GRF_GPIO1D_P, 0xFC00, 0x5400);
+    mmio::write_masked(GRF_GPIO2A_P, 0x003F, 0x0015);
 }
 
 /// Sets up the pins of SDMMC1, the SDIO bus to the Wi-Fi module on the ZERO
@@ -138,4 +155,16 @@ const GRF_IOFUNC_SEL1: usize = GRF_BASE + 0x304;
 pub fn i2c3_m1() {
     mmio::write_masked(GRF_IOFUNC_SEL1, 1, 1);
     mmio::write_masked(GRF_GPIO3B_IOMUX_H, 0x0770, 0x0440);
+}
+
+/// `GRF_SOC_CON2`: bit 4 lets the watchdog's timeout reset the chip. Upstream
+/// TF-A's RK3568 port sets it (`rockchip_system_reset_init`); without it
+/// the timeout resets nothing (measured, 2026-12-14). A reset of the chip
+/// clears it.
+const GRF_SOC_CON2: usize = GRF_BASE + 0x508;
+const WDT_RESET_ENABLE: u16 = 1 << 4;
+
+/// Lets the watchdog reset the chip.
+pub fn wdt_reset_enable() {
+    mmio::write_masked(GRF_SOC_CON2, WDT_RESET_ENABLE, WDT_RESET_ENABLE);
 }

@@ -1,5 +1,5 @@
-//! The OTG port's USB controller in device mode, through ferrix's DWC3
-//! driver ([`ferrix_dwc3`]): this module is the RK3566's side of it.
+//! The OTG port's USB controller in device mode, through usb-drivers' DWC3
+//! driver ([`dwc3_device`]): this module is the RK3566's side of it.
 //!
 //! The port's controller is a Synopsys DWC3 (`DWC_usb3` 3.00a) at
 //! `0xfcc00000`, high speed only, behind an INNO USB2 PHY. The driver is
@@ -17,11 +17,13 @@
 
 #[cfg(target_arch = "aarch64")]
 use core::arch::asm;
-pub use ferrix_dwc3;
-use ferrix_dwc3::{Clock, Dma, Registers};
+pub use dwc3_device;
+use dwc3_device::{Clock, Dma, Registers};
 
 use crate::{mmio, mmu, timer};
 
+pub mod audio;
+pub mod hand_back;
 pub mod serial;
 
 /// The controller's registers.
@@ -42,6 +44,33 @@ const GCTL_PRTCAP_DEVICE: u32 = 2 << 12;
 const DSTS_DEVCTRLHLT: u32 = 1 << 22;
 /// `GEVNTCOUNT`: bytes of events waiting.
 const GEVNTCOUNT_MASK: u32 = 0xffff;
+/// `GUSB2PHYCFG`: the USB 2 PHY's interface.
+const GUSB2PHYCFG: usize = 0xc200;
+/// `GUSB2PHYCFG`: a 16-bit UTMI.
+const PHYIF_16_BIT: u32 = 1 << 3;
+/// `GUSB2PHYCFG`: the turnaround time, in PHY clocks.
+const USBTRDTIM_MASK: u32 = 0xf << 10;
+/// `GUSB2PHYCFG`: the turnaround time for a 16-bit UTMI.
+const USBTRDTIM_16_BIT: u32 = 5 << 10;
+/// `GUCTL1`.
+const GUCTL1: usize = 0xc11c;
+/// `GUCTL1`: run the USB 3 clock domain from the USB 2 PHY's clock, as
+/// with no USB 3 PHY clock it has none (Linux's
+/// `DWC3_GUCTL1_DEV_FORCE_20_CLK_FOR_30_CLK`).
+const GUCTL1_FORCE_20_CLK_FOR_30_CLK: u32 = 1 << 26;
+/// `GUSB3PIPECTL(0)`.
+const GUSB3PIPECTL: usize = 0xc2c0;
+/// `GUSB3PIPECTL`: let the USB 3 PHY suspend.
+const GUSB3PIPECTL_SUSPHY: u32 = 1 << 17;
+/// The USB2 PHY's GRF, `CON2` of the OTG port.
+const USB2PHY_GRF_CON2: usize = 0xfdca_0008;
+/// The boot ROM's value for it in MaskROM mode, bits 15:14.
+const USB2PHY_CON2_BOOT_ROM: u16 = 0xc000;
+/// `PIPE_GRF_USB3OTG0_CON1`: the OTG controller's USB 3 port.
+const PIPE_GRF_USB3OTG0_CON1: usize = 0xfdc5_0104;
+/// That register's low half: the USB 3 port off, USB 2 alone (Linux's
+/// `rockchip,dis-u3otg0-port`), as `usb_host` does for the host port.
+const USB3_PORT_OFF: u16 = 0x0181;
 /// How long the boot ROM's device may take to halt.
 const HALT_PATIENCE_US: u64 = 100_000;
 
@@ -57,6 +86,31 @@ impl Registers for Dwc3 {
     fn write32(&mut self, offset: u32, value: u32) {
         mmio::write(BASE + offset as usize, value);
     }
+}
+
+/// Sets the controller up for its PHY as the boot ROM does in MaskROM
+/// mode: on a 16-bit UTMI (Linux's `utmi_wide`), its USB 3 clock domain
+/// on the USB 2 PHY's clock, the USB 3 PHY free to suspend, and the
+/// boot ROM's `CON2` in the PHY's GRF. Booted from an SD card the boot
+/// ROM never starts its USB, the core is as reset left it, and the PC
+/// sees a device attach that answers nothing. Call it after
+/// [`stop_boot_rom_device`], before the driver starts; the driver keeps these.
+pub fn set_up_phy() {
+    mmio::write_masked(PIPE_GRF_USB3OTG0_CON1, 0xffff, USB3_PORT_OFF);
+    mmio::write_masked(
+        USB2PHY_GRF_CON2,
+        USB2PHY_CON2_BOOT_ROM,
+        USB2PHY_CON2_BOOT_ROM,
+    );
+    let guctl1 = mmio::read(BASE + GUCTL1);
+    mmio::write(BASE + GUCTL1, guctl1 | GUCTL1_FORCE_20_CLK_FOR_30_CLK);
+    let pipe = mmio::read(BASE + GUSB3PIPECTL);
+    mmio::write(BASE + GUSB3PIPECTL, pipe | GUSB3PIPECTL_SUSPHY);
+    let phy = mmio::read(BASE + GUSB2PHYCFG);
+    mmio::write(
+        BASE + GUSB2PHYCFG,
+        (phy & !USBTRDTIM_MASK) | PHYIF_16_BIT | USBTRDTIM_16_BIT,
+    );
 }
 
 /// Stops the device the boot ROM, or an earlier program, runs on the
@@ -119,7 +173,7 @@ pub struct DmaArea {
 
 impl DmaArea {
     /// The area, which must be page-aligned, in DRAM, at least
-    /// [`ferrix_dwc3::layout::AREA_BYTES`] long, and used for nothing else.
+    /// [`dwc3_device::layout::AREA_BYTES`] long, and used for nothing else.
     #[must_use]
     pub fn new(area: &'static mut [u8]) -> Self {
         Self { area }

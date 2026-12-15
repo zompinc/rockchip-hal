@@ -18,6 +18,7 @@ mod critical;
 pub mod cru;
 pub mod dram;
 pub mod exec;
+pub mod fat32;
 pub mod gic;
 pub mod gpio;
 pub mod grf;
@@ -26,18 +27,24 @@ pub mod loader;
 mod mmio;
 pub mod mmu;
 pub mod net;
+pub mod recorder;
 pub mod rk817;
 pub mod rng;
 #[cfg(feature = "rt")]
 pub mod rt;
+pub mod sd;
 pub mod sdio;
 pub mod sdmmc;
+#[cfg(feature = "slots")]
+pub mod slots;
 pub mod timer;
 pub mod typec;
+pub mod uac;
 pub mod uart;
 #[cfg(feature = "usb-device")]
 pub mod usb;
 #[cfg(feature = "usb-host")]
 pub mod usb_host;
+pub mod wdt;
 #[cfg(feature = "wpa")]
 pub mod wpa;

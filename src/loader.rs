@@ -35,8 +35,9 @@ const TRAMPOLINE: [u32; 2] = [0x5800_0041, 0xd61f_0020];
 
 /// The magic that starts every header and reply.
 pub const MAGIC: [u8; 4] = *b"RKL1";
-/// The protocol's version, which [`HELLO`] answers with.
-pub const VERSION: u32 = 1;
+/// The protocol's version, which [`HELLO`] answers with. Version 2 added
+/// [`STORE`] and [`BOOT`].
+pub const VERSION: u32 = 2;
 
 /// Commands.
 pub const HELLO: u32 = 1;
@@ -44,6 +45,13 @@ pub const HELLO: u32 = 1;
 pub const WRITE: u32 = 2;
 /// Run the program at `address`: the loader stops its USB device and jumps.
 pub const RUN: u32 = 3;
+/// Store the slot image of `length` bytes at `address` in DRAM (written
+/// before with [`WRITE`]; no payload follows) to the SD card's spare slot,
+/// and boot it on trial next. Replies with the slot's index.
+pub const STORE: u32 = 4;
+/// Boot the slot the SD card's boot log names, as at power-up with no PC:
+/// the loader stops its USB device and starts the slot's program.
+pub const BOOT: u32 = 5;
 
 /// Reply statuses.
 pub const OK: u32 = 0;
@@ -55,6 +63,9 @@ pub const BAD_COMMAND: u32 = 2;
 pub const OUT_OF_RANGE: u32 = 3;
 /// The payload's CRC-32 did not match.
 pub const BAD_CRC: u32 = 4;
+/// [`STORE`] failed: no card, a card error, or not a valid slot image. The
+/// loader's console says which.
+pub const STORE_FAILED: u32 = 5;
 
 /// The memory programs may be written to and run from: DRAM below the
 /// loader, and the system SRAM above the boot ROM's first page.
@@ -169,6 +180,24 @@ pub fn install(entry: usize) {
         mmio::write(PMU_SRAM + 12, (entry >> 32) as u32);
     }
     mmio::write(PMU_SGRF_SOC_CON1, REMAP_PMU_SRAM);
+}
+
+/// Where the PMU SRAM keeps [`SLOT_BOOT`] across a core reset, past the
+/// trampoline.
+const SLOT_FLAG: usize = PMU_SRAM + 0x10;
+/// The flag's value while a program booted from a slot runs.
+const SLOT_BOOT: u32 = u32::from_le_bytes(*b"SLOT");
+
+/// Records whether the program about to run was booted from a slot, so the
+/// loader, when it comes back, knows whether a PC is driving it.
+pub fn set_slot_boot(slot: bool) {
+    mmio::write(SLOT_FLAG, if slot { SLOT_BOOT } else { 0 });
+}
+
+/// Whether the program that ran last was booted from a slot.
+#[must_use]
+pub fn slot_boot() -> bool {
+    mmio::read(SLOT_FLAG) == SLOT_BOOT
 }
 
 /// Whether a loader is installed: the remap points at the PMU SRAM, and the

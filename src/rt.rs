@@ -23,6 +23,8 @@ _start:
     // that starts here.
     b       0f
 0:
+    // Whatever called this left a value in x0: keep it for `boot_arg`.
+    mov     x19, x0
     // The boot ROM calls this from its USB handling: keep its interrupts out.
     msr     daifset, #0xf
     // The Cortex-A55 numbers its cores in MPIDR's Aff1 (bits 15:8), not Aff0
@@ -44,8 +46,11 @@ _start:
     stp     xzr, xzr, [x0], #16
     b       1b
 
+2:  adrp    x0, {boot_arg}
+    str     x19, [x0, :lo12:{boot_arg}]
+
     // Exceptions and interrupts at EL3 go to the table below.
-2:  adrp    x0, __rockchip_hal_vectors
+    adrp    x0, __rockchip_hal_vectors
     add     x0, x0, :lo12:__rockchip_hal_vectors
     msr     vbar_el3, x0
     isb
@@ -53,8 +58,21 @@ _start:
 
 3:  wfe
     b       3b
-"#
+"#,
+    boot_arg = sym BOOT_ARG,
 );
+
+/// What `x0` held when `_start` was called, stored after `.bss` is zeroed.
+static mut BOOT_ARG: u64 = 0;
+
+/// What the caller of `_start` left in `x0`: a value from whoever started
+/// the program, such as ab-boot's `handoff` value when the resident loader
+/// boots a slot. The boot ROM leaves something meaningless.
+#[must_use]
+pub fn boot_arg() -> u64 {
+    // SAFETY: written once by `_start`, before any Rust code runs.
+    unsafe { core::ptr::addr_of!(BOOT_ARG).read_volatile() }
+}
 
 // SAFETY: the vector table and its entries only save and restore the
 // caller-saved registers around calls into Rust, and return with `eret` to

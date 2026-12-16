@@ -26,6 +26,7 @@ pub mod i2c;
 pub mod loader;
 mod mmio;
 pub mod mmu;
+pub mod mtp;
 pub mod net;
 pub mod recorder;
 pub mod rk817;

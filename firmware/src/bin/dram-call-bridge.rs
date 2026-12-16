@@ -53,6 +53,7 @@
 use core::fmt::Write;
 use rockchip_hal::{
     fat32, loader, mmu,
+    mtp::{Failure, Identity, Object, Store},
     recorder::{Event, Recorder},
     sd::{self, BLOCK_SIZE, Block, Card},
     sdmmc, slots, timer, typec,
@@ -65,6 +66,7 @@ use rockchip_hal::{
             feedback,
         },
         dwc3_device::{Controller as Device, Parts as DeviceParts, layout::AREA_BYTES},
+        mtp::{Link, Request},
     },
     usb_host::{
         self, Timer, Uncached, Xhci,
@@ -128,6 +130,9 @@ static mut AREA: Area = Area([0; AREA_BYTES]);
 /// The recording's buffer: 1 MiB, 5.5 s, past the longest a card takes to
 /// write a cluster.
 static mut RECORDING: [Block; 2048] = [[0; BLOCK_SIZE]; 2048];
+/// MTP steps shorter than this are not reported.
+const MTP_QUICK_US: u64 = 200;
+
 /// The recordings' volume label.
 const LABEL: [u8; 11] = *b"CALLS      ";
 /// How long a recording gets to reach the card at the end of a run.
@@ -376,6 +381,14 @@ fn main() -> ! {
     writeln!(uart, "call-bridge: running, waiting for the phone").ok();
 
     let mut headset = Headset::new("rockchip-hal");
+    let mut link = Link::new();
+    let identity = Identity {
+        manufacturer: "Zomp",
+        model: "Call Recorder",
+        version: env!("FIRMWARE_VERSION"),
+        serial: "rockchip-hal",
+    };
+    let mut in_session = false;
     let mut console = Backlog::new();
     let mut filter = Filter::default();
     let mut packet = [0u8; 128];
@@ -388,6 +401,7 @@ fn main() -> ! {
     // Samples repeated and skipped.
     let mut slips = [0u32; 2];
     let mut next_report = timer::now_us() + REPORT_US;
+    let mut mtp_longest = 0;
     // Sent by the PC, a run ends and returns to the loader; booted from a
     // slot, it runs until power-off.
     let end_at = if loader::installed() && slots::booted_from().is_none() {
@@ -413,6 +427,22 @@ fn main() -> ! {
                 finish(&mut recording, &mut console);
                 console.finish(&mut uart);
             });
+        }
+        // MTP: a host browsing the card.
+        let request = headset.take_mtp_request();
+        if request != Request::None {
+            link.reset(request);
+        }
+        let started = timer::now_us();
+        match recording.as_mut() {
+            Some((card, rec)) => link.poll(&mut phone, &identity, &mut rec.files(card)),
+            None => link.poll(&mut phone, &identity, &mut NoCard),
+        }
+        mtp_longest = mtp_longest.max(timer::now_us() - started);
+        if link.in_session() != in_session {
+            in_session = link.in_session();
+            let state = if in_session { "opened" } else { "closed" };
+            writeln!(console, "call-bridge: MTP session {state}").ok();
         }
         if let Some(speed) = notice.connected {
             writeln!(console, "call-bridge: phone connected at {speed:?}").ok();
@@ -618,6 +648,10 @@ fn main() -> ! {
                 )
                 .ok();
             }
+            if mtp_longest > MTP_QUICK_US {
+                writeln!(console, "call-bridge: MTP's longest step {mtp_longest} us").ok();
+            }
+            mtp_longest = 0;
         }
     }
     let stopped = phone.stop();
@@ -656,6 +690,39 @@ fn main() -> ! {
         .ok(),
     };
     end();
+}
+
+/// No card, or none that works: MTP shows an empty storage.
+struct NoCard;
+
+impl Store for NoCard {
+    fn ready(&mut self) -> bool {
+        true
+    }
+
+    fn can_transfer(&mut self) -> bool {
+        true
+    }
+
+    fn space(&mut self) -> (u64, u64) {
+        (0, 0)
+    }
+
+    fn next(&mut self, _: u32) -> Result<Option<Object>, Failure> {
+        Ok(None)
+    }
+
+    fn object(&mut self, _: u32) -> Result<Object, Failure> {
+        Err(Failure::Gone)
+    }
+
+    fn read(&mut self, _: u32, _: u32, _: &mut [u8]) -> Result<usize, Failure> {
+        Err(Failure::Gone)
+    }
+
+    fn delete(&mut self, _: u32) -> Result<(), Failure> {
+        Err(Failure::Gone)
+    }
 }
 
 /// The card's error, as the recorder sees it.

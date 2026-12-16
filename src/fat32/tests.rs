@@ -9,6 +9,7 @@ use super::*;
 use std::{
     collections::BTreeMap,
     io::{self, Read, Seek, SeekFrom},
+    vec,
     vec::Vec,
 };
 
@@ -325,4 +326,106 @@ fn a_full_volume_says_so() {
     }
     assert_eq!(error, Some(Error::Full));
     assert_eq!(volume.allocate(&mut disk, &mut file), Err(Error::Full));
+}
+
+/// Every file `file_from` finds, from the start.
+fn listed(disk: &mut Memory, volume: &Volume) -> Vec<Entry> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(e) = volume.file_from(disk, from).unwrap() {
+        from = e.index + 1;
+        found.push(e);
+    }
+    found
+}
+
+fn name(e: &Entry) -> std::string::String {
+    let base = core::str::from_utf8(&e.name[..8]).unwrap().trim_end();
+    let ext = core::str::from_utf8(&e.name[8..]).unwrap().trim_end();
+    std::format!("{base}.{ext}")
+}
+
+#[test]
+fn the_listing_is_the_files_a_pc_sees() {
+    let mut disk = formatted();
+    {
+        let fs =
+            fatfs::FileSystem::new(Partition::new(&mut disk), fatfs::FsOptions::new()).unwrap();
+        let mut f = fs.root_dir().create_file("Notes about calls.txt").unwrap();
+        io::Write::write_all(&mut f, &[b'x'; 10_000]).unwrap();
+        fs.root_dir().create_dir("Old calls").unwrap();
+    }
+    let mut volume = open(&mut disk);
+    let first = record(&mut disk, &mut volume, 3, 3);
+    record(&mut disk, &mut volume, 1, 1);
+    let found = listed(&mut disk, &volume);
+    let names: Vec<_> = found.iter().map(name).collect();
+    // The label, the long name's parts and the folder are not files.
+    assert_eq!(names, ["NOTESA~1.TXT", "CALL0001.WAV", "CALL0002.WAV"]);
+    assert_eq!(found[0].size, 10_000);
+    assert_eq!(found[1].size as usize, first.len());
+    assert_eq!(
+        volume.file(&mut disk, found[1].index).unwrap(),
+        Some(found[1])
+    );
+    assert_eq!(volume.file(&mut disk, found[1].index - 1).unwrap(), None);
+}
+
+#[test]
+fn a_file_reads_back_from_any_offset() {
+    let mut disk = formatted();
+    let mut volume = open(&mut disk);
+    let bytes = record(&mut disk, &mut volume, 5, 5);
+    let entry = listed(&mut disk, &volume)[0];
+    let mut cursor = Cursor::default();
+    // As MTP sends it: 4084 bytes after the container's header, then 4 KiB
+    // pieces, none on a block's boundary.
+    let mut back = vec![0; 4084];
+    assert_eq!(
+        volume
+            .read(&mut disk, &entry, &mut cursor, 0, &mut back)
+            .unwrap(),
+        4084
+    );
+    let mut piece = [0; 4096];
+    loop {
+        let at = back.len() as u32;
+        let n = volume
+            .read(&mut disk, &entry, &mut cursor, at, &mut piece)
+            .unwrap();
+        if n == 0 {
+            break;
+        }
+        back.extend_from_slice(&piece[..n]);
+    }
+    assert_eq!(back, bytes);
+    // Going back starts the chain again.
+    let mut some = [0; 700];
+    assert_eq!(
+        volume
+            .read(&mut disk, &entry, &mut cursor, 5000, &mut some)
+            .unwrap(),
+        700
+    );
+    assert_eq!(some[..], bytes[5000..5700]);
+}
+
+#[test]
+fn a_deleted_file_is_gone_and_its_space_used_again() {
+    let mut disk = formatted();
+    let mut volume = open(&mut disk);
+    record(&mut disk, &mut volume, 10, 10);
+    let second = record(&mut disk, &mut volume, 10, 10);
+    let index = listed(&mut disk, &volume)[0].index;
+    let free = volume.free_bytes();
+    volume.delete(&mut disk, index).unwrap();
+    assert_eq!(volume.delete(&mut disk, index), Err(Error::NotFound));
+    assert!(volume.free_bytes() > free);
+    assert_eq!(names(&mut disk), ["CALL0002.WAV"]);
+    assert_eq!(contents(&mut disk, "CALL0002.WAV"), second);
+    // CALL0001 had clusters 4 to 13, after the root directory's two.
+    let name = volume.numbered(b"CALL", b"WAV");
+    let mut file = volume.create(&mut disk, name).unwrap();
+    let at = volume.allocate(&mut disk, &mut file).unwrap();
+    assert_eq!(at, volume.cluster_start(4));
 }

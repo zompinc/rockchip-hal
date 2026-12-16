@@ -47,6 +47,11 @@ const DATE: u16 = (1 << 5) | 1;
 const ATTR_ARCHIVE: u8 = 0x20;
 const ATTR_VOLUME: u8 = 0x08;
 const ATTR_LONG_NAME: u8 = 0x0F;
+const ATTR_DIRECTORY: u8 = 0x10;
+/// A deleted entry's first byte.
+const DELETED: u8 = 0xE5;
+/// The most blocks [`Volume::read`] reads at once.
+const READ_BLOCKS: usize = 8;
 /// Pending block writes [`Volume`] holds at most.
 const QUEUE: usize = 8;
 
@@ -104,6 +109,10 @@ pub enum Error<E> {
     DirectoryFull,
     /// Pending writes would overflow the queue: take them first.
     QueueFull,
+    /// No file at that root directory entry.
+    NotFound,
+    /// A file's clusters run off the volume.
+    Corrupt,
 }
 
 impl<E> From<E> for Error<E> {
@@ -121,6 +130,8 @@ impl<E: fmt::Debug> fmt::Display for Error<E> {
             Self::Full => f.write_str("the card is full"),
             Self::DirectoryFull => f.write_str("the root directory is full"),
             Self::QueueFull => f.write_str("too many writes pending"),
+            Self::NotFound => f.write_str("no such file"),
+            Self::Corrupt => f.write_str("a file's clusters run off the volume"),
         }
     }
 }
@@ -382,6 +393,47 @@ impl File {
     }
 }
 
+/// A file in the root directory, as [`Volume::file_from`] finds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// Its place among the root directory's entries, from 0. It names the
+    /// file for as long as the file lasts: entries are never reused.
+    pub index: u32,
+    /// Its 8.3 name, space padded.
+    pub name: [u8; 11],
+    /// Its length in bytes.
+    pub size: u32,
+    /// Its first cluster, 0 when it has none.
+    pub first: u32,
+    /// When it was last written: FAT's date, then its time.
+    pub modified: (u16, u16),
+}
+
+impl Entry {
+    fn parse(index: u32, e: &[u8]) -> Self {
+        let mut name = [0; 11];
+        name.copy_from_slice(&e[..11]);
+        let word = |at: usize| u16::from_le_bytes([e[at], e[at + 1]]);
+        Self {
+            index,
+            name,
+            size: u32::from_le_bytes([e[28], e[29], e[30], e[31]]),
+            first: (u32::from(word(20)) << 16) | u32::from(word(26)),
+            modified: (word(24), word(22)),
+        }
+    }
+}
+
+/// Where the last [`Volume::read`] of a file got to in its clusters, so
+/// that reading on from there reads no FAT.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Cursor {
+    first: u32,
+    /// The cluster's place in the file, and the cluster.
+    index: u32,
+    cluster: u32,
+}
+
 /// A mounted FAT32 volume.
 pub struct Volume {
     fat_start: u64,
@@ -461,6 +513,21 @@ impl Volume {
     #[must_use]
     pub fn cluster_blocks(&self) -> u32 {
         self.per_cluster
+    }
+
+    /// The volume's data area, in bytes.
+    #[must_use]
+    pub fn size_bytes(&self) -> u64 {
+        u64::from(self.max - 1) * u64::from(self.per_cluster) * BLOCK_SIZE as u64
+    }
+
+    /// The space after the last cluster in use, in bytes: what files can
+    /// grow into without looking back, so free space or a little less.
+    #[must_use]
+    pub fn free_bytes(&self) -> u64 {
+        u64::from((self.max + 1).saturating_sub(self.hint))
+            * u64::from(self.per_cluster)
+            * BLOCK_SIZE as u64
     }
 
     /// The first block of cluster `cluster`.
@@ -695,6 +762,199 @@ impl Volume {
         }
         self.hint = self.max + 1;
         Err(Error::Full)
+    }
+
+    /// A metadata block as it will be: a queued write of it, or the card's.
+    fn read_meta<D: Disk>(&self, disk: &mut D, block: u64) -> Result<Block, Error<D::Error>> {
+        if let Some(w) = self.queue.iter().rev().flatten().find(|w| w.block == block) {
+            return Ok(w.data);
+        }
+        let mut b = [[0; BLOCK_SIZE]];
+        disk.read(block, &mut b)?;
+        Ok(b[0])
+    }
+
+    /// The FAT's entry for `cluster`, without disturbing the cached block
+    /// a recording grows through.
+    fn peek<D: Disk>(&self, disk: &mut D, cluster: u32) -> Result<u32, Error<D::Error>> {
+        if !(2..=self.max).contains(&cluster) {
+            return Err(Error::Corrupt);
+        }
+        let index = cluster / PER_BLOCK;
+        let data = match self.cache.filter(|c| c.index == index) {
+            Some(c) => c.data,
+            None => self.read_meta(disk, self.fat_start + u64::from(index))?,
+        };
+        Ok(u32_at(&data, (cluster % PER_BLOCK) as usize * 4) & ENTRY_MASK)
+    }
+
+    /// The block holding root directory entry `index`: `None` past the
+    /// directory's last cluster.
+    fn root_block<D: Disk>(
+        &self,
+        disk: &mut D,
+        index: u32,
+    ) -> Result<Option<u64>, Error<D::Error>> {
+        #[expect(clippy::cast_possible_truncation, reason = "16")]
+        let per_block = DIR_PER_BLOCK as u32;
+        let per_cluster = self.per_cluster * per_block;
+        let mut cluster = self.root;
+        for _ in 0..index / per_cluster {
+            cluster = self.peek(disk, cluster)?;
+        }
+        if !(2..=self.max).contains(&cluster) {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.cluster_start(cluster) + u64::from(index % per_cluster / per_block),
+        ))
+    }
+
+    /// The first file in the root directory at entry `from` or after:
+    /// files only, not folders, the label or long names' parts.
+    ///
+    /// # Errors
+    ///
+    /// The device's error, or [`Error::Corrupt`].
+    pub fn file_from<D: Disk>(
+        &self,
+        disk: &mut D,
+        from: u32,
+    ) -> Result<Option<Entry>, Error<D::Error>> {
+        #[expect(clippy::cast_possible_truncation, reason = "16")]
+        let per_block = DIR_PER_BLOCK as u32;
+        let mut index = from;
+        loop {
+            let Some(block) = self.root_block(disk, index)? else {
+                return Ok(None);
+            };
+            let b = self.read_meta(disk, block)?;
+            let base = index - index % per_block;
+            for i in index % per_block..per_block {
+                let at = i as usize * 32;
+                let e = &b[at..at + 32];
+                if e[0] == 0 {
+                    return Ok(None);
+                }
+                let skip = e[0] == DELETED
+                    || e[11] & ATTR_LONG_NAME == ATTR_LONG_NAME
+                    || e[11] & (ATTR_DIRECTORY | ATTR_VOLUME) != 0;
+                if !skip {
+                    return Ok(Some(Entry::parse(base + i, e)));
+                }
+            }
+            index = base + per_block;
+        }
+    }
+
+    /// The file at root directory entry `index`, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// The device's error, or [`Error::Corrupt`].
+    pub fn file<D: Disk>(
+        &self,
+        disk: &mut D,
+        index: u32,
+    ) -> Result<Option<Entry>, Error<D::Error>> {
+        Ok(self.file_from(disk, index)?.filter(|e| e.index == index))
+    }
+
+    /// Reads `entry`'s bytes from `offset` into `out`: as many as fit, or
+    /// as the file has past `offset`. `cursor` keeps where the cluster
+    /// chain was left, for the next read.
+    ///
+    /// # Errors
+    ///
+    /// The device's error, or [`Error::Corrupt`].
+    pub fn read<D: Disk>(
+        &self,
+        disk: &mut D,
+        entry: &Entry,
+        cursor: &mut Cursor,
+        offset: u32,
+        out: &mut [u8],
+    ) -> Result<usize, Error<D::Error>> {
+        #[expect(clippy::cast_possible_truncation, reason = "512")]
+        let block_bytes = BLOCK_SIZE as u32;
+        let cluster_bytes = self.per_cluster * block_bytes;
+        let want = u32::try_from(out.len()).unwrap_or(u32::MAX);
+        let end = entry.size.min(offset.saturating_add(want));
+        if cursor.first != entry.first || cursor.cluster == 0 {
+            *cursor = Cursor {
+                first: entry.first,
+                index: 0,
+                cluster: entry.first,
+            };
+        }
+        let mut buf = [[0u8; BLOCK_SIZE]; READ_BLOCKS];
+        let mut at = offset;
+        while at < end {
+            let index = at / cluster_bytes;
+            if index < cursor.index {
+                cursor.index = 0;
+                cursor.cluster = entry.first;
+            }
+            while cursor.index < index {
+                cursor.cluster = self.peek(disk, cursor.cluster)?;
+                cursor.index += 1;
+            }
+            if !(2..=self.max).contains(&cursor.cluster) {
+                return Err(Error::Corrupt);
+            }
+            let within = at % cluster_bytes;
+            let skip = (within % block_bytes) as usize;
+            let stop = end.min((index + 1) * cluster_bytes);
+            let bytes = (stop - at) as usize;
+            let blocks = (skip + bytes).div_ceil(BLOCK_SIZE).min(READ_BLOCKS);
+            let first = self.cluster_start(cursor.cluster) + u64::from(within / block_bytes);
+            disk.read(first, &mut buf[..blocks])?;
+            let n = bytes.min(blocks * BLOCK_SIZE - skip);
+            let from = (at - offset) as usize;
+            out[from..from + n].copy_from_slice(&buf.as_flattened()[skip..skip + n]);
+            #[expect(clippy::cast_possible_truncation, reason = "at most 4 KiB")]
+            {
+                at += n as u32;
+            }
+        }
+        Ok((at - offset) as usize)
+    }
+
+    /// Deletes the file at root directory entry `index`: marks its entry
+    /// deleted, then frees its clusters, writing it all now, the pending
+    /// writes first. Its space is used again from the next cluster a file
+    /// takes.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`], [`Error::Corrupt`], or the device's error.
+    pub fn delete<D: Disk>(&mut self, disk: &mut D, index: u32) -> Result<(), Error<D::Error>> {
+        let entry = self.file(disk, index)?.ok_or(Error::NotFound)?;
+        let block = self.root_block(disk, index)?.ok_or(Error::NotFound)?;
+        self.sync(disk)?;
+        let mut b = self.read_meta(disk, block)?;
+        b[(index as usize % DIR_PER_BLOCK) * 32] = DELETED;
+        disk.write(block, &[b])?;
+        let mut cluster = entry.first;
+        let mut lowest = u32::MAX;
+        // At most every cluster once, should the chain loop.
+        for _ in 0..self.max {
+            if !(2..=self.max).contains(&cluster) {
+                break;
+            }
+            // Moving to another FAT block queues two writes.
+            if self.queue.iter().filter(|w| w.is_none()).count() < 2 {
+                self.sync(disk)?;
+            }
+            let next = self.get(disk, cluster)?;
+            self.set(disk, cluster, FREE)?;
+            lowest = lowest.min(cluster);
+            cluster = next;
+        }
+        self.flush_cache();
+        self.sync(disk)?;
+        self.hint = self.hint.min(lowest);
+        Ok(())
     }
 
     /// Finds where the root directory's entries end, and the highest

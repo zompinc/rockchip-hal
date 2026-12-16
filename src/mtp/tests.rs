@@ -1,18 +1,96 @@
+#![expect(clippy::cast_possible_truncation, reason = "test sizes, all small")]
+
 extern crate std;
 
 use std::{string::String, vec, vec::Vec};
 
 use super::*;
 
-struct Card;
+/// Files in memory: handle, name, bytes.
+#[derive(Default)]
+struct Card {
+    files: Vec<(u32, &'static str, Vec<u8>)>,
+    /// Reads fail past this offset.
+    fail_at: Option<u32>,
+    busy: bool,
+}
+
+impl Card {
+    fn with(files: &[(u32, &'static str, usize)]) -> Self {
+        Self {
+            files: files
+                .iter()
+                .map(|&(h, name, len)| {
+                    (
+                        h,
+                        name,
+                        (0..len).map(|i| (i * 7 + h as usize) as u8).collect(),
+                    )
+                })
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    fn found(&self, handle: u32) -> Result<&(u32, &'static str, Vec<u8>), Failure> {
+        self.files
+            .iter()
+            .find(|f| f.0 == handle)
+            .ok_or(Failure::Gone)
+    }
+}
 
 impl Store for Card {
-    fn space(&self) -> (u64, u64) {
+    fn ready(&mut self) -> bool {
+        true
+    }
+
+    fn space(&mut self) -> (u64, u64) {
         (64 << 30, 60 << 30)
     }
 
-    fn count(&self) -> u32 {
-        0
+    fn next(&mut self, after: u32) -> Result<Option<Object>, Failure> {
+        let Some(&(handle, ..)) = self.files.iter().find(|f| f.0 > after) else {
+            return Ok(None);
+        };
+        self.object(handle).map(Some)
+    }
+
+    fn object(&mut self, handle: u32) -> Result<Object, Failure> {
+        let (handle, name, bytes) = self.found(handle)?;
+        let mut o = Object {
+            handle: *handle,
+            name: [0; 12],
+            name_len: name.len() as u8,
+            size: bytes.len() as u32,
+            // 2026-12-16 10:51:38
+            modified: (46 << 9 | 12 << 5 | 0x10, 10 << 11 | 51 << 5 | 0x13),
+        };
+        o.name[..name.len()].copy_from_slice(name.as_bytes());
+        Ok(o)
+    }
+
+    fn read(&mut self, handle: u32, offset: u32, out: &mut [u8]) -> Result<usize, Failure> {
+        if self.fail_at.is_some_and(|at| offset >= at) {
+            return Err(Failure::Io);
+        }
+        let bytes = &self.found(handle)?.2;
+        let from = (offset as usize).min(bytes.len());
+        let end = self
+            .fail_at
+            .map_or(bytes.len(), |at| bytes.len().min(at as usize));
+        let n = out.len().min(end - from);
+        out[..n].copy_from_slice(&bytes[from..from + n]);
+        Ok(n)
+    }
+
+    fn delete(&mut self, handle: u32) -> Result<(), Failure> {
+        self.found(handle)?;
+        if self.busy {
+            return Err(Failure::Busy);
+        }
+        self.files.retain(|f| f.0 != handle);
+        Ok(())
     }
 }
 
@@ -36,29 +114,48 @@ fn command(code: u16, transaction: u32, params: &[u32]) -> Vec<u8> {
 }
 
 /// The answer's data (after its header, checked) and response code and
-/// parameters.
+/// parameters, the data taken in 100-byte pieces.
+fn ask_card(
+    r: &mut Responder,
+    card: &mut Card,
+    code: u16,
+    transaction: u32,
+    params: &[u32],
+) -> (Option<Vec<u8>>, u16, Vec<u32>) {
+    let has_data = r
+        .command(&command(code, transaction, params), &IDENTITY, card)
+        .unwrap();
+    let data = has_data.then(|| {
+        let mut d = Vec::new();
+        let mut piece = [0; 100];
+        while r.data_left() > 0 {
+            let n = r.fill(card, &mut piece);
+            assert!(n > 0);
+            d.extend_from_slice(&piece[..n]);
+        }
+        assert_eq!(u32_at(&d, 0) as usize, d.len());
+        assert_eq!(u16_at(&d, 4), DATA);
+        assert_eq!(u16_at(&d, 6), code);
+        assert_eq!(u32_at(&d, 8), transaction);
+        d[HEADER..].to_vec()
+    });
+    let resp = r.response().to_vec();
+    let resp = &resp[..];
+    assert_eq!(u32_at(resp, 0) as usize, resp.len());
+    assert_eq!(u16_at(resp, 4), RESPONSE);
+    assert_eq!(u32_at(resp, 8), transaction);
+    let params = resp[HEADER..].chunks(4).map(|c| u32_at(c, 0)).collect();
+    (data, u16_at(resp, 6), params)
+}
+
+/// As [`ask_card`], with no files.
 fn ask(
     r: &mut Responder,
     code: u16,
     transaction: u32,
     params: &[u32],
 ) -> (Option<Vec<u8>>, u16, Vec<u32>) {
-    let answer = r
-        .command(&command(code, transaction, params), &IDENTITY, &Card)
-        .unwrap();
-    let data = answer.data.map(|d| {
-        assert_eq!(u32_at(d, 0) as usize, d.len());
-        assert_eq!(u16_at(d, 4), DATA);
-        assert_eq!(u16_at(d, 6), code);
-        assert_eq!(u32_at(d, 8), transaction);
-        d[HEADER..].to_vec()
-    });
-    let resp = answer.response;
-    assert_eq!(u32_at(resp, 0) as usize, resp.len());
-    assert_eq!(u16_at(resp, 4), RESPONSE);
-    assert_eq!(u32_at(resp, 8), transaction);
-    let params = resp[HEADER..].chunks(4).map(|c| u32_at(c, 0)).collect();
-    (data, u16_at(resp, 6), params)
+    ask_card(r, &mut Card::default(), code, transaction, params)
 }
 
 /// Reads a PTP string at `at`: the text and where the next field is.
@@ -85,10 +182,13 @@ fn device_info_lists_the_operations_and_identity() {
     let listed: Vec<u16> = (0..ops).map(|i| u16_at(&d, at + 4 + 2 * i)).collect();
     assert_eq!(listed, OPERATIONS);
     at += 4 + 2 * ops;
-    for _ in 0..4 {
+    for _ in 0..3 {
         assert_eq!(u32_at(&d, at), 0);
         at += 4;
     }
+    assert_eq!(u32_at(&d, at), 2);
+    assert_eq!((u16_at(&d, at + 4), u16_at(&d, at + 6)), (UNDEFINED, WAV));
+    at += 8;
     let mut strings = Vec::new();
     for _ in 0..4 {
         let (s, next) = string(&d, at);
@@ -165,6 +265,151 @@ fn what_is_not_a_command_is_ignored() {
     let mut r = Responder::new();
     let mut data = command(op::GET_DEVICE_INFO, 0, &[]);
     data[4] = DATA as u8;
-    assert!(r.command(&data, &IDENTITY, &Card).is_none());
-    assert!(r.command(&[1, 2, 3], &IDENTITY, &Card).is_none());
+    assert!(r.command(&data, &IDENTITY, &mut Card::default()).is_none());
+    assert!(
+        r.command(&[1, 2, 3], &IDENTITY, &mut Card::default())
+            .is_none()
+    );
+}
+
+fn opened() -> Responder {
+    let mut r = Responder::new();
+    ask(&mut r, op::OPEN_SESSION, 0, &[1]);
+    r
+}
+
+#[test]
+fn the_files_are_listed() {
+    let mut r = opened();
+    let mut card = Card::with(&[
+        (3, "CALL0001.WAV", 10),
+        (9, "CALL0002.WAV", 20),
+        (10, "NOTES.TXT", 1),
+    ]);
+    let (_, code, params) = ask_card(&mut r, &mut card, op::GET_NUM_OBJECTS, 1, &[ALL, 0, ALL]);
+    assert_eq!((code, params), (response::OK, vec![3]));
+    let (data, code, _) = ask_card(
+        &mut r,
+        &mut card,
+        op::GET_OBJECT_HANDLES,
+        2,
+        &[STORAGE_ID, 0, 0],
+    );
+    assert_eq!(code, response::OK);
+    let words: Vec<u32> = data.unwrap().chunks(4).map(|c| u32_at(c, 0)).collect();
+    assert_eq!(words, [3, 3, 9, 10]);
+    // Files have no children, and the format filter is not taken.
+    let (_, code, _) = ask_card(&mut r, &mut card, op::GET_OBJECT_HANDLES, 3, &[ALL, 0, 3]);
+    assert_eq!(code, response::INVALID_PARENT_OBJECT);
+    let (_, code, _) = ask_card(
+        &mut r,
+        &mut card,
+        op::GET_OBJECT_HANDLES,
+        4,
+        &[ALL, WAV.into(), 0],
+    );
+    assert_eq!(code, response::PARAMETER_NOT_SUPPORTED);
+}
+
+#[test]
+fn a_files_info_has_its_name_size_and_date() {
+    let mut r = opened();
+    let mut card = Card::with(&[(3, "CALL0001.WAV", 1000), (4, "NOTES.TXT", 5)]);
+    let (data, code, _) = ask_card(&mut r, &mut card, op::GET_OBJECT_INFO, 1, &[3]);
+    assert_eq!(code, response::OK);
+    let d = data.unwrap();
+    assert_eq!(u32_at(&d, 0), STORAGE_ID);
+    assert_eq!(u16_at(&d, 4), WAV);
+    assert_eq!(u32_at(&d, 8), 1000);
+    assert_eq!(u32_at(&d, 38), 0, "in the root");
+    let (name, at) = string(&d, 52);
+    assert_eq!(name, "CALL0001.WAV");
+    let (created, at) = string(&d, at);
+    let (modified, at) = string(&d, at);
+    assert_eq!(
+        (created.as_str(), modified.as_str()),
+        ("20261216T105138", "20261216T105138")
+    );
+    assert_eq!(string(&d, at), (String::new(), d.len()));
+
+    let (data, _, _) = ask_card(&mut r, &mut card, op::GET_OBJECT_INFO, 2, &[4]);
+    assert_eq!(u16_at(&data.unwrap(), 4), UNDEFINED);
+    for handle in [0, 5, ALL] {
+        let (data, code, _) = ask_card(&mut r, &mut card, op::GET_OBJECT_INFO, 3, &[handle]);
+        assert_eq!((data, code), (None, response::INVALID_OBJECT_HANDLE));
+    }
+}
+
+#[test]
+fn a_file_comes_whole_or_in_part() {
+    let mut r = opened();
+    let mut card = Card::with(&[(3, "CALL0001.WAV", 5000)]);
+    let bytes = card.files[0].2.clone();
+    let (data, code, params) = ask_card(&mut r, &mut card, op::GET_OBJECT, 1, &[3]);
+    assert_eq!((code, params), (response::OK, vec![]));
+    assert_eq!(data.unwrap(), bytes);
+
+    let (data, code, params) = ask_card(
+        &mut r,
+        &mut card,
+        op::GET_PARTIAL_OBJECT,
+        2,
+        &[3, 4000, 300],
+    );
+    assert_eq!((code, params), (response::OK, vec![300]));
+    assert_eq!(data.unwrap(), bytes[4000..4300]);
+    // Asked past the end: what there is.
+    let (data, _, params) = ask_card(
+        &mut r,
+        &mut card,
+        op::GET_PARTIAL_OBJECT,
+        3,
+        &[3, 4900, 300],
+    );
+    assert_eq!((data.unwrap(), params), (bytes[4900..].to_vec(), vec![100]));
+}
+
+#[test]
+fn a_read_that_fails_sends_zeros_and_says_so() {
+    let mut r = opened();
+    let mut card = Card::with(&[(3, "CALL0001.WAV", 1000)]);
+    card.fail_at = Some(500);
+    let bytes = card.files[0].2.clone();
+    let (data, code, _) = ask_card(&mut r, &mut card, op::GET_OBJECT, 1, &[3]);
+    assert_eq!(code, response::INCOMPLETE_TRANSFER);
+    let data = data.unwrap();
+    assert_eq!(data.len(), 1000);
+    assert_eq!(data[..500], bytes[..500]);
+    assert!(data[500..].iter().all(|&b| b == 0));
+    // The next command starts afresh.
+    card.fail_at = None;
+    assert_eq!(
+        ask_card(&mut r, &mut card, op::GET_OBJECT, 2, &[3]).1,
+        response::OK
+    );
+}
+
+#[test]
+fn a_file_is_deleted_unless_busy() {
+    let mut r = opened();
+    let mut card = Card::with(&[(3, "CALL0001.WAV", 10), (4, "CALL0002.WAV", 10)]);
+    card.busy = true;
+    assert_eq!(
+        ask_card(&mut r, &mut card, op::DELETE_OBJECT, 1, &[3, 0]).1,
+        response::DEVICE_BUSY
+    );
+    card.busy = false;
+    assert_eq!(
+        ask_card(&mut r, &mut card, op::DELETE_OBJECT, 2, &[3, 0]).1,
+        response::OK
+    );
+    assert_eq!(
+        ask_card(&mut r, &mut card, op::DELETE_OBJECT, 3, &[3, 0]).1,
+        response::INVALID_OBJECT_HANDLE
+    );
+    assert_eq!(
+        ask_card(&mut r, &mut card, op::DELETE_OBJECT, 4, &[ALL, 0]).1,
+        response::PARAMETER_NOT_SUPPORTED
+    );
+    assert_eq!(card.files.len(), 1);
 }

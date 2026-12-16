@@ -4,12 +4,15 @@
 //!
 //! The host sends a command container; the responder answers with a data
 //! container when the operation has data for the host, then a response
-//! container. [`Responder::command`] takes a command's bytes and returns
-//! both, each to go out as its own bulk transfer. The transport (USB bulk
-//! endpoints, in [`crate::usb::mtp`]) is not this module's business.
+//! container. [`Responder::command`] takes a command's bytes;
+//! [`Responder::fill`] then hands out the data container a piece at a time,
+//! as a file is too large to hold, and [`Responder::response`] the
+//! response. The transport (USB bulk endpoints, in [`crate::usb::mtp`]) is
+//! not this module's business.
 //!
-//! What the board offers is one storage, read-only apart from deleting,
-//! through [`Store`].
+//! What the board offers is one storage of files, read-only apart from
+//! deleting, through [`Store`]. Nothing tells files apart by kind or puts
+//! them in folders: all are in the root.
 
 #[cfg(test)]
 mod tests;
@@ -25,7 +28,8 @@ pub const HEADER: usize = 12;
 const MAX_PARAMS: usize = 5;
 /// The largest response container.
 pub const RESPONSE_BYTES: usize = HEADER + 4 * MAX_PARAMS;
-/// The largest data container this answers with in one piece.
+/// The largest dataset this builds in memory: the device, storage and
+/// object info.
 pub const DATA_BYTES: usize = 1024;
 
 /// Operations.
@@ -44,6 +48,14 @@ pub mod op {
     pub const GET_NUM_OBJECTS: u16 = 0x1006;
     /// The objects' handles.
     pub const GET_OBJECT_HANDLES: u16 = 0x1007;
+    /// An object's name, size and dates.
+    pub const GET_OBJECT_INFO: u16 = 0x1008;
+    /// An object's bytes.
+    pub const GET_OBJECT: u16 = 0x1009;
+    /// Deletes an object.
+    pub const DELETE_OBJECT: u16 = 0x100B;
+    /// Some of an object's bytes: from an offset, up to a length.
+    pub const GET_PARTIAL_OBJECT: u16 = 0x101B;
 }
 
 /// Response codes.
@@ -56,10 +68,18 @@ pub mod response {
     pub const SESSION_NOT_OPEN: u16 = 0x2003;
     /// Not one of the device info's operations.
     pub const OPERATION_NOT_SUPPORTED: u16 = 0x2005;
+    /// The data phase was cut short: what was sent is not all there is.
+    pub const INCOMPLETE_TRANSFER: u16 = 0x2007;
     /// A parameter this responder does not take, such as a format filter.
     pub const PARAMETER_NOT_SUPPORTED: u16 = 0x2006;
     /// No such storage.
     pub const INVALID_STORAGE_ID: u16 = 0x2008;
+    /// No such object.
+    pub const INVALID_OBJECT_HANDLE: u16 = 0x2009;
+    /// Not now: try again later.
+    pub const DEVICE_BUSY: u16 = 0x2019;
+    /// Objects have no children here: only the root is a parent.
+    pub const INVALID_PARENT_OBJECT: u16 = 0x201A;
     /// A parameter out of range, such as session ID 0.
     pub const INVALID_PARAMETER: u16 = 0x201D;
     /// A session is open already; its ID is the parameter.
@@ -67,7 +87,7 @@ pub mod response {
 }
 
 /// The operations [`Responder`] answers, as the device info lists them.
-const OPERATIONS: [u16; 7] = [
+const OPERATIONS: [u16; 11] = [
     op::GET_DEVICE_INFO,
     op::OPEN_SESSION,
     op::CLOSE_SESSION,
@@ -75,7 +95,18 @@ const OPERATIONS: [u16; 7] = [
     op::GET_STORAGE_INFO,
     op::GET_NUM_OBJECTS,
     op::GET_OBJECT_HANDLES,
+    op::GET_OBJECT_INFO,
+    op::GET_OBJECT,
+    op::DELETE_OBJECT,
+    op::GET_PARTIAL_OBJECT,
 ];
+
+/// Object formats: one PTP has no name for, and a WAV file.
+const UNDEFINED: u16 = 0x3000;
+const WAV: u16 = 0x3008;
+/// The formats the device info says it plays, which hosts read as the
+/// formats it holds.
+const FORMATS: [u16; 2] = [UNDEFINED, WAV];
 
 /// The one storage's ID: physical storage 1, logical storage 1.
 pub const STORAGE_ID: u32 = 0x0001_0001;
@@ -103,12 +134,85 @@ pub struct Identity<'a> {
     pub serial: &'a str,
 }
 
+/// A file the storage holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Object {
+    /// Its handle: neither 0 nor `0xFFFF_FFFF`, and the same for as long
+    /// as the file lasts.
+    pub handle: u32,
+    /// Its name, ASCII, such as `CALL0001.WAV`.
+    pub name: [u8; 12],
+    /// How much of `name` is used.
+    pub name_len: u8,
+    /// Its length in bytes.
+    pub size: u32,
+    /// When it was last written, as FAT keeps it: the date, then the time.
+    pub modified: (u16, u16),
+}
+
+impl Object {
+    /// Its name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        let name = &self.name[..usize::from(self.name_len).min(self.name.len())];
+        core::str::from_utf8(name).unwrap_or("")
+    }
+
+    fn format(&self) -> u16 {
+        let name = self.name().as_bytes();
+        let ext = name.len().checked_sub(4).map(|at| &name[at..]);
+        if ext.is_some_and(|ext| ext.eq_ignore_ascii_case(b".wav")) {
+            WAV
+        } else {
+            UNDEFINED
+        }
+    }
+}
+
+/// Why the storage did not do something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// No such object.
+    Gone,
+    /// Not now, such as while a call is recorded.
+    Busy,
+    /// The storage failed.
+    Io,
+}
+
 /// The storage the responder offers.
 pub trait Store {
+    /// Whether it can be read now. Commands, and each piece of data, wait
+    /// until it can.
+    fn ready(&mut self) -> bool;
     /// Its size and free space, in bytes.
-    fn space(&self) -> (u64, u64);
-    /// How many objects it holds.
-    fn count(&self) -> u32;
+    fn space(&mut self) -> (u64, u64);
+    /// The first object whose handle is above `after`: handles go up in
+    /// the order objects are listed.
+    ///
+    /// # Errors
+    ///
+    /// The storage's failure.
+    fn next(&mut self, after: u32) -> Result<Option<Object>, Failure>;
+    /// The object with `handle`.
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::Gone`], or the storage's failure.
+    fn object(&mut self, handle: u32) -> Result<Object, Failure>;
+    /// Reads object `handle`'s bytes from `offset` into `out`: how many,
+    /// fewer only at its end.
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::Gone`], or the storage's failure.
+    fn read(&mut self, handle: u32, offset: u32, out: &mut [u8]) -> Result<usize, Failure>;
+    /// Deletes object `handle`.
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::Gone`], [`Failure::Busy`], or the storage's failure.
+    fn delete(&mut self, handle: u32) -> Result<(), Failure>;
 }
 
 /// A command from the host.
@@ -148,21 +252,35 @@ impl Command {
     }
 }
 
-/// What to send back for a command: a data container, if any, then the
-/// response container, each its own transfer.
-#[derive(Debug)]
-pub struct Answer<'a> {
-    /// The data container, when the operation has data for the host.
-    pub data: Option<&'a [u8]>,
-    /// The response container.
-    pub response: &'a [u8],
+/// What a data container carries after its header (and, for handles,
+/// their count).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Body {
+    /// A dataset in [`Responder::data`], header included.
+    Dataset,
+    /// The objects' handles: the last one sent.
+    Handles { after: u32 },
+    /// An object's bytes from `offset`.
+    Object { handle: u32, offset: u32 },
 }
 
-/// The responder: the session, and buffers for its answers.
+/// The responder: the session, and the answer under way.
 #[derive(Debug)]
 pub struct Responder {
     session: Option<u32>,
     data: [u8; DATA_BYTES],
+    /// The data container's start: its header, and the handles' count.
+    head: [u8; HEADER + 4],
+    head_len: usize,
+    body: Body,
+    /// The data container's length, and how much of it is handed out.
+    total: u32,
+    sent: u32,
+    /// The data could not all be had: the rest went as zeros.
+    short: bool,
+    transaction: u32,
+    code: u16,
+    param: Option<u32>,
     response: [u8; RESPONSE_BYTES],
 }
 
@@ -172,6 +290,10 @@ impl Default for Responder {
     }
 }
 
+/// What [`Responder::run`] decides: the response code and parameter, and
+/// the data phase's length, if there is one.
+type Outcome = (u16, Option<u32>, Option<u32>);
+
 impl Responder {
     /// No session yet.
     #[must_use]
@@ -179,6 +301,15 @@ impl Responder {
         Self {
             session: None,
             data: [0; DATA_BYTES],
+            head: [0; HEADER + 4],
+            head_len: 0,
+            body: Body::Dataset,
+            total: 0,
+            sent: 0,
+            short: false,
+            transaction: 0,
+            code: response::OK,
+            param: None,
             response: [0; RESPONSE_BYTES],
         }
     }
@@ -192,83 +323,184 @@ impl Responder {
     /// Forgets the session, as a USB reset or a class reset does.
     pub fn reset(&mut self) {
         self.session = None;
+        self.total = 0;
+        self.sent = 0;
     }
 
-    /// Answers the command in `bytes`: `None` when it is not a command
-    /// container, which the host should not send.
+    /// Runs the command in `bytes`: whether a data container comes before
+    /// the response, or `None` when it is not a command container, which
+    /// the host should not send.
     pub fn command<S: Store>(
         &mut self,
         bytes: &[u8],
         identity: &Identity,
-        store: &S,
-    ) -> Option<Answer<'_>> {
+        store: &mut S,
+    ) -> Option<bool> {
         let command = Command::parse(bytes)?;
-        let (code, data_len, params) = self.run(&command, identity, store);
+        self.transaction = command.transaction;
+        self.body = Body::Dataset;
+        self.head_len = 0;
+        self.sent = 0;
+        self.short = false;
+        let (code, param, data) = self.run(&command, identity, store);
+        self.code = code;
+        self.param = param;
+        self.total = data.unwrap_or(0);
+        if let Some(length) = data {
+            let header = match self.body {
+                Body::Dataset => &mut self.data[..HEADER],
+                Body::Handles { .. } | Body::Object { .. } => &mut self.head[..HEADER],
+            };
+            put_u32(header, 0, length);
+            put_u16(header, 4, DATA);
+            put_u16(header, 6, command.code);
+            put_u32(header, 8, command.transaction);
+        }
+        Some(data.is_some())
+    }
+
+    /// How much of the data container is still to be handed out.
+    #[must_use]
+    pub const fn data_left(&self) -> u32 {
+        self.total - self.sent
+    }
+
+    /// Puts the data container's next bytes in `out`, at least 4 bytes
+    /// long: how many. Reads the storage, which must be ready.
+    pub fn fill<S: Store>(&mut self, store: &mut S, out: &mut [u8]) -> usize {
+        let mut n = 0;
+        while n < out.len() && self.sent < self.total {
+            let at = self.sent as usize;
+            let left = (self.total - self.sent) as usize;
+            let room = &mut out[n..];
+            let room_len = room.len().min(left);
+            let room = &mut room[..room_len];
+            let wrote = if at < self.head_len {
+                let k = room_len.min(self.head_len - at);
+                room[..k].copy_from_slice(&self.head[at..at + k]);
+                k
+            } else {
+                match self.body {
+                    Body::Dataset => {
+                        room.copy_from_slice(&self.data[at..at + room_len]);
+                        room_len
+                    }
+                    Body::Handles { after } => {
+                        if room_len < 4 {
+                            break;
+                        }
+                        let handle = match store.next(after) {
+                            Ok(Some(o)) if !self.short => o.handle,
+                            _ => {
+                                self.short = true;
+                                0
+                            }
+                        };
+                        self.body = Body::Handles { after: handle };
+                        room[..4].copy_from_slice(&handle.to_le_bytes());
+                        4
+                    }
+                    Body::Object { handle, offset } => {
+                        #[expect(clippy::cast_possible_truncation, reason = "16")]
+                        let from = offset + self.sent - self.head_len as u32;
+                        let k = if self.short {
+                            0
+                        } else {
+                            store.read(handle, from, room).unwrap_or(0)
+                        };
+                        if k == 0 {
+                            // Gone or failed: the length is promised, so
+                            // zeros, and a response that says so.
+                            self.short = true;
+                            room.fill(0);
+                            room_len
+                        } else {
+                            k
+                        }
+                    }
+                }
+            };
+            n += wrote;
+            #[expect(clippy::cast_possible_truncation, reason = "at most `out`")]
+            {
+                self.sent += wrote as u32;
+            }
+        }
+        n
+    }
+
+    /// The response container, once the data is out.
+    pub fn response(&mut self) -> &[u8] {
+        let code = if self.short {
+            response::INCOMPLETE_TRANSFER
+        } else {
+            self.code
+        };
         let mut writer = Writer::new(&mut self.response);
         writer.u32(0);
         writer.u16(RESPONSE);
         writer.u16(code);
-        writer.u32(command.transaction);
-        for p in params.iter().flatten() {
-            writer.u32(*p);
+        writer.u32(self.transaction);
+        if let Some(p) = self.param {
+            writer.u32(p);
         }
         let length = writer.at;
         put_u32(&mut self.response, 0, len32(length));
-        let data = data_len.map(|n| {
-            put_u32(&mut self.data, 0, len32(n));
-            put_u16(&mut self.data, 4, DATA);
-            put_u16(&mut self.data, 6, command.code);
-            put_u32(&mut self.data, 8, command.transaction);
-            &self.data[..n]
-        });
-        Some(Answer {
-            data,
-            response: &self.response[..length],
-        })
+        &self.response[..length]
     }
 
-    /// Runs `command`: its response code, the data container's length if
-    /// it has one (written to `self.data` past the header), and the
-    /// response's parameters.
-    fn run<S: Store>(
-        &mut self,
-        command: &Command,
-        identity: &Identity,
-        store: &S,
-    ) -> (u16, Option<usize>, [Option<u32>; 1]) {
+    /// A dataset written to `self.data` after the header: the outcome
+    /// that sends it.
+    fn dataset(written: usize) -> Outcome {
+        (response::OK, None, Some(len32(HEADER + written)))
+    }
+
+    /// Runs `command`: its response code and parameter, and the data
+    /// container's length if it has one, its body set up.
+    fn run<S: Store>(&mut self, command: &Command, identity: &Identity, store: &mut S) -> Outcome {
         let [p1, p2, p3, ..] = command.params;
-        let none = [None];
         if command.code == op::GET_DEVICE_INFO {
             let n = device_info(&mut self.data, identity);
-            return (response::OK, Some(n), none);
+            return (response::OK, None, Some(len32(n)));
         }
         if command.code == op::OPEN_SESSION {
             return match self.session {
-                Some(id) => (response::SESSION_ALREADY_OPEN, None, [Some(id)]),
-                None if p1 == 0 => (response::INVALID_PARAMETER, None, none),
+                Some(id) => (response::SESSION_ALREADY_OPEN, Some(id), None),
+                None if p1 == 0 => (response::INVALID_PARAMETER, None, None),
                 None => {
                     self.session = Some(p1);
-                    (response::OK, None, none)
+                    (response::OK, None, None)
                 }
             };
         }
         if !OPERATIONS.contains(&command.code) {
-            return (response::OPERATION_NOT_SUPPORTED, None, none);
+            return (response::OPERATION_NOT_SUPPORTED, None, None);
         }
         if self.session.is_none() {
-            return (response::SESSION_NOT_OPEN, None, none);
+            return (response::SESSION_NOT_OPEN, None, None);
         }
         let storage_ok = p1 == STORAGE_ID || p1 == ALL;
+        let listing = matches!(command.code, op::GET_NUM_OBJECTS | op::GET_OBJECT_HANDLES);
+        if listing && !storage_ok {
+            return (response::INVALID_STORAGE_ID, None, None);
+        }
+        if listing && p2 != 0 {
+            // A format to filter by.
+            return (response::PARAMETER_NOT_SUPPORTED, None, None);
+        }
+        if listing && p3 != 0 && p3 != ALL {
+            return (response::INVALID_PARENT_OBJECT, None, None);
+        }
         match command.code {
             op::CLOSE_SESSION => {
                 self.session = None;
-                (response::OK, None, none)
+                (response::OK, None, None)
             }
             op::GET_STORAGE_IDS => {
                 let mut w = Writer::new(&mut self.data[HEADER..]);
                 w.u32(1);
                 w.u32(STORAGE_ID);
-                (response::OK, Some(HEADER + w.at), none)
+                Self::dataset(w.at)
             }
             op::GET_STORAGE_INFO if p1 == STORAGE_ID => {
                 let (size, free) = store.space();
@@ -281,30 +513,147 @@ impl Responder {
                 w.u32(ALL); // free space in objects: not counted
                 w.string("SD card");
                 w.string("");
-                (response::OK, Some(HEADER + w.at), none)
+                Self::dataset(w.at)
             }
-            op::GET_STORAGE_INFO => (response::INVALID_STORAGE_ID, None, none),
-            // Formats and folders are not told apart yet: everything is in
-            // the root.
-            op::GET_NUM_OBJECTS | op::GET_OBJECT_HANDLES if !storage_ok => {
-                (response::INVALID_STORAGE_ID, None, none)
-            }
-            op::GET_NUM_OBJECTS | op::GET_OBJECT_HANDLES if p2 != 0 && p2 != ALL => {
-                (response::PARAMETER_NOT_SUPPORTED, None, none)
-            }
-            op::GET_NUM_OBJECTS | op::GET_OBJECT_HANDLES if p3 != 0 && p3 != ALL => {
-                (response::PARAMETER_NOT_SUPPORTED, None, none)
-            }
-            op::GET_NUM_OBJECTS => (response::OK, None, [Some(store.count())]),
-            op::GET_OBJECT_HANDLES => {
-                let mut w = Writer::new(&mut self.data[HEADER..]);
-                // No objects yet.
-                w.u32(0);
-                (response::OK, Some(HEADER + w.at), none)
-            }
-            _ => (response::GENERAL_ERROR, None, none),
+            op::GET_STORAGE_INFO => (response::INVALID_STORAGE_ID, None, None),
+            op::GET_NUM_OBJECTS => match count(store) {
+                Ok(n) => (response::OK, Some(n), None),
+                Err(_) => (response::GENERAL_ERROR, None, None),
+            },
+            op::GET_OBJECT_HANDLES => match count(store) {
+                Ok(n) => {
+                    put_u32(&mut self.head, HEADER, n);
+                    self.head_len = HEADER + 4;
+                    self.body = Body::Handles { after: 0 };
+                    (response::OK, None, Some(len32(HEADER + 4) + 4 * n))
+                }
+                Err(_) => (response::GENERAL_ERROR, None, None),
+            },
+            op::GET_OBJECT_INFO => match object(store, p1) {
+                Ok(o) => {
+                    let n = object_info(&mut self.data, &o);
+                    Self::dataset(n)
+                }
+                Err(code) => (code, None, None),
+            },
+            op::GET_OBJECT | op::GET_PARTIAL_OBJECT => self.send_object(command, store),
+            op::DELETE_OBJECT if p1 == ALL => (response::PARAMETER_NOT_SUPPORTED, None, None),
+            op::DELETE_OBJECT => match store.delete(p1) {
+                Ok(()) => (response::OK, None, None),
+                Err(f) => (failure(f), None, None),
+            },
+            _ => (response::GENERAL_ERROR, None, None),
         }
     }
+}
+
+impl Responder {
+    /// Sets up an object's bytes as the data: all of them, or for a
+    /// partial object those from parameter 2, at most parameter 3.
+    fn send_object<S: Store>(&mut self, command: &Command, store: &mut S) -> Outcome {
+        let [handle, from, most, ..] = command.params;
+        let o = match object(store, handle) {
+            Ok(o) => o,
+            Err(code) => return (code, None, None),
+        };
+        let partial = command.code == op::GET_PARTIAL_OBJECT;
+        let offset = if partial { from.min(o.size) } else { 0 };
+        let length = if partial {
+            (o.size - offset).min(most)
+        } else {
+            o.size
+        };
+        self.head_len = HEADER;
+        self.body = Body::Object {
+            handle: o.handle,
+            offset,
+        };
+        let param = partial.then_some(length);
+        (
+            response::OK,
+            param,
+            Some(len32(HEADER).saturating_add(length)),
+        )
+    }
+}
+
+/// How many objects `store` holds.
+fn count<S: Store>(store: &mut S) -> Result<u32, Failure> {
+    let (mut n, mut after) = (0, 0);
+    while let Some(o) = store.next(after)? {
+        n += 1;
+        after = o.handle;
+    }
+    Ok(n)
+}
+
+/// The object with `handle`, or the response that says why not.
+fn object<S: Store>(store: &mut S, handle: u32) -> Result<Object, u16> {
+    if handle == 0 || handle == ALL {
+        return Err(response::INVALID_OBJECT_HANDLE);
+    }
+    store.object(handle).map_err(failure)
+}
+
+/// The response for `failure`.
+const fn failure(failure: Failure) -> u16 {
+    match failure {
+        Failure::Gone => response::INVALID_OBJECT_HANDLE,
+        Failure::Busy => response::DEVICE_BUSY,
+        Failure::Io => response::GENERAL_ERROR,
+    }
+}
+
+/// FAT's date and time as PTP writes them: `YYYYMMDDThhmmss`.
+fn date_time((date, time): (u16, u16)) -> [u8; 15] {
+    let fields = [
+        (1980 + u32::from(date >> 9), 4),
+        (u32::from((date >> 5) & 0x0F), 2),
+        (u32::from(date & 0x1F), 2),
+        (u32::from(time >> 11), 2),
+        (u32::from((time >> 5) & 0x3F), 2),
+        (u32::from(time & 0x1F) * 2, 2),
+    ];
+    let mut out = [b'T'; 15];
+    let mut at = 0;
+    for (i, (mut value, digits)) in fields.into_iter().enumerate() {
+        if i == 3 {
+            at += 1; // the T
+        }
+        for d in out[at..at + digits].iter_mut().rev() {
+            *d = b'0' + (value % 10) as u8;
+            value /= 10;
+        }
+        at += digits;
+    }
+    out
+}
+
+/// The object info dataset after the header: its length.
+fn object_info(data: &mut [u8; DATA_BYTES], object: &Object) -> usize {
+    let mut w = Writer::new(&mut data[HEADER..]);
+    w.u32(STORAGE_ID);
+    w.u16(object.format());
+    w.u16(0); // protection: none
+    w.u32(object.size);
+    w.u16(0); // no thumbnail: its format,
+    w.u32(0); // size,
+    w.u32(0); // width
+    w.u32(0); // and height
+    w.u32(0); // not an image: width,
+    w.u32(0); // height
+    w.u32(0); // and depth
+    w.u32(0); // parent: the root
+    w.u16(0); // not an association (a folder)
+    w.u32(0);
+    w.u32(0); // sequence number
+    w.string(object.name());
+    let stamp = date_time(object.modified);
+    let stamp = core::str::from_utf8(&stamp).unwrap_or("");
+    w.string(stamp); // created: FAT's creation date is not kept apart
+    w.string(stamp);
+    w.string(""); // keywords
+    w.at
 }
 
 /// The device info dataset after the header: its container's length.
@@ -322,7 +671,10 @@ fn device_info(data: &mut [u8; DATA_BYTES], identity: &Identity) -> usize {
     w.u32(0); // events
     w.u32(0); // device properties
     w.u32(0); // capture formats
-    w.u32(0); // playback formats
+    w.u32(len32(FORMATS.len()));
+    for format in FORMATS {
+        w.u16(format);
+    }
     w.string(identity.manufacturer);
     w.string(identity.model);
     w.string(identity.version);
@@ -395,7 +747,7 @@ fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
     bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
 
-/// A container's length, which fits: containers here are small.
+/// A length that fits 32 bits: a dataset's, or a small count.
 #[expect(clippy::cast_possible_truncation, reason = "below DATA_BYTES")]
 const fn len32(bytes: usize) -> u32 {
     bytes as u32

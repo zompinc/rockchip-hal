@@ -171,6 +171,9 @@ pub trait Bulk {
     fn write(&mut self, address: u8, bytes: &[u8]) -> usize;
     /// How many bytes wait to go on the IN endpoint `address`.
     fn pending(&self, address: u8) -> usize;
+    /// Whether the next write to the IN endpoint `address` ends with an
+    /// empty packet when it is a whole number of packets.
+    fn end_with_empty_packet(&mut self, address: u8, on: bool);
 }
 
 impl<R, D, C> Bulk for dwc3_device::Controller<R, D, C>
@@ -190,30 +193,46 @@ where
     fn pending(&self, address: u8) -> usize {
         Self::pending(self, address)
     }
+
+    fn end_with_empty_packet(&mut self, address: u8, on: bool) {
+        Self::set_zero_length_packets(self, address, on);
+    }
 }
+
+/// The most a write to the bulk IN endpoint takes: the controller's
+/// buffer.
+pub const PIECE: usize = 4096;
 
 /// Where an answer has got to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sending {
     /// Waiting for a command.
     Idle,
-    /// The data container, then the response.
+    /// A command of this length has arrived; it runs once the storage is
+    /// ready.
+    Command(usize),
+    /// The data container, a piece at a time, then the response.
     Data,
     /// The response.
     Response,
 }
 
 /// Carries commands to a [`Responder`] and its answers back.
+///
+/// A data container goes out as writes of up to [`PIECE`] bytes, one at a
+/// time, that the host reads as one transfer: only the last may end with
+/// an empty packet, which tells the host the container ended on a packet's
+/// boundary.
 #[derive(Debug)]
 pub struct Link {
     responder: Responder,
     /// A command as it arrives.
     command: [u8; mtp::RESPONSE_BYTES],
     received: usize,
-    data: [u8; mtp::DATA_BYTES],
-    data_len: usize,
-    response: [u8; mtp::RESPONSE_BYTES],
-    response_len: usize,
+    /// The data's next piece, and how much of it is written.
+    piece: [u8; PIECE],
+    piece_len: usize,
+    piece_sent: usize,
     sending: Sending,
 }
 
@@ -231,10 +250,9 @@ impl Link {
             responder: Responder::new(),
             command: [0; mtp::RESPONSE_BYTES],
             received: 0,
-            data: [0; mtp::DATA_BYTES],
-            data_len: 0,
-            response: [0; mtp::RESPONSE_BYTES],
-            response_len: 0,
+            piece: [0; PIECE],
+            piece_len: 0,
+            piece_sent: 0,
             sending: Sending::Idle,
         }
     }
@@ -245,36 +263,75 @@ impl Link {
         self.responder.in_session()
     }
 
+    /// Whether an answer is under way.
+    #[must_use]
+    pub fn busy(&self) -> bool {
+        self.sending != Sending::Idle
+    }
+
     /// Drops what is in progress, and the session too on a reset or a new
     /// configuration.
     pub fn reset(&mut self, request: Request) {
         self.received = 0;
+        self.piece_len = 0;
+        self.piece_sent = 0;
         self.sending = Sending::Idle;
         if request == Request::Reset {
             self.responder.reset();
         }
     }
 
-    /// Moves things along: takes a command when one has arrived, and sends
-    /// its answer a container at a time.
-    pub fn poll<B: Bulk, S: Store>(&mut self, bulk: &mut B, identity: &Identity, store: &S) {
+    /// Moves things along: takes a command when one has arrived, runs it
+    /// when the storage is ready, and sends its answer a piece at a time.
+    pub fn poll<B: Bulk, S: Store>(&mut self, bulk: &mut B, identity: &Identity, store: &mut S) {
         match self.sending {
-            Sending::Idle => self.receive(bulk, identity, store),
-            Sending::Data if bulk.pending(BULK_IN) == 0 => {
-                if bulk.write(BULK_IN, &self.data[..self.data_len]) == self.data_len {
-                    self.sending = Sending::Response;
-                }
+            Sending::Idle => self.receive(bulk),
+            Sending::Command(length) if store.ready() => {
+                self.sending =
+                    match self
+                        .responder
+                        .command(&self.command[..length], identity, store)
+                    {
+                        None => Sending::Idle,
+                        Some(true) => Sending::Data,
+                        Some(false) => Sending::Response,
+                    };
             }
+            Sending::Data if bulk.pending(BULK_IN) == 0 => self.send_piece(bulk, store),
             Sending::Response if bulk.pending(BULK_IN) == 0 => {
-                if bulk.write(BULK_IN, &self.response[..self.response_len]) == self.response_len {
+                bulk.end_with_empty_packet(BULK_IN, true);
+                let response = self.responder.response();
+                if bulk.write(BULK_IN, response) == response.len() {
                     self.sending = Sending::Idle;
                 }
             }
-            Sending::Data | Sending::Response => {}
+            Sending::Command(_) | Sending::Data | Sending::Response => {}
         }
     }
 
-    fn receive<B: Bulk, S: Store>(&mut self, bulk: &mut B, identity: &Identity, store: &S) {
+    /// Writes the data's next piece, reading it first when the last is
+    /// out and the storage is ready.
+    fn send_piece<B: Bulk, S: Store>(&mut self, bulk: &mut B, store: &mut S) {
+        if self.piece_sent == self.piece_len {
+            if self.responder.data_left() == 0 {
+                self.sending = Sending::Response;
+                return;
+            }
+            if !store.ready() {
+                return;
+            }
+            self.piece_len = self.responder.fill(store, &mut self.piece);
+            self.piece_sent = 0;
+        }
+        let last = self.responder.data_left() == 0;
+        bulk.end_with_empty_packet(BULK_IN, last);
+        self.piece_sent += bulk.write(BULK_IN, &self.piece[self.piece_sent..self.piece_len]);
+        if last && self.piece_sent == self.piece_len {
+            self.sending = Sending::Response;
+        }
+    }
+
+    fn receive<B: Bulk>(&mut self, bulk: &mut B) {
         let room = &mut self.command[self.received..];
         self.received += bulk.read(BULK_OUT, room);
         if self.received < 4 {
@@ -295,22 +352,7 @@ impl Link {
             return;
         }
         self.received = 0;
-        let Some(answer) = self
-            .responder
-            .command(&self.command[..length], identity, store)
-        else {
-            return;
-        };
-        self.response_len = answer.response.len();
-        self.response[..self.response_len].copy_from_slice(answer.response);
-        self.sending = match answer.data {
-            Some(data) => {
-                self.data_len = data.len();
-                self.data[..data.len()].copy_from_slice(data);
-                Sending::Data
-            }
-            None => Sending::Response,
-        };
+        self.sending = Sending::Command(length);
     }
 }
 

@@ -53,7 +53,7 @@
 use core::fmt::Write;
 use rockchip_hal::{
     fat32, loader, mmu,
-    mtp::{Identity, Store},
+    mtp::{Failure, Identity, Object, Store},
     recorder::{Event, Recorder},
     sd::{self, BLOCK_SIZE, Block, Card},
     sdmmc, slots, timer, typec,
@@ -326,11 +326,9 @@ fn main() -> ! {
     };
     // The recordings' card: still before the phone, as formatting it the
     // first time takes seconds.
-    let mut space = Space(0);
     let mut recording = match recorder() {
         Ok((card, recorder, mib)) => {
             writeln!(uart, "call-bridge: recording calls to the card's {mib} MiB").ok();
-            space = Space(mib << 20);
             Some((card, recorder))
         }
         Err(e) => {
@@ -431,7 +429,10 @@ fn main() -> ! {
         if request != Request::None {
             link.reset(request);
         }
-        link.poll(&mut phone, &identity, &space);
+        match recording.as_mut() {
+            Some((card, rec)) => link.poll(&mut phone, &identity, &mut rec.files(card)),
+            None => link.poll(&mut phone, &identity, &mut NoCard),
+        }
         if link.in_session() != in_session {
             in_session = link.in_session();
             let state = if in_session { "opened" } else { "closed" };
@@ -681,16 +682,32 @@ fn main() -> ! {
     end();
 }
 
-/// The card as MTP shows it: its size in bytes, and no files yet.
-struct Space(u64);
+/// No card, or none that works: MTP shows an empty storage.
+struct NoCard;
 
-impl Store for Space {
-    fn space(&self) -> (u64, u64) {
-        (self.0, self.0)
+impl Store for NoCard {
+    fn ready(&mut self) -> bool {
+        true
     }
 
-    fn count(&self) -> u32 {
-        0
+    fn space(&mut self) -> (u64, u64) {
+        (0, 0)
+    }
+
+    fn next(&mut self, _: u32) -> Result<Option<Object>, Failure> {
+        Ok(None)
+    }
+
+    fn object(&mut self, _: u32) -> Result<Object, Failure> {
+        Err(Failure::Gone)
+    }
+
+    fn read(&mut self, _: u32, _: u32, _: &mut [u8]) -> Result<usize, Failure> {
+        Err(Failure::Gone)
+    }
+
+    fn delete(&mut self, _: u32) -> Result<(), Failure> {
+        Err(Failure::Gone)
     }
 }
 

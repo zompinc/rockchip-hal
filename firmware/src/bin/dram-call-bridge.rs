@@ -130,6 +130,9 @@ static mut AREA: Area = Area([0; AREA_BYTES]);
 /// The recording's buffer: 1 MiB, 5.5 s, past the longest a card takes to
 /// write a cluster.
 static mut RECORDING: [Block; 2048] = [[0; BLOCK_SIZE]; 2048];
+/// MTP steps shorter than this are not reported.
+const MTP_QUICK_US: u64 = 200;
+
 /// The recordings' volume label.
 const LABEL: [u8; 11] = *b"CALLS      ";
 /// How long a recording gets to reach the card at the end of a run.
@@ -398,6 +401,7 @@ fn main() -> ! {
     // Samples repeated and skipped.
     let mut slips = [0u32; 2];
     let mut next_report = timer::now_us() + REPORT_US;
+    let mut mtp_longest = 0;
     // Sent by the PC, a run ends and returns to the loader; booted from a
     // slot, it runs until power-off.
     let end_at = if loader::installed() && slots::booted_from().is_none() {
@@ -429,10 +433,12 @@ fn main() -> ! {
         if request != Request::None {
             link.reset(request);
         }
+        let started = timer::now_us();
         match recording.as_mut() {
             Some((card, rec)) => link.poll(&mut phone, &identity, &mut rec.files(card)),
             None => link.poll(&mut phone, &identity, &mut NoCard),
         }
+        mtp_longest = mtp_longest.max(timer::now_us() - started);
         if link.in_session() != in_session {
             in_session = link.in_session();
             let state = if in_session { "opened" } else { "closed" };
@@ -642,6 +648,10 @@ fn main() -> ! {
                 )
                 .ok();
             }
+            if mtp_longest > MTP_QUICK_US {
+                writeln!(console, "call-bridge: MTP's longest step {mtp_longest} us").ok();
+            }
+            mtp_longest = 0;
         }
     }
     let stopped = phone.stop();
@@ -687,6 +697,10 @@ struct NoCard;
 
 impl Store for NoCard {
     fn ready(&mut self) -> bool {
+        true
+    }
+
+    fn can_transfer(&mut self) -> bool {
         true
     }
 

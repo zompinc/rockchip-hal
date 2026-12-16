@@ -21,7 +21,8 @@
 use core::fmt;
 
 use crate::{
-    fat32::{self, Disk, File, Volume},
+    fat32::{self, Cursor, Disk, Entry, File, Volume},
+    mtp::{Failure, Object, Store},
     sd::{BLOCK_SIZE, Block, Progress},
 };
 
@@ -134,6 +135,8 @@ pub struct Recorder {
     job: Option<Job>,
     recording: Option<Recording>,
     dropped: u32,
+    /// Where MTP's last read of a file got to.
+    cursor: Cursor,
 }
 
 impl fmt::Debug for Recorder {
@@ -190,6 +193,16 @@ impl Recorder {
             job: None,
             recording: None,
             dropped: 0,
+            cursor: Cursor::default(),
+        }
+    }
+
+    /// The card's files, for MTP to list, send and delete, between the
+    /// recording's writes.
+    pub fn files<'a, D: Disk>(&'a mut self, disk: &'a mut D) -> Files<'a, D> {
+        Files {
+            recorder: self,
+            disk,
         }
     }
 
@@ -383,6 +396,103 @@ impl Recorder {
             });
         }
         Ok(Event::None)
+    }
+}
+
+/// The card's files as MTP offers them: those in the root directory, each
+/// with its entry's place there, plus one, as its handle. The card is read
+/// only while no write of the recording is under way, and a file is
+/// deleted only while no call is recorded, as that writes the FAT at once.
+pub struct Files<'a, D> {
+    recorder: &'a mut Recorder,
+    disk: &'a mut D,
+}
+
+impl<D> fmt::Debug for Files<'_, D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Files").finish_non_exhaustive()
+    }
+}
+
+/// An entry as MTP shows it.
+fn object(entry: &Entry) -> Object {
+    let mut name = [0; 12];
+    let base = entry.name[..8].trim_ascii_end();
+    let ext = entry.name[8..].trim_ascii_end();
+    name[..base.len()].copy_from_slice(base);
+    let mut len = base.len();
+    if !ext.is_empty() {
+        name[len] = b'.';
+        name[len + 1..len + 1 + ext.len()].copy_from_slice(ext);
+        len += 1 + ext.len();
+    }
+    #[expect(clippy::cast_possible_truncation, reason = "at most 12")]
+    Object {
+        handle: entry.index + 1,
+        name,
+        name_len: len as u8,
+        size: entry.size,
+        modified: entry.modified,
+    }
+}
+
+const fn failure<E>(e: &Error<E>) -> Failure {
+    match e {
+        fat32::Error::NotFound => Failure::Gone,
+        _ => Failure::Io,
+    }
+}
+
+impl<D: Disk> Files<'_, D> {
+    fn entry(&mut self, handle: u32) -> Result<Entry, Failure> {
+        let index = handle.checked_sub(1).ok_or(Failure::Gone)?;
+        match self.recorder.volume.file(self.disk, index) {
+            Ok(Some(entry)) => Ok(entry),
+            Ok(None) => Err(Failure::Gone),
+            Err(e) => Err(failure(&e)),
+        }
+    }
+}
+
+impl<D: Disk> Store for Files<'_, D> {
+    fn ready(&mut self) -> bool {
+        self.recorder.job.is_none()
+    }
+
+    fn space(&mut self) -> (u64, u64) {
+        let volume = &self.recorder.volume;
+        (volume.size_bytes(), volume.free_bytes())
+    }
+
+    fn next(&mut self, after: u32) -> Result<Option<Object>, Failure> {
+        match self.recorder.volume.file_from(self.disk, after) {
+            Ok(entry) => Ok(entry.as_ref().map(object)),
+            Err(e) => Err(failure(&e)),
+        }
+    }
+
+    fn object(&mut self, handle: u32) -> Result<Object, Failure> {
+        self.entry(handle).map(|e| object(&e))
+    }
+
+    fn read(&mut self, handle: u32, offset: u32, out: &mut [u8]) -> Result<usize, Failure> {
+        let entry = self.entry(handle)?;
+        let recorder = &mut *self.recorder;
+        recorder
+            .volume
+            .read(self.disk, &entry, &mut recorder.cursor, offset, out)
+            .map_err(|e| failure(&e))
+    }
+
+    fn delete(&mut self, handle: u32) -> Result<(), Failure> {
+        self.entry(handle)?;
+        if self.recorder.busy() {
+            return Err(Failure::Busy);
+        }
+        self.recorder
+            .volume
+            .delete(self.disk, handle - 1)
+            .map_err(|e| failure(&e))
     }
 }
 

@@ -229,3 +229,79 @@ fn a_microphone_opened_for_a_moment_leaves_nothing() {
     assert_eq!(&name, b"CALL0001WAV");
     assert_eq!(names(&mut card.memory), ["CALL0001.WAV"]);
 }
+
+/// Every file the store lists.
+fn listed(files: &mut Files<'_, Card>) -> Vec<Object> {
+    let mut found = Vec::new();
+    let mut after = 0;
+    while let Some(o) = files.next(after).unwrap() {
+        after = o.handle;
+        found.push(o);
+    }
+    found
+}
+
+#[test]
+fn mtp_lists_reads_and_deletes_the_calls() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 1024);
+    record(&mut card, &mut rec, 2 * 48_000, 48);
+    record(&mut card, &mut rec, 3 * 48_000, 48);
+    let wav = contents(&mut card.memory, "CALL0002.WAV");
+    let mut files = rec.files(&mut card);
+    assert!(files.ready());
+    let found = listed(&mut files);
+    let listed_names: Vec<_> = found.iter().map(Object::name).collect();
+    assert_eq!(listed_names, ["CALL0001.WAV", "CALL0002.WAV"]);
+    assert_eq!(found[1].size as usize, wav.len());
+    let mut back = Vec::new();
+    let mut piece = [0; 4096];
+    loop {
+        let n = files
+            .read(found[1].handle, back.len() as u32, &mut piece)
+            .unwrap();
+        if n == 0 {
+            break;
+        }
+        back.extend_from_slice(&piece[..n]);
+    }
+    assert_eq!(back, wav);
+    files.delete(found[0].handle).unwrap();
+    assert_eq!(files.object(found[0].handle), Err(Failure::Gone));
+    assert_eq!(listed(&mut files), [found[1]]);
+    assert_eq!(names(&mut card.memory), ["CALL0002.WAV"]);
+}
+
+#[test]
+fn mtp_waits_for_the_recordings_writes_and_deletes_after_the_call() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 1024);
+    record(&mut card, &mut rec, 2 * 48_000, 48);
+    assert!(rec.start());
+    let mut seen_busy_card = false;
+    for i in 0..3 * 48_000 {
+        let (l, r) = frame(i);
+        rec.push(l, r);
+        if i % 48 == 0 {
+            rec.poll(&mut card).unwrap();
+            let mut files = rec.files(&mut card);
+            if files.ready() {
+                // Reading between the recording's writes leaves them be.
+                let first = listed(&mut files)[0];
+                let mut piece = [0; 1000];
+                assert_eq!(files.read(first.handle, 0, &mut piece), Ok(1000));
+                assert_eq!(files.delete(first.handle), Err(Failure::Busy));
+            } else {
+                seen_busy_card = true;
+            }
+        }
+    }
+    assert!(seen_busy_card);
+    rec.stop();
+    while !matches!(rec.poll(&mut card).unwrap(), Event::Saved { .. }) {}
+    let frames = frames(&contents(&mut card.memory, "CALL0002.WAV"));
+    assert!(frames.iter().enumerate().all(|(i, f)| *f == frame(i)));
+    let mut files = rec.files(&mut card);
+    let first = listed(&mut files)[0];
+    assert_eq!(files.delete(first.handle), Ok(()));
+}

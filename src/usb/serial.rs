@@ -411,6 +411,13 @@ mod tests {
     }
 
     #[test]
+    fn the_class_is_the_interfaces() {
+        // Not a webcam's (0xEF, 2, 1): Android offers camera apps for it.
+        assert_eq!(&DEVICE_DESCRIPTOR[4..7], &[0, 0, 0]);
+        assert_eq!(&QUALIFIER[4..7], &[0, 0, 0]);
+    }
+
+    #[test]
     fn line_coding_round_trips() {
         let mut port = SerialPort::new("test");
         port.expecting_coding = true;

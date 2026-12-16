@@ -24,6 +24,7 @@ use crate::{mmio, mmu, timer};
 
 pub mod audio;
 pub mod hand_back;
+pub mod mtp;
 pub mod serial;
 
 /// The controller's registers.

@@ -165,8 +165,8 @@ fn a_call_cut_off_keeps_what_was_committed() {
     let mut card = card();
     let mut rec = recorder(&mut card, 1024);
     assert!(rec.start());
-    // 12 s, never stopped: as if the power went.
-    for i in 0..12 * 48_000 {
+    // 10 s, never stopped: as if the power went.
+    for i in 0..10 * 48_000 {
         let (l, r) = frame(i);
         rec.push(l, r);
         if i % 48 == 0 {
@@ -175,8 +175,12 @@ fn a_call_cut_off_keeps_what_was_committed() {
     }
     let wav = contents(&mut card.memory, "CALL0001.WAV");
     let got = frames(&wav);
-    // Two commits of 1 MiB at least.
-    assert!(wav.len() >= 2 << 20, "{} bytes", wav.len());
+    // All but the last second, less the cluster still being written.
+    assert!(
+        got.len() >= 9 * 48_000 - 32 * 1024 / 4,
+        "{} frames",
+        got.len()
+    );
     assert!(got.iter().enumerate().all(|(i, f)| *f == frame(i)));
 }
 

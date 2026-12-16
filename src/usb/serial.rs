@@ -75,15 +75,18 @@ const RELEASE_LOW: u8 = RELEASE.to_le_bytes()[0];
 const RELEASE_HIGH: u8 = RELEASE.to_le_bytes()[1];
 
 /// The device descriptor: a composite device whose function is described
-/// by an interface association, so Windows binds `usbser` to it.
+/// by an interface association, so Windows binds `usbser` to it. The class
+/// is in the interfaces, not here: the code for interface associations
+/// (0xEF, 2, 1) is also a webcam's, and Android offered camera apps for the
+/// loader at every power-up.
 const DEVICE_DESCRIPTOR: [u8; 18] = [
     18,
     DEVICE,
     0x00,
     0x02, // bcdUSB 2.00
-    0xEF,
-    0x02,
-    0x01, // interface association
+    0x00,
+    0x00,
+    0x00, // the class is the interfaces'
     CONTROL_PACKET,
     VENDOR_LOW,
     VENDOR_HIGH,
@@ -103,9 +106,9 @@ const QUALIFIER: [u8; 10] = [
     DEVICE_QUALIFIER,
     0x00,
     0x02,
-    0xEF,
-    0x02,
-    0x01,
+    0x00,
+    0x00,
+    0x00,
     CONTROL_PACKET,
     1,
     0,

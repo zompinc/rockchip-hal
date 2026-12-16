@@ -33,6 +33,10 @@ impl Store for Card {
         self.ready
     }
 
+    fn can_transfer(&mut self) -> bool {
+        true
+    }
+
     fn space(&mut self) -> (u64, u64) {
         (1 << 30, 1 << 29)
     }

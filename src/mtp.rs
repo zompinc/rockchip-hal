@@ -185,6 +185,10 @@ pub trait Store {
     /// Whether it can be read now. Commands, and each piece of data, wait
     /// until it can.
     fn ready(&mut self) -> bool;
+    /// Whether objects' bytes may be sent now. While not, getting an
+    /// object answers busy, and one under way is cut short: on a board
+    /// that records calls, the card's reads would hold up the call's audio.
+    fn can_transfer(&mut self) -> bool;
     /// Its size and free space, in bytes.
     fn space(&mut self) -> (u64, u64);
     /// The first object whose handle is above `after`: handles go up in
@@ -403,7 +407,7 @@ impl Responder {
                     Body::Object { handle, offset } => {
                         #[expect(clippy::cast_possible_truncation, reason = "16")]
                         let from = offset + self.sent - self.head_len as u32;
-                        let k = if self.short {
+                        let k = if self.short || !store.can_transfer() {
                             0
                         } else {
                             store.read(handle, from, room).unwrap_or(0)
@@ -556,6 +560,9 @@ impl Responder {
             Ok(o) => o,
             Err(code) => return (code, None, None),
         };
+        if !store.can_transfer() {
+            return (response::DEVICE_BUSY, None, None);
+        }
         let partial = command.code == op::GET_PARTIAL_OBJECT;
         let offset = if partial { from.min(o.size) } else { 0 };
         let length = if partial {

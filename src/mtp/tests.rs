@@ -13,6 +13,8 @@ struct Card {
     /// Reads fail past this offset.
     fail_at: Option<u32>,
     busy: bool,
+    /// A call is recorded: no transfers.
+    calling: bool,
 }
 
 impl Card {
@@ -45,6 +47,10 @@ impl Store for Card {
         true
     }
 
+    fn can_transfer(&mut self) -> bool {
+        !self.calling
+    }
+
     fn space(&mut self) -> (u64, u64) {
         (64 << 30, 60 << 30)
     }
@@ -74,6 +80,7 @@ impl Store for Card {
         if self.fail_at.is_some_and(|at| offset >= at) {
             return Err(Failure::Io);
         }
+        assert!(!self.calling, "a read during a call");
         let bytes = &self.found(handle)?.2;
         let from = (offset as usize).min(bytes.len());
         let end = self
@@ -412,4 +419,40 @@ fn a_file_is_deleted_unless_busy() {
         response::PARAMETER_NOT_SUPPORTED
     );
     assert_eq!(card.files.len(), 1);
+}
+
+#[test]
+fn files_wait_for_the_call_to_end() {
+    let mut r = opened();
+    let mut card = Card::with(&[(3, "CALL0001.WAV", 1000)]);
+    card.calling = true;
+    let (data, code, _) = ask_card(&mut r, &mut card, op::GET_OBJECT, 1, &[3]);
+    assert_eq!((data, code), (None, response::DEVICE_BUSY));
+    let (_, code, _) = ask_card(&mut r, &mut card, op::GET_PARTIAL_OBJECT, 2, &[3, 0, 10]);
+    assert_eq!(code, response::DEVICE_BUSY);
+    // The list and the file's info need no transfer.
+    assert_eq!(
+        ask_card(&mut r, &mut card, op::GET_OBJECT_INFO, 3, &[3]).1,
+        response::OK
+    );
+    assert_eq!(
+        ask_card(&mut r, &mut card, op::GET_OBJECT_HANDLES, 4, &[ALL, 0, 0]).1,
+        response::OK
+    );
+
+    // A call that starts during a transfer cuts it short.
+    card.calling = false;
+    assert_eq!(
+        r.command(&command(op::GET_OBJECT, 5, &[3]), &IDENTITY, &mut card),
+        Some(true)
+    );
+    let mut piece = [0; 400];
+    assert_eq!(r.fill(&mut card, &mut piece), 400);
+    card.calling = true;
+    while r.data_left() > 0 {
+        let n = r.fill(&mut card, &mut piece);
+        assert!(piece[..n].iter().all(|&b| b == 0));
+    }
+    let resp = r.response().to_vec();
+    assert_eq!(u16_at(&resp, 6), response::INCOMPLETE_TRANSFER);
 }

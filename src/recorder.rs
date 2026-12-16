@@ -135,7 +135,8 @@ pub struct Recorder {
     job: Option<Job>,
     recording: Option<Recording>,
     dropped: u32,
-    /// Where MTP's last read of a file got to.
+    /// The file MTP last read, and where in its clusters it got to.
+    reading: Option<Entry>,
     cursor: Cursor,
 }
 
@@ -193,6 +194,7 @@ impl Recorder {
             job: None,
             recording: None,
             dropped: 0,
+            reading: None,
             cursor: Cursor::default(),
         }
     }
@@ -401,8 +403,10 @@ impl Recorder {
 
 /// The card's files as MTP offers them: those in the root directory, each
 /// with its entry's place there, plus one, as its handle. The card is read
-/// only while no write of the recording is under way, and a file is
-/// deleted only while no call is recorded, as that writes the FAT at once.
+/// only while no write of the recording is under way. While a call is
+/// recorded, files are listed but neither sent nor deleted: a card read
+/// can take milliseconds, and the loop that moves the call's audio would
+/// wait on it.
 pub struct Files<'a, D> {
     recorder: &'a mut Recorder,
     disk: &'a mut D,
@@ -459,6 +463,10 @@ impl<D: Disk> Store for Files<'_, D> {
         self.recorder.job.is_none()
     }
 
+    fn can_transfer(&mut self) -> bool {
+        !self.recorder.busy()
+    }
+
     fn space(&mut self) -> (u64, u64) {
         let volume = &self.recorder.volume;
         (volume.size_bytes(), volume.free_bytes())
@@ -476,7 +484,14 @@ impl<D: Disk> Store for Files<'_, D> {
     }
 
     fn read(&mut self, handle: u32, offset: u32, out: &mut [u8]) -> Result<usize, Failure> {
-        let entry = self.entry(handle)?;
+        // The entry from the last read, unless this one goes past it: a
+        // recording grows.
+        let end = u64::from(offset) + out.len() as u64;
+        let entry = match self.recorder.reading {
+            Some(e) if e.index + 1 == handle && end <= u64::from(e.size) => e,
+            _ => self.entry(handle)?,
+        };
+        self.recorder.reading = Some(entry);
         let recorder = &mut *self.recorder;
         recorder
             .volume
@@ -489,6 +504,7 @@ impl<D: Disk> Store for Files<'_, D> {
         if self.recorder.busy() {
             return Err(Failure::Busy);
         }
+        self.recorder.reading = None;
         self.recorder
             .volume
             .delete(self.disk, handle - 1)

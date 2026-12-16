@@ -285,6 +285,7 @@ fn mtp_waits_for_the_recordings_writes_and_deletes_after_the_call() {
         if i % 48 == 0 {
             rec.poll(&mut card).unwrap();
             let mut files = rec.files(&mut card);
+            assert!(!files.can_transfer(), "no transfers during a call");
             if files.ready() {
                 // Reading between the recording's writes leaves them be.
                 let first = listed(&mut files)[0];
@@ -302,6 +303,7 @@ fn mtp_waits_for_the_recordings_writes_and_deletes_after_the_call() {
     let frames = frames(&contents(&mut card.memory, "CALL0002.WAV"));
     assert!(frames.iter().enumerate().all(|(i, f)| *f == frame(i)));
     let mut files = rec.files(&mut card);
+    assert!(files.can_transfer());
     let first = listed(&mut files)[0];
     assert_eq!(files.delete(first.handle), Ok(()));
 }

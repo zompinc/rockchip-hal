@@ -31,9 +31,11 @@ pub const RATE: u32 = 48_000;
 const FRAME: usize = 4;
 /// The header's bytes, before the samples.
 const HEADER: usize = 44;
-/// How often a file is brought up to date on the card while it grows:
-/// about 5.5 s of audio.
-pub const COMMIT_BYTES: u32 = 1 << 20;
+/// How often a file is brought up to date on the card while it grows: a
+/// second of audio, so a power cut loses no more. Each commit writes the
+/// header, the FAT and the directory entry, a few blocks a second.
+#[expect(clippy::cast_possible_truncation, reason = "4")]
+pub const COMMIT_BYTES: u32 = RATE * FRAME as u32;
 /// The largest cluster this writes a cluster at a time, in blocks: 32 KiB,
 /// what a stream may hold ([`crate::sd::MAX_STREAM_BLOCKS`] is more).
 const MAX_CLUSTER: usize = 64;

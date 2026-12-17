@@ -490,7 +490,14 @@ fn main() -> ! {
             && !rec.busy()
             && rec.start()
         {
+            // The earpiece packets already queued play first, unrecorded:
+            // silence in their place pairs each microphone sample with the
+            // earpiece sample playing as it was heard, and keeps a backlog
+            // as deep as theirs for the microphone's bursts to draw on.
             ear_q.clear();
+            for _ in 0..hc.iso_queued(ear) * frames {
+                ear_q.push(0);
+            }
         }
         while let Ok(Some(length)) = phone.iso_read(SPEAKER_OUT, &mut packet) {
             heard += 1;

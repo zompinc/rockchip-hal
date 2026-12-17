@@ -115,8 +115,10 @@ const SLIP_PACKETS: u32 = 800;
 /// a sample (0.13%), in 16.16. Two crystals differ by far less; a wider
 /// swing set the downlink swinging from limit to limit.
 const FEEDBACK_SWING: i64 = 1 << 12;
-/// Earpiece packets kept queued: 3 ms at one a microframe.
-const EARPIECE_QUEUED: usize = 24;
+/// Earpiece packets kept queued: 10 ms at one a microframe, so a step
+/// that keeps the loop away that long, such as an SD card read, leaves
+/// the earpiece something to play.
+const EARPIECE_QUEUED: usize = 80;
 /// The high-pass filter's pole, 0.995 in Q15: a corner near 40 Hz.
 const POLE: i32 = 32_604;
 /// The microphone's gain: +12 dB.
@@ -130,7 +132,9 @@ static mut AREA: Area = Area([0; AREA_BYTES]);
 /// The recording's buffer: 1 MiB, 5.5 s, past the longest a card takes to
 /// write a cluster.
 static mut RECORDING: [Block; 2048] = [[0; BLOCK_SIZE]; 2048];
-/// MTP steps shorter than this are not reported.
+/// Card steps shorter than this did not wait for the card: MTP steps this
+/// short are not reported, and one of the recording's this long keeps
+/// MTP off the card for a pass.
 const MTP_QUICK_US: u64 = 200;
 
 /// The recordings' volume label.
@@ -402,6 +406,7 @@ fn main() -> ! {
     let mut slips = [0u32; 2];
     let mut next_report = timer::now_us() + REPORT_US;
     let mut mtp_longest = 0;
+    let mut card_waited = false;
     // Sent by the PC, a run ends and returns to the loader; booted from a
     // slot, it runs until power-off.
     let end_at = if loader::installed() && slots::booted_from().is_none() {
@@ -433,12 +438,17 @@ fn main() -> ! {
         if request != Request::None {
             link.reset(request);
         }
-        let started = timer::now_us();
-        match recording.as_mut() {
-            Some((card, rec)) => link.poll(&mut phone, &identity, &mut rec.files(card)),
-            None => link.poll(&mut phone, &identity, &mut NoCard),
+        // After a recording step that waited for the card, the streams
+        // get a pass before MTP may wait for it too: the two waits back
+        // to back could outlast the downlink's buffer.
+        if !card_waited {
+            let started = timer::now_us();
+            match recording.as_mut() {
+                Some((card, rec)) => link.poll(&mut phone, &identity, &mut rec.files(card)),
+                None => link.poll(&mut phone, &identity, &mut NoCard),
+            }
+            mtp_longest = mtp_longest.max(timer::now_us() - started);
         }
-        mtp_longest = mtp_longest.max(timer::now_us() - started);
         if link.in_session() != in_session {
             in_session = link.in_session();
             let state = if in_session { "opened" } else { "closed" };
@@ -488,7 +498,14 @@ fn main() -> ! {
             && !rec.busy()
             && rec.start()
         {
+            // The earpiece packets already queued play first, unrecorded:
+            // silence in their place pairs each microphone sample with the
+            // earpiece sample playing as it was heard, and keeps a backlog
+            // as deep as theirs for the microphone's bursts to draw on.
             ear_q.clear();
+            for _ in 0..hc.iso_queued(ear) * frames {
+                ear_q.push(0);
+            }
         }
         while let Ok(Some(length)) = phone.iso_read(SPEAKER_OUT, &mut packet) {
             heard += 1;
@@ -586,8 +603,11 @@ fn main() -> ! {
         }
 
         // The card's side: a step of the recording's writes.
-        if let Some((card, rec)) = recording.as_mut() {
-            match rec.poll(card) {
+        let started = timer::now_us();
+        let polled = recording.as_mut().map(|(card, rec)| rec.poll(card));
+        card_waited = timer::now_us() - started > MTP_QUICK_US;
+        if let Some(polled) = polled {
+            match polled {
                 Ok(Event::None) => {}
                 Ok(Event::Started { name }) => {
                     writeln!(console, "call-bridge: recording {}", Name(name)).ok();

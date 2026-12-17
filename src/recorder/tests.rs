@@ -285,7 +285,7 @@ fn mtp_waits_for_the_recordings_writes_and_deletes_after_the_call() {
         if i % 48 == 0 {
             rec.poll(&mut card).unwrap();
             let mut files = rec.files(&mut card);
-            assert!(!files.can_transfer(), "no transfers during a call");
+            assert!(files.can_transfer(), "copies go on during a call");
             if files.ready() {
                 // Reading between the recording's writes leaves them be.
                 let first = listed(&mut files)[0];

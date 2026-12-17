@@ -33,11 +33,11 @@ ab-boot-loader = { git = "https://github.com/zompinc/ab-boot", rev = "0e26c11cb0
 # The `usb-device` feature: the DWC3 device-mode driver from Zomp's
 # usb-drivers (MIT, taken from ferrix; not on crates.io, so a pinned
 # commit), which `usb` gives the RK3566's registers, memory and timer.
-dwc3-device = { git = "https://github.com/zompinc/usb-drivers", rev = "d9907f7541ef568465fc567a7457014a2ac2e386", optional = true }
+dwc3-device = { git = "https://github.com/zompinc/usb-drivers", rev = "fb09c65ee66413b946b8096c4bd2ff0aaa33a828", optional = true }
 # The `usb-host` feature: the xHCI host logic from usb-drivers (the same
 # commit), which `usb::host` gives the host port's registers, memory and
 # timer.
-xhci-host = { git = "https://github.com/zompinc/usb-drivers", rev = "d9907f7541ef568465fc567a7457014a2ac2e386", optional = true }
+xhci-host = { git = "https://github.com/zompinc/usb-drivers", rev = "fb09c65ee66413b946b8096c4bd2ff0aaa33a828", optional = true }
 
 [dev-dependencies]
 # Reads the FAT32 volumes `fat32`'s tests make, as a PC would.

@@ -83,6 +83,8 @@ pub enum Event {
     Started {
         /// Its 8.3 name, space padded.
         name: [u8; 11],
+        /// Its handle, as [`Files`] gives it to MTP.
+        handle: u32,
     },
     /// Stopped within a second: nothing was kept.
     Discarded,
@@ -92,6 +94,8 @@ pub enum Event {
         name: [u8; 11],
         /// Its length in bytes.
         bytes: u32,
+        /// Its handle, as [`Files`] gives it to MTP.
+        handle: u32,
     },
 }
 
@@ -349,9 +353,13 @@ impl Recorder {
                 return Ok(Event::None);
             }
             r.name = self.volume.numbered(PREFIX, EXT);
-            r.file = Some(self.volume.create(disk, r.name)?);
+            let file = self.volume.create(disk, r.name)?;
+            r.file = Some(file);
             self.recording = Some(r);
-            return Ok(Event::Started { name: r.name });
+            return Ok(Event::Started {
+                name: r.name,
+                handle: file.index() + 1,
+            });
         };
         let per_cluster = self.volume.cluster_blocks() as usize;
         let cluster = per_cluster * BLOCK_SIZE;
@@ -395,6 +403,7 @@ impl Recorder {
             return Ok(Event::Saved {
                 name: r.name,
                 bytes: r.written,
+                handle: file.index() + 1,
             });
         }
         Ok(Event::None)

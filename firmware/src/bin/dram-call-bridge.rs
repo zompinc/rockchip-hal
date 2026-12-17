@@ -609,7 +609,7 @@ fn main() -> ! {
         if let Some(polled) = polled {
             match polled {
                 Ok(Event::None) => {}
-                Ok(Event::Started { name }) => {
+                Ok(Event::Started { name, .. }) => {
                     writeln!(console, "call-bridge: recording {}", Name(name)).ok();
                 }
                 Ok(Event::Discarded) => {
@@ -619,7 +619,7 @@ fn main() -> ! {
                     )
                     .ok();
                 }
-                Ok(Event::Saved { name, bytes }) => {
+                Ok(Event::Saved { name, bytes, .. }) => {
                     writeln!(console, "call-bridge: saved {}, {bytes} bytes", Name(name)).ok();
                 }
                 Err(e) => {
@@ -790,7 +790,7 @@ fn finish(recording: &mut Option<(Card<sdmmc::Host>, Recorder)>, console: &mut B
     while rec.busy() && timer::now_us() < until {
         wdt::feed();
         match rec.poll(card) {
-            Ok(Event::Saved { name, bytes }) => {
+            Ok(Event::Saved { name, bytes, .. }) => {
                 writeln!(console, "call-bridge: saved {}, {bytes} bytes", Name(name)).ok();
             }
             Ok(_) => {}

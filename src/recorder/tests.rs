@@ -101,7 +101,7 @@ fn record(card: &mut Card, rec: &mut Recorder, frames: usize, per_poll: usize) -
     }
     rec.stop();
     for _ in 0..100_000 {
-        if let Event::Saved { name, bytes } = rec.poll(card).unwrap() {
+        if let Event::Saved { name, bytes, .. } = rec.poll(card).unwrap() {
             return (name, bytes);
         }
     }
@@ -306,4 +306,31 @@ fn mtp_waits_for_the_recordings_writes_and_deletes_after_the_call() {
     assert!(files.can_transfer());
     let first = listed(&mut files)[0];
     assert_eq!(files.delete(first.handle), Ok(()));
+}
+
+#[test]
+fn a_calls_events_name_its_mtp_handle() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 1024);
+    record(&mut card, &mut rec, 2 * 48_000, 48);
+    assert!(rec.start());
+    let (mut started, mut saved) = (None, None);
+    for i in 0..2 * 48_000 {
+        let (l, r) = frame(i);
+        rec.push(l, r);
+        if let Event::Started { name, handle } = rec.poll(&mut card).unwrap() {
+            started = Some((name, handle));
+        }
+    }
+    rec.stop();
+    while saved.is_none() {
+        if let Event::Saved { name, handle, .. } = rec.poll(&mut card).unwrap() {
+            saved = Some((name, handle));
+        }
+    }
+    let mut files = rec.files(&mut card);
+    let last = *listed(&mut files).last().unwrap();
+    let expected = Some((*b"CALL0002WAV", last.handle));
+    assert_eq!(started, expected);
+    assert_eq!(saved, expected);
 }

@@ -64,7 +64,7 @@ pub(crate) struct Partition<'a> {
 }
 
 impl<'a> Partition<'a> {
-    fn new(disk: &'a mut Memory) -> Self {
+    pub(crate) fn new(disk: &'a mut Memory) -> Self {
         let (start, blocks) = partition(disk).unwrap().unwrap();
         Self {
             disk,

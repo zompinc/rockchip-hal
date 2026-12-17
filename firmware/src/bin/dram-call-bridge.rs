@@ -115,8 +115,10 @@ const SLIP_PACKETS: u32 = 800;
 /// a sample (0.13%), in 16.16. Two crystals differ by far less; a wider
 /// swing set the downlink swinging from limit to limit.
 const FEEDBACK_SWING: i64 = 1 << 12;
-/// Earpiece packets kept queued: 3 ms at one a microframe.
-const EARPIECE_QUEUED: usize = 24;
+/// Earpiece packets kept queued: 10 ms at one a microframe, so a step
+/// that keeps the loop away that long, such as an SD card read, leaves
+/// the earpiece something to play.
+const EARPIECE_QUEUED: usize = 80;
 /// The high-pass filter's pole, 0.995 in Q15: a corner near 40 Hz.
 const POLE: i32 = 32_604;
 /// The microphone's gain: +12 dB.

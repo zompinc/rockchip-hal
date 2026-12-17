@@ -463,8 +463,11 @@ impl<D: Disk> Store for Files<'_, D> {
         self.recorder.job.is_none()
     }
 
+    /// Copies go on during a call: each read waits for the recording's
+    /// write to finish, and the host side's isochronous queues ride out
+    /// the read.
     fn can_transfer(&mut self) -> bool {
-        !self.recorder.busy()
+        true
     }
 
     fn space(&mut self) -> (u64, u64) {

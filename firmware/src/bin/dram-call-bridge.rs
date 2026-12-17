@@ -132,7 +132,9 @@ static mut AREA: Area = Area([0; AREA_BYTES]);
 /// The recording's buffer: 1 MiB, 5.5 s, past the longest a card takes to
 /// write a cluster.
 static mut RECORDING: [Block; 2048] = [[0; BLOCK_SIZE]; 2048];
-/// MTP steps shorter than this are not reported.
+/// Card steps shorter than this did not wait for the card: MTP steps this
+/// short are not reported, and one of the recording's this long keeps
+/// MTP off the card for a pass.
 const MTP_QUICK_US: u64 = 200;
 
 /// The recordings' volume label.
@@ -404,6 +406,7 @@ fn main() -> ! {
     let mut slips = [0u32; 2];
     let mut next_report = timer::now_us() + REPORT_US;
     let mut mtp_longest = 0;
+    let mut card_waited = false;
     // Sent by the PC, a run ends and returns to the loader; booted from a
     // slot, it runs until power-off.
     let end_at = if loader::installed() && slots::booted_from().is_none() {
@@ -435,12 +438,17 @@ fn main() -> ! {
         if request != Request::None {
             link.reset(request);
         }
-        let started = timer::now_us();
-        match recording.as_mut() {
-            Some((card, rec)) => link.poll(&mut phone, &identity, &mut rec.files(card)),
-            None => link.poll(&mut phone, &identity, &mut NoCard),
+        // After a recording step that waited for the card, the streams
+        // get a pass before MTP may wait for it too: the two waits back
+        // to back could outlast the downlink's buffer.
+        if !card_waited {
+            let started = timer::now_us();
+            match recording.as_mut() {
+                Some((card, rec)) => link.poll(&mut phone, &identity, &mut rec.files(card)),
+                None => link.poll(&mut phone, &identity, &mut NoCard),
+            }
+            mtp_longest = mtp_longest.max(timer::now_us() - started);
         }
-        mtp_longest = mtp_longest.max(timer::now_us() - started);
         if link.in_session() != in_session {
             in_session = link.in_session();
             let state = if in_session { "opened" } else { "closed" };
@@ -595,8 +603,11 @@ fn main() -> ! {
         }
 
         // The card's side: a step of the recording's writes.
-        if let Some((card, rec)) = recording.as_mut() {
-            match rec.poll(card) {
+        let started = timer::now_us();
+        let polled = recording.as_mut().map(|(card, rec)| rec.poll(card));
+        card_waited = timer::now_us() - started > MTP_QUICK_US;
+        if let Some(polled) = polled {
+            match polled {
                 Ok(Event::None) => {}
                 Ok(Event::Started { name }) => {
                     writeln!(console, "call-bridge: recording {}", Name(name)).ok();

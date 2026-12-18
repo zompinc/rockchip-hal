@@ -384,3 +384,125 @@ fn a_listing_after_a_call_has_it() {
     assert_eq!((last.name(), last.size), ("CALL0004.WAV", bytes));
     assert_eq!(&name, b"CALL0004WAV");
 }
+
+fn content(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i * 31 % 253) as u8).collect()
+}
+
+/// Copies `bytes` in as `name` through MTP's store, `piece` at a time: the
+/// file's handle.
+fn copy_in(card: &mut Card, rec: &mut Recorder, name: &str, bytes: &[u8], piece: usize) -> u32 {
+    let mut files = rec.files(card);
+    let handle = files.create(name, bytes.len() as u32).unwrap();
+    for chunk in bytes.chunks(piece) {
+        files.write(handle, chunk).unwrap();
+    }
+    files.finish(handle).unwrap();
+    handle
+}
+
+#[test]
+fn a_file_copied_in_is_one_a_pc_reads() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 1024);
+    record(&mut card, &mut rec, 2 * 48_000, 48);
+    // Clusters and a part of one, in pieces that straddle them.
+    let bytes = content(100_000);
+    let handle = copy_in(&mut card, &mut rec, "update.bin", &bytes, 4093);
+    assert_eq!(contents(&mut card.memory, "UPDATE.BIN"), bytes);
+    let mut files = rec.files(&mut card);
+    let o = files.object(handle).unwrap();
+    assert_eq!((o.name(), o.size), ("UPDATE.BIN", 100_000));
+    let mut back = std::vec![0; 100_000];
+    assert_eq!(files.read(handle, 0, &mut back), Ok(100_000));
+    assert_eq!(back, bytes);
+    // An empty one, as Android makes first, and the next call after both.
+    let empty = copy_in(&mut card, &mut rec, "NOTES.TXT", &[], 1);
+    assert_eq!(rec.files(&mut card).object(empty).unwrap().size, 0);
+    record(&mut card, &mut rec, 2 * 48_000, 48);
+    assert_eq!(
+        names(&mut card.memory),
+        ["CALL0001.WAV", "UPDATE.BIN", "NOTES.TXT", "CALL0002.WAV"]
+    );
+    assert_eq!(contents(&mut card.memory, "UPDATE.BIN"), bytes);
+    let wav = contents(&mut card.memory, "CALL0002.WAV");
+    assert!(frames(&wav).iter().enumerate().all(|(i, f)| *f == frame(i)));
+}
+
+#[test]
+fn names_fat_cannot_keep_or_a_recording_could_get_are_refused() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 1024);
+    record(&mut card, &mut rec, 2 * 48_000, 48);
+    let mut files = rec.files(&mut card);
+    for name in [
+        "firmware-update.bin",
+        "a.long",
+        "two words.txt",
+        ".bin",
+        "call0001.wav",
+        "CALL0002.WAV",
+        "caf\u{e9}.txt",
+    ] {
+        assert_eq!(files.create(name, 1), Err(Failure::Refused), "{name}");
+    }
+    assert_eq!(files.create("big.bin", u32::MAX), Err(Failure::Full));
+    assert!(files.create("call0001.txt", 1).is_ok());
+    assert_eq!(files.create("CALL0001.TXT", 1), Err(Failure::Refused));
+}
+
+#[test]
+fn no_files_are_copied_in_during_a_call() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 1024);
+    assert!(rec.start());
+    for i in 0..48_000 * 2 {
+        let (l, r) = frame(i);
+        rec.push(l, r);
+        if i % 48 == 0 {
+            rec.poll(&mut card).unwrap();
+            let mut files = rec.files(&mut card);
+            if files.ready() {
+                assert_eq!(files.create("A.BIN", 10), Err(Failure::Busy));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_call_that_starts_during_a_copy_cuts_it_short() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 1024);
+    let cluster = rec.volume.cluster_blocks() as usize * BLOCK_SIZE;
+    let bytes = content(10 * cluster);
+    let mut files = rec.files(&mut card);
+    let handle = files.create("UPDATE.BIN", bytes.len() as u32).unwrap();
+    // Two clusters and a half: the half is lost.
+    files.write(handle, &bytes[..cluster * 5 / 2]).unwrap();
+    let (name, _) = record(&mut card, &mut rec, 2 * 48_000, 48);
+    assert_eq!(&name, b"CALL0001WAV");
+    let mut files = rec.files(&mut card);
+    assert_eq!(files.write(handle, &bytes[..10]), Err(Failure::Gone));
+    assert_eq!(files.finish(handle), Err(Failure::Gone));
+    assert_eq!(
+        contents(&mut card.memory, "UPDATE.BIN"),
+        bytes[..2 * cluster]
+    );
+    let wav = contents(&mut card.memory, "CALL0001.WAV");
+    assert!(frames(&wav).iter().enumerate().all(|(i, f)| *f == frame(i)));
+}
+
+#[test]
+fn a_copy_the_host_never_finished_is_ended_by_the_next() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 1024);
+    let mut files = rec.files(&mut card);
+    let first = files.create("A.BIN", 3000).unwrap();
+    files.write(first, &content(3000)).unwrap();
+    let second = files.create("B.BIN", 10).unwrap();
+    assert_eq!(files.write(first, &[1]), Err(Failure::Gone));
+    files.write(second, &content(10)).unwrap();
+    files.finish(second).unwrap();
+    assert_eq!(contents(&mut card.memory, "A.BIN"), content(3000));
+    assert_eq!(contents(&mut card.memory, "B.BIN"), content(10));
+}

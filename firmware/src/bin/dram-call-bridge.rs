@@ -53,7 +53,7 @@
 use core::fmt::Write;
 use rockchip_hal::{
     fat32, loader, mmu,
-    mtp::{Failure, Identity, Object, Store},
+    mtp::{Failure, Identity, Object, Store, event},
     recorder::{Event, Recorder},
     sd::{self, BLOCK_SIZE, Block, Card},
     sdmmc, slots, timer, typec,
@@ -609,8 +609,9 @@ fn main() -> ! {
         if let Some(polled) = polled {
             match polled {
                 Ok(Event::None) => {}
-                Ok(Event::Started { name }) => {
+                Ok(Event::Started { name, handle }) => {
                     writeln!(console, "call-bridge: recording {}", Name(name)).ok();
+                    link.notify(event::OBJECT_ADDED, handle);
                 }
                 Ok(Event::Discarded) => {
                     writeln!(
@@ -619,8 +620,13 @@ fn main() -> ! {
                     )
                     .ok();
                 }
-                Ok(Event::Saved { name, bytes }) => {
+                Ok(Event::Saved {
+                    name,
+                    bytes,
+                    handle,
+                }) => {
                     writeln!(console, "call-bridge: saved {}, {bytes} bytes", Name(name)).ok();
+                    link.notify(event::OBJECT_INFO_CHANGED, handle);
                 }
                 Err(e) => {
                     writeln!(console, "call-bridge: recording failed: {e}").ok();
@@ -790,7 +796,7 @@ fn finish(recording: &mut Option<(Card<sdmmc::Host>, Recorder)>, console: &mut B
     while rec.busy() && timer::now_us() < until {
         wdt::feed();
         match rec.poll(card) {
-            Ok(Event::Saved { name, bytes }) => {
+            Ok(Event::Saved { name, bytes, .. }) => {
                 writeln!(console, "call-bridge: saved {}, {bytes} bytes", Name(name)).ok();
             }
             Ok(_) => {}

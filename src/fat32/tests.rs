@@ -64,7 +64,7 @@ pub(crate) struct Partition<'a> {
 }
 
 impl<'a> Partition<'a> {
-    fn new(disk: &'a mut Memory) -> Self {
+    pub(crate) fn new(disk: &'a mut Memory) -> Self {
         let (start, blocks) = partition(disk).unwrap().unwrap();
         Self {
             disk,
@@ -428,4 +428,33 @@ fn a_deleted_file_is_gone_and_its_space_used_again() {
     let mut file = volume.create(&mut disk, name).unwrap();
     let at = volume.allocate(&mut disk, &mut file).unwrap();
     assert_eq!(at, volume.cluster_start(4));
+}
+
+#[test]
+fn a_new_file_knows_its_place_in_the_listing() {
+    let mut disk = formatted();
+    {
+        let fs =
+            fatfs::FileSystem::new(Partition::new(&mut disk), fatfs::FsOptions::new()).unwrap();
+        fs.root_dir().create_file("Notes about calls.txt").unwrap();
+    }
+    // Over remounts, and past the root directory's first clusters.
+    let mut made = Vec::new();
+    for _ in 0..3 {
+        let mut volume = open(&mut disk);
+        for _ in 0..70 {
+            let name = volume.numbered(b"CALL", b"WAV");
+            let mut file = volume.create(&mut disk, name).unwrap();
+            volume.commit::<()>(&mut file, 0).unwrap();
+            volume.sync(&mut disk).unwrap();
+            made.push((name, file.index()));
+        }
+    }
+    let volume = open(&mut disk);
+    let listed: Vec<_> = listed(&mut disk, &volume)
+        .iter()
+        .skip(1)
+        .map(|e| (e.name, e.index))
+        .collect();
+    assert_eq!(listed, made);
 }

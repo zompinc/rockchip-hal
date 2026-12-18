@@ -20,6 +20,8 @@ struct Card {
     /// The write begun: where, how many blocks, polls left.
     active: Option<(u64, usize, u32)>,
     polls: u32,
+    /// Reads so far, however many blocks each.
+    reads: u32,
 }
 
 impl Disk for Card {
@@ -31,6 +33,7 @@ impl Disk for Card {
 
     fn read(&mut self, start: u64, buf: &mut [Block]) -> Result<(), ()> {
         assert!(self.active.is_none(), "a read during a write");
+        self.reads += 1;
         self.memory.read(start, buf)
     }
 
@@ -67,6 +70,7 @@ fn card() -> Card {
         memory: formatted(),
         active: None,
         polls: 0,
+        reads: 0,
     }
 }
 
@@ -101,7 +105,7 @@ fn record(card: &mut Card, rec: &mut Recorder, frames: usize, per_poll: usize) -
     }
     rec.stop();
     for _ in 0..100_000 {
-        if let Event::Saved { name, bytes } = rec.poll(card).unwrap() {
+        if let Event::Saved { name, bytes, .. } = rec.poll(card).unwrap() {
             return (name, bytes);
         }
     }
@@ -306,4 +310,77 @@ fn mtp_waits_for_the_recordings_writes_and_deletes_after_the_call() {
     assert!(files.can_transfer());
     let first = listed(&mut files)[0];
     assert_eq!(files.delete(first.handle), Ok(()));
+}
+
+#[test]
+fn a_calls_events_name_its_mtp_handle() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 1024);
+    record(&mut card, &mut rec, 2 * 48_000, 48);
+    assert!(rec.start());
+    let (mut started, mut saved) = (None, None);
+    for i in 0..2 * 48_000 {
+        let (l, r) = frame(i);
+        rec.push(l, r);
+        if let Event::Started { name, handle } = rec.poll(&mut card).unwrap() {
+            started = Some((name, handle));
+        }
+    }
+    rec.stop();
+    while saved.is_none() {
+        if let Event::Saved { name, handle, .. } = rec.poll(&mut card).unwrap() {
+            saved = Some((name, handle));
+        }
+    }
+    let mut files = rec.files(&mut card);
+    let last = *listed(&mut files).last().unwrap();
+    let expected = Some((*b"CALL0002WAV", last.handle));
+    assert_eq!(started, expected);
+    assert_eq!(saved, expected);
+}
+
+/// A card with `n` small files a PC made.
+fn card_with_files(n: usize) -> Card {
+    let mut card = card();
+    {
+        let fs = fatfs::FileSystem::new(
+            crate::fat32::tests::Partition::new(&mut card.memory),
+            fatfs::FsOptions::new(),
+        )
+        .unwrap();
+        for i in 0..n {
+            let mut f = fs
+                .root_dir()
+                .create_file(&std::format!("CALL{:04}.WAV", i + 1))
+                .unwrap();
+            std::io::Write::write_all(&mut f, &[1; 100]).unwrap();
+        }
+    }
+    card
+}
+
+#[test]
+fn a_listing_reads_each_directory_block_once() {
+    let mut card = card_with_files(30);
+    let mut rec = recorder(&mut card, 1024);
+    card.reads = 0;
+    let found = listed(&mut rec.files(&mut card));
+    assert_eq!(found.len(), 30);
+    // fatfs gave each a long name's entry too: the label and 60 entries,
+    // then the end, in four of the root's blocks.
+    let blocks = (found.last().unwrap().handle + 1).div_ceil(16);
+    assert_eq!(blocks, 4);
+    assert_eq!(card.reads, blocks);
+}
+
+#[test]
+fn a_listing_after_a_call_has_it() {
+    let mut card = card_with_files(3);
+    let mut rec = recorder(&mut card, 1024);
+    listed(&mut rec.files(&mut card));
+    let (name, bytes) = record(&mut card, &mut rec, 2 * 48_000, 48);
+    let found = listed(&mut rec.files(&mut card));
+    let last = found.last().unwrap();
+    assert_eq!((last.name(), last.size), ("CALL0004.WAV", bytes));
+    assert_eq!(&name, b"CALL0004WAV");
 }

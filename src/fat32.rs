@@ -381,6 +381,8 @@ pub struct File {
     dir_block: u64,
     dir: Block,
     entry: usize,
+    /// The entry's place in the root directory, as [`Entry::index`].
+    index: u32,
     first: u32,
     last: u32,
 }
@@ -390,6 +392,13 @@ impl File {
     #[must_use]
     pub fn first_cluster(&self) -> u32 {
         self.first
+    }
+
+    /// Its directory entry's place in the root, as [`Entry::index`] gives
+    /// it when the file is listed.
+    #[must_use]
+    pub fn index(&self) -> u32 {
+        self.index
     }
 }
 
@@ -446,8 +455,9 @@ pub struct Volume {
     /// Where the next free cluster is looked for.
     hint: u32,
     cache: Option<Cached>,
-    /// The next free directory entry: its block and index.
-    free_entry: Option<(u64, usize)>,
+    /// The next free directory entry: its block, its index there, and its
+    /// place in the root.
+    free_entry: Option<(u64, usize, u32)>,
     /// The highest number in a name made with [`Volume::numbered`] so far.
     last_number: u32,
     queue: [Option<Write>; QUEUE],
@@ -562,7 +572,7 @@ impl Volume {
         disk: &mut D,
         name: [u8; 11],
     ) -> Result<File, Error<D::Error>> {
-        let (block, entry) = self.free_entry.ok_or(Error::DirectoryFull)?;
+        let (block, entry, index) = self.free_entry.ok_or(Error::DirectoryFull)?;
         let mut b = [[0; BLOCK_SIZE]];
         disk.read(block, &mut b)?;
         let mut dir = b[0];
@@ -574,11 +584,14 @@ impl Volume {
         put16(e, 18, DATE);
         put16(e, 24, DATE);
         // The next free entry: further in this block, or past it.
-        self.free_entry = self.next_free_entry(disk, block, entry + 1)?;
+        self.free_entry = self
+            .next_free_entry(disk, block, entry + 1)?
+            .map(|(block, entry)| (block, entry, index + 1));
         Ok(File {
             dir_block: block,
             dir,
             entry,
+            index,
             first: 0,
             last: 0,
         })
@@ -968,6 +981,8 @@ impl Volume {
         let mut b = [[0; BLOCK_SIZE]];
         let mut end = None;
         let mut last = cluster;
+        // Entries looked at so far: the end's place in the root.
+        let mut seen = 0;
         for _ in 0..self.max {
             if !(2..=self.max).contains(&cluster) {
                 break;
@@ -978,8 +993,9 @@ impl Volume {
                 disk.read(block, &mut b)?;
                 for (index, e) in b[0].chunks(32).enumerate() {
                     if e[0] == 0 {
-                        end = end.or(Some((block, index, cluster)));
+                        end = end.or(Some((block, index, cluster, seen)));
                     }
+                    seen += 1;
                     if end.is_some()
                         || e[0] == 0xE5
                         || e[11] & ATTR_LONG_NAME == ATTR_LONG_NAME
@@ -1003,15 +1019,15 @@ impl Volume {
             cluster = self.get(disk, cluster)?;
         }
         self.last_number = highest;
-        let at_end = end.is_none_or(|(_, _, c)| {
+        let at_end = end.is_none_or(|(_, _, c, _)| {
             self.get(disk, c)
                 .is_ok_and(|n| !(2..=self.max).contains(&n))
         });
         if at_end {
             let added = self.grow_root(disk, last)?;
-            end = end.or(Some((added, 0, 0)));
+            end = end.or(Some((added, 0, 0, seen)));
         }
-        self.free_entry = end.map(|(block, index, _)| (block, index));
+        self.free_entry = end.map(|(block, index, _, at)| (block, index, at));
         Ok(())
     }
 

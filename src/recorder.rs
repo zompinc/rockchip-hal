@@ -83,6 +83,8 @@ pub enum Event {
     Started {
         /// Its 8.3 name, space padded.
         name: [u8; 11],
+        /// Its handle, as [`Files`] gives it to MTP.
+        handle: u32,
     },
     /// Stopped within a second: nothing was kept.
     Discarded,
@@ -92,6 +94,8 @@ pub enum Event {
         name: [u8; 11],
         /// Its length in bytes.
         bytes: u32,
+        /// Its handle, as [`Files`] gives it to MTP.
+        handle: u32,
     },
 }
 
@@ -138,6 +142,9 @@ pub struct Recorder {
     /// The file MTP last read, and where in its clusters it got to.
     reading: Option<Entry>,
     cursor: Cursor,
+    /// The last block MTP read on its own, until a write: listing the
+    /// files walks the root directory an entry at a time.
+    kept: Option<(u64, Block)>,
 }
 
 impl fmt::Debug for Recorder {
@@ -196,6 +203,7 @@ impl Recorder {
             dropped: 0,
             reading: None,
             cursor: Cursor::default(),
+            kept: None,
         }
     }
 
@@ -333,6 +341,7 @@ impl Recorder {
         // Metadata first, as the volume queued it.
         if let Some(w) = self.volume.take_write() {
             self.meta = w.data;
+            self.kept = None;
             disk.begin_write(w.block, 1)?;
             self.job = Some(Job::Meta);
             return Ok(Event::None);
@@ -349,9 +358,13 @@ impl Recorder {
                 return Ok(Event::None);
             }
             r.name = self.volume.numbered(PREFIX, EXT);
-            r.file = Some(self.volume.create(disk, r.name)?);
+            let file = self.volume.create(disk, r.name)?;
+            r.file = Some(file);
             self.recording = Some(r);
-            return Ok(Event::Started { name: r.name });
+            return Ok(Event::Started {
+                name: r.name,
+                handle: file.index() + 1,
+            });
         };
         let per_cluster = self.volume.cluster_blocks() as usize;
         let cluster = per_cluster * BLOCK_SIZE;
@@ -366,6 +379,7 @@ impl Recorder {
             if r.first.is_none() {
                 r.first = Some((at, self.head_blocks(n)[0]));
             }
+            self.kept = None;
             disk.begin_write(at, n.div_ceil(BLOCK_SIZE))?;
             self.job = Some(Job::Data(n));
             #[expect(clippy::cast_possible_truncation, reason = "at most 32 KiB")]
@@ -385,6 +399,7 @@ impl Recorder {
             r.file = Some(file);
             r.committed = r.written;
             self.meta = first;
+            self.kept = None;
             disk.begin_write(block, 1)?;
             self.job = Some(Job::Meta);
             self.recording = Some(r);
@@ -395,6 +410,7 @@ impl Recorder {
             return Ok(Event::Saved {
                 name: r.name,
                 bytes: r.written,
+                handle: file.index() + 1,
             });
         }
         Ok(Event::None)
@@ -447,10 +463,49 @@ const fn failure<E>(e: &Error<E>) -> Failure {
     }
 }
 
+/// The card as MTP reads it: a block read on its own is kept, and given
+/// again until something is written.
+struct Keeping<'a, D> {
+    disk: &'a mut D,
+    kept: &'a mut Option<(u64, Block)>,
+}
+
+impl<D: Disk> Disk for Keeping<'_, D> {
+    type Error = D::Error;
+
+    fn blocks(&self) -> u64 {
+        self.disk.blocks()
+    }
+
+    fn read(&mut self, start: u64, buf: &mut [Block]) -> Result<(), Self::Error> {
+        if let ([block], Some((at, kept))) = (&mut *buf, self.kept.as_ref())
+            && *at == start
+        {
+            *block = *kept;
+            return Ok(());
+        }
+        self.disk.read(start, buf)?;
+        if let [block] = buf {
+            *self.kept = Some((start, *block));
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, start: u64, buf: &[Block]) -> Result<(), Self::Error> {
+        *self.kept = None;
+        self.disk.write(start, buf)
+    }
+}
+
 impl<D: Disk> Files<'_, D> {
     fn entry(&mut self, handle: u32) -> Result<Entry, Failure> {
         let index = handle.checked_sub(1).ok_or(Failure::Gone)?;
-        match self.recorder.volume.file(self.disk, index) {
+        let r = &mut *self.recorder;
+        let mut disk = Keeping {
+            disk: &mut *self.disk,
+            kept: &mut r.kept,
+        };
+        match r.volume.file(&mut disk, index) {
             Ok(Some(entry)) => Ok(entry),
             Ok(None) => Err(Failure::Gone),
             Err(e) => Err(failure(&e)),
@@ -476,7 +531,12 @@ impl<D: Disk> Store for Files<'_, D> {
     }
 
     fn next(&mut self, after: u32) -> Result<Option<Object>, Failure> {
-        match self.recorder.volume.file_from(self.disk, after) {
+        let r = &mut *self.recorder;
+        let mut disk = Keeping {
+            disk: &mut *self.disk,
+            kept: &mut r.kept,
+        };
+        match r.volume.file_from(&mut disk, after) {
             Ok(entry) => Ok(entry.as_ref().map(object)),
             Err(e) => Err(failure(&e)),
         }
@@ -508,6 +568,7 @@ impl<D: Disk> Store for Files<'_, D> {
             return Err(Failure::Busy);
         }
         self.recorder.reading = None;
+        self.recorder.kept = None;
         self.recorder
             .volume
             .delete(self.disk, handle - 1)

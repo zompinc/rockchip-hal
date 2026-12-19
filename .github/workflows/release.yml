@@ -73,6 +73,7 @@ jobs:
           cp $programs/dram-call-bridge dist/dram-call-bridge
           cp $programs/dram-loader dist/dram-loader-locked
           cp $programs/dram-sd-boot dist/dram-sd-boot
+          cp $programs/dram-linux-boot dist/dram-linux-boot
           (cd dist && sha256sum * > SHA256SUMS)
 
       - uses: actions/upload-artifact@v4
@@ -95,7 +96,7 @@ jobs:
             echo
             echo "## Locking a board"
             echo
-            echo "With the board on a PC through its dev loader: \`rockchip-run dram-call-bridge --slot\`, then \`rockchip-run dram-loader-locked --sd-boot\` (\`dram-sd-boot\` beside it). From then on it takes only signed updates; writing its card in a reader unlocks it."
+            echo "With the board on a PC, running a dev bridge from a slot: \`rockchip-run dram-loader-locked --sd-boot\` (\`dram-sd-boot\` and \`dram-linux-boot\` beside it), then copy \`UPDATE.BIN\` to its card. From then on it takes only signed updates; see docs/loader.md to unlock it."
             echo
             echo "<details><summary>Files and checksums</summary>"
             echo

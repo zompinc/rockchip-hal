@@ -604,7 +604,12 @@ fn main() -> ! {
 
         // The card's side: a step of the recording's writes.
         let started = timer::now_us();
-        let polled = recording.as_mut().map(|(card, rec)| rec.poll(card));
+        // Every step of the count between calls waits for the card: one
+        // pass in two skips it, so that MTP still runs.
+        let polled = recording
+            .as_mut()
+            .filter(|(_, rec)| !(card_waited && rec.counting() && !rec.busy()))
+            .map(|(card, rec)| rec.poll(card));
         card_waited = timer::now_us() - started > MTP_QUICK_US;
         if let Some(polled) = polled {
             match polled {

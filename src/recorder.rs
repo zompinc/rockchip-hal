@@ -246,6 +246,13 @@ impl Recorder {
         }
     }
 
+    /// Whether the free space is still being counted, a step each poll
+    /// between calls.
+    #[must_use]
+    pub fn counting(&self) -> bool {
+        self.volume.counting()
+    }
+
     /// Whether a file is open, or still being finished.
     #[must_use]
     pub fn busy(&self) -> bool {

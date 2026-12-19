@@ -53,6 +53,10 @@ const EXT: &[u8; 3] = b"WAV";
 /// 512 MiB, about 45 minutes.
 const RESERVE: u64 = 512 << 20;
 
+/// FAT blocks a step of the free-space count reads: 32 KiB, a few
+/// milliseconds of the card.
+const COUNT_BLOCKS: usize = 64;
+
 /// A [`Disk`] that also writes a step at a time, as [`crate::sd::Card`]
 /// does.
 pub trait StreamDisk: Disk {
@@ -95,6 +99,11 @@ pub enum Event {
     },
     /// Stopped within a second: nothing was kept.
     Discarded,
+    /// The free space is counted, between calls, and copies may start.
+    Counted {
+        /// The free space in bytes.
+        free: u64,
+    },
     /// A file is complete on the card.
     Saved {
         /// Its 8.3 name, space padded.
@@ -237,6 +246,13 @@ impl Recorder {
         }
     }
 
+    /// Whether the free space is still being counted, a step each poll
+    /// between calls.
+    #[must_use]
+    pub fn counting(&self) -> bool {
+        self.volume.counting()
+    }
+
     /// Whether a file is open, or still being finished.
     #[must_use]
     pub fn busy(&self) -> bool {
@@ -346,6 +362,19 @@ impl Recorder {
         result
     }
 
+    /// Between calls, with the ring idle: a step of the free space count.
+    fn idle<D: StreamDisk>(&mut self, disk: &mut D) -> Result<Event, Error<D::Error>> {
+        if self.upload.is_none() && self.volume.counting() {
+            let n = self.ring.len().min(COUNT_BLOCKS);
+            if self.volume.count_free(disk, &mut self.ring[..n])? {
+                return Ok(Event::Counted {
+                    free: self.volume.free_bytes(),
+                });
+            }
+        }
+        Ok(Event::None)
+    }
+
     fn step<D: StreamDisk>(&mut self, disk: &mut D) -> Result<Event, Error<D::Error>> {
         if let Some(job) = self.job {
             let blocks = match job {
@@ -362,7 +391,7 @@ impl Recorder {
             }
         }
         let Some(mut r) = self.recording else {
-            return Ok(Event::None);
+            return self.idle(disk);
         };
         if let Some(mut u) = self.upload.take() {
             // A copy cut short by the call: its size so far.
@@ -709,7 +738,8 @@ impl<D: Disk> Store for Files<'_, D> {
     }
 
     fn create(&mut self, name: &str, size: u32) -> Result<u32, Failure> {
-        if self.recorder.busy() || self.recorder.job.is_some() {
+        // Until the free space is counted, the reserve for calls is a guess.
+        if self.recorder.busy() || self.recorder.job.is_some() || self.recorder.volume.counting() {
             return Err(Failure::Busy);
         }
         if let Some(u) = self.recorder.upload.take() {

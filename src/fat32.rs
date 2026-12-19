@@ -446,6 +446,17 @@ pub struct Cursor {
     cluster: u32,
 }
 
+/// A count of the free clusters under way.
+#[derive(Clone, Copy, Debug, Default)]
+struct Count {
+    /// The next FAT block to read.
+    block: u32,
+    /// Free clusters in the blocks read, as they are now.
+    free: u32,
+    /// The first of them.
+    first: Option<u32>,
+}
+
 /// A mounted FAT32 volume.
 pub struct Volume {
     fat_start: u64,
@@ -457,8 +468,10 @@ pub struct Volume {
     root: u32,
     /// Where the next free cluster is looked for.
     hint: u32,
-    /// Free clusters, once [`Volume::seek_free`] has counted them.
+    /// Free clusters, once [`Volume::count_free`] has counted them.
     free: Option<u32>,
+    /// The count under way, until it ends.
+    counting: Option<Count>,
     cache: Option<Cached>,
     /// The next free directory entry: its block, its index there, and its
     /// place in the root.
@@ -516,6 +529,7 @@ impl Volume {
             root: u32_at(boot, 44),
             hint: 2,
             free: None,
+            counting: Some(Count::default()),
             cache: None,
             free_entry: None,
             last_number: 0,
@@ -537,7 +551,7 @@ impl Volume {
         u64::from(self.max - 1) * u64::from(self.per_cluster) * BLOCK_SIZE as u64
     }
 
-    /// The free space in bytes, as [`Volume::seek_free`] counted it and
+    /// The free space in bytes, as [`Volume::count_free`] counted it and
     /// files changed it since. Before that, the space after the last
     /// cluster in use: free space or a little less, or more once files
     /// were deleted.
@@ -824,7 +838,7 @@ impl Volume {
     }
 
     /// The first free cluster from the hint on. Space freed before the
-    /// hint is found only by [`Volume::seek_free`]: looking back over the
+    /// hint is found only by [`Volume::count_free`]: looking back over the
     /// whole FAT here would stall a recording on a full card.
     fn find_free<D: Disk>(&mut self, disk: &mut D) -> Result<u32, Error<D::Error>> {
         for cluster in self.hint..=self.max {
@@ -832,16 +846,77 @@ impl Volume {
                 self.hint = cluster;
                 // Its caller takes it.
                 self.free = self.free.map(|n| n.saturating_sub(1));
+                self.counted(cluster, false);
                 return Ok(cluster);
             }
         }
         Err(Error::Full)
     }
 
-    /// Counts the free clusters, for [`Volume::free_bytes`], and finds the
-    /// first, so that growing files later reads little of the FAT. Reads
-    /// the whole FAT, `buf` at a time (a 64 GB card's FAT is 7.5 MB),
-    /// calling `progress` after each, for a watchdog.
+    /// Whether the free clusters are still being counted: until then,
+    /// [`Volume::free_bytes`] is a guess.
+    #[must_use]
+    pub fn counting(&self) -> bool {
+        self.counting.is_some()
+    }
+
+    /// Counts the free clusters on, for [`Volume::free_bytes`], and finds
+    /// the first, so that growing files later reads little of the FAT:
+    /// reads the next `buf` of the FAT (a 64 GB card's FAT is 7.5 MB), so
+    /// that each step is short. Files may grow and be deleted between
+    /// steps. True once the count is done.
+    ///
+    /// # Errors
+    ///
+    /// The device's error.
+    ///
+    /// # Panics
+    ///
+    /// If `buf` is empty.
+    pub fn count_free<D: Disk>(
+        &mut self,
+        disk: &mut D,
+        buf: &mut [Block],
+    ) -> Result<bool, Error<D::Error>> {
+        assert!(!buf.is_empty(), "a buffer to read the FAT into");
+        let Some(mut count) = self.counting else {
+            return Ok(true);
+        };
+        // The card's FAT as it stands.
+        self.flush_cache();
+        self.sync(disk)?;
+        let blocks = self.max / PER_BLOCK + 1;
+        let n = (blocks - count.block).min(u32::try_from(buf.len()).unwrap_or(u32::MAX));
+        let chunk = &mut buf[..n as usize];
+        disk.read(self.fat_start + u64::from(count.block), chunk)?;
+        for (b, data) in chunk.iter().enumerate() {
+            for (i, e) in data.chunks(4).enumerate() {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "a block of the buffer, and 128 a block"
+                )]
+                let cluster = (count.block + b as u32) * PER_BLOCK + i as u32;
+                let value = u32::from_le_bytes([e[0], e[1], e[2], e[3]]) & ENTRY_MASK;
+                if (2..=self.max).contains(&cluster) && value == FREE {
+                    count.free += 1;
+                    count.first = count.first.or(Some(cluster));
+                }
+            }
+        }
+        count.block += n;
+        if count.block < blocks {
+            self.counting = Some(count);
+            return Ok(false);
+        }
+        self.counting = None;
+        self.free = Some(count.free);
+        self.hint = count.first.unwrap_or(self.max + 1);
+        Ok(true)
+    }
+
+    /// Counts the free clusters from the start, all at once: as
+    /// [`Volume::count_free`], calling `progress` before each `buf`, for a
+    /// watchdog.
     ///
     /// # Errors
     ///
@@ -856,38 +931,34 @@ impl Volume {
         buf: &mut [Block],
         mut progress: impl FnMut(),
     ) -> Result<(), Error<D::Error>> {
-        assert!(!buf.is_empty(), "a buffer to read the FAT into");
-        // The card's FAT as it stands.
-        self.flush_cache();
-        self.sync(disk)?;
-        let mut first = None;
-        let mut free = 0u32;
-        let blocks = self.max / PER_BLOCK + 1;
-        let mut block = 0;
-        while block < blocks {
+        self.counting = Some(Count::default());
+        loop {
             progress();
-            let n = (blocks - block).min(u32::try_from(buf.len()).unwrap_or(u32::MAX));
-            let chunk = &mut buf[..n as usize];
-            disk.read(self.fat_start + u64::from(block), chunk)?;
-            for (b, data) in chunk.iter().enumerate() {
-                for (i, e) in data.chunks(4).enumerate() {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "a block of the buffer, and 128 a block"
-                    )]
-                    let cluster = (block + b as u32) * PER_BLOCK + i as u32;
-                    let value = u32::from_le_bytes([e[0], e[1], e[2], e[3]]) & ENTRY_MASK;
-                    if (2..=self.max).contains(&cluster) && value == FREE {
-                        free += 1;
-                        first = first.or(Some(cluster));
-                    }
-                }
+            if self.count_free(disk, buf)? {
+                break;
             }
-            block += n;
         }
-        self.free = Some(free);
-        self.hint = first.unwrap_or(self.max + 1);
-        first.map(|_| ()).ok_or(Error::Full)
+        if self.free == Some(0) {
+            return Err(Error::Full);
+        }
+        Ok(())
+    }
+
+    /// Keeps a count under way right as `cluster` is taken or freed: the
+    /// FAT blocks it has read no longer say so.
+    fn counted(&mut self, cluster: u32, freed: bool) {
+        let Some(count) = self.counting.as_mut() else {
+            return;
+        };
+        if cluster / PER_BLOCK >= count.block {
+            return;
+        }
+        if freed {
+            count.free += 1;
+            count.first = Some(count.first.map_or(cluster, |f| f.min(cluster)));
+        } else {
+            count.free = count.free.saturating_sub(1);
+        }
     }
 
     /// A metadata block as it will be: a queued write of it, or the card's.
@@ -1073,8 +1144,14 @@ impl Volume {
                 self.sync(disk)?;
             }
             let next = self.get(disk, cluster)?;
+            if next == FREE {
+                // Freed already: the chain looped back on itself. No
+                // cluster in a chain is free.
+                break;
+            }
             self.set(disk, cluster, FREE)?;
             self.free = self.free.map(|n| n + 1);
+            self.counted(cluster, true);
             lowest = lowest.min(cluster);
             cluster = next;
         }

@@ -709,3 +709,56 @@ fn the_root_grows_between_calls() {
         }
     }
 }
+
+/// A recorder that has yet to count the free space, as the bridge makes it.
+fn uncounted(card: &mut Card) -> Recorder {
+    let (start, _) = partition(card).unwrap().unwrap();
+    let volume = Volume::open(card, start, b"CALL").unwrap();
+    let ring = Box::leak(std::vec![[0u8; BLOCK_SIZE]; 2048].into_boxed_slice());
+    Recorder::new(volume, ring)
+}
+
+/// Polls until the count ends: the free space it found.
+fn count(card: &mut Card, rec: &mut Recorder) -> u64 {
+    for _ in 0..1000 {
+        let reads = card.reads;
+        let event = rec.poll(card).unwrap();
+        // A step at a time.
+        assert!(card.reads - reads <= 1);
+        if let Event::Counted { free } = event {
+            return free;
+        }
+    }
+    panic!("the count never ended");
+}
+
+#[test]
+fn copies_wait_for_the_free_space_count() {
+    let mut card = card();
+    let mut rec = uncounted(&mut card);
+    assert_eq!(rec.files(&mut card).create("A.BIN", 10), Err(Failure::Busy));
+    let free = count(&mut card, &mut rec);
+    let mut counted = recorder(&mut card, 1024);
+    assert_eq!(free, counted.files(&mut card).space().1);
+    copy_in(&mut card, &mut rec, "A.BIN", &content(10), 10);
+    assert_eq!(rec.poll(&mut card), Ok(Event::None));
+}
+
+#[test]
+fn a_call_during_the_count_leaves_it_right() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 1024);
+    let hole = copy_in(&mut card, &mut rec, "X.BIN", &content(100_000), 4096);
+    record(&mut card, &mut rec, 2 * 48_000, 48);
+    rec.files(&mut card).delete(hole).unwrap();
+    let mut rec = uncounted(&mut card);
+    rec.poll(&mut card).unwrap();
+    assert!(rec.volume.counting());
+    // Two calls: the first takes the space freed where the count has
+    // been, the second space after it.
+    record(&mut card, &mut rec, 2 * 48_000, 48);
+    record(&mut card, &mut rec, 4 * 48_000, 48);
+    let free = count(&mut card, &mut rec);
+    let mut counted = recorder(&mut card, 1024);
+    assert_eq!(free, counted.files(&mut card).space().1);
+}

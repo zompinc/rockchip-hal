@@ -334,8 +334,12 @@ fn main() -> ! {
     // The recordings' card: still before the phone, as formatting it the
     // first time takes seconds.
     let mut recording = match recorder() {
-        Ok((card, recorder, mib)) => {
-            writeln!(uart, "call-bridge: recording calls to the card's {mib} MiB").ok();
+        Ok((card, recorder, mib, free)) => {
+            writeln!(
+                uart,
+                "call-bridge: recording calls to the card's {mib} MiB, {free} MiB free"
+            )
+            .ok();
             Some((card, recorder))
         }
         Err(e) => {
@@ -757,7 +761,8 @@ type CardError = fat32::Error<sd::Error<sdmmc::Error>>;
 /// Brings up the card, gives it a FAT32 partition after the program slots
 /// and formats it if it has none, and finds its free space: the card, a
 /// recorder on it, and the partition's size in MiB.
-fn recorder() -> Result<(Card<sdmmc::Host>, Recorder, u64), CardError> {
+/// The card, its recorder, and its size and free space in MiB.
+fn recorder() -> Result<(Card<sdmmc::Host>, Recorder, u64, u64), CardError> {
     let mut card = slots::card()?;
     // A FAT partition over the boot area, as a PC makes them, is already
     // overwritten by the slots: replace it.
@@ -778,11 +783,13 @@ fn recorder() -> Result<(Card<sdmmc::Host>, Recorder, u64), CardError> {
         }
         other => other?,
     };
-    volume.seek_free(&mut card, wdt::feed)?;
     #[allow(unsafe_code)]
     // SAFETY: the one reference to the buffer, taken once.
     let ring: &'static mut [Block] = unsafe { &mut *core::ptr::addr_of_mut!(RECORDING) };
-    Ok((card, Recorder::new(volume, ring), blocks / 2048))
+    // The recording's buffer, idle yet, reads the FAT a megabyte at a time.
+    volume.seek_free(&mut card, ring, wdt::feed)?;
+    let free = volume.free_bytes() >> 20;
+    Ok((card, Recorder::new(volume, ring), blocks / 2048, free))
 }
 
 /// Ends the recording, if one is on, and waits a while for it to reach

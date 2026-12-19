@@ -174,6 +174,8 @@ pub struct Recorder {
     kept: Option<(u64, Block)>,
     /// The file MTP is copying onto the card, between calls.
     upload: Option<Upload>,
+    /// A copy ended since [`Recorder::take_copied`] last looked.
+    copied: bool,
 }
 
 impl fmt::Debug for Recorder {
@@ -234,6 +236,7 @@ impl Recorder {
             cursor: Cursor::default(),
             kept: None,
             upload: None,
+            copied: false,
         }
     }
 
@@ -251,6 +254,12 @@ impl Recorder {
     #[must_use]
     pub fn counting(&self) -> bool {
         self.volume.counting()
+    }
+
+    /// Whether a copy onto the card has ended since the last call: an
+    /// update may have come.
+    pub fn take_copied(&mut self) -> bool {
+        core::mem::take(&mut self.copied)
     }
 
     /// Whether a file is open, or still being finished.
@@ -805,7 +814,9 @@ impl<D: Disk> Store for Files<'_, D> {
 
     fn finish(&mut self, handle: u32) -> Result<(), Failure> {
         let u = self.upload(handle)?;
-        self.end_upload(u).map_err(|e| failure(&e))
+        self.end_upload(u).map_err(|e| failure(&e))?;
+        self.recorder.copied = true;
+        Ok(())
     }
 }
 

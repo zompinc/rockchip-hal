@@ -59,6 +59,7 @@ use rockchip_hal::{
     sdmmc, slots, timer, typec,
     uac::{self, Stream},
     uart::{Backlog, CONSOLE_BAUD, Uart2},
+    updates::{self, Outcome},
     usb::{
         self, DmaArea, Dwc3, Timer as DeviceTimer,
         audio::{
@@ -136,6 +137,23 @@ static mut RECORDING: [Block; 2048] = [[0; BLOCK_SIZE]; 2048];
 /// short are not reported, and one of the recording's this long keeps
 /// MTP off the card for a pass.
 const MTP_QUICK_US: u64 = 200;
+
+/// What this program takes updates for, and its version: `rockchip-run
+/// --update` reads both from the program to sign an update of it.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+#[used]
+static UPDATE_PRODUCT: [u8; 16] = *b"call-recorder\0\0\0";
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+#[used]
+static UPDATE_VERSION: u64 = decimal(env!("FIRMWARE_VERSION_NUMBER"));
+/// The keys updates may be signed with: the release workflow's
+/// (`CALL_RECORDER_UPDATE_KEY`).
+const UPDATE_KEYS: &[updates::PublicKey] = &[[
+    0xb4, 0xfb, 0xfe, 0x23, 0x8d, 0x8e, 0xcd, 0x59, 0x0c, 0x52, 0x64, 0xec, 0x25, 0xe6, 0x2d, 0x8f,
+    0x94, 0xe6, 0x2b, 0x55, 0x69, 0x96, 0x6d, 0xdc, 0x9d, 0x7a, 0x31, 0xc0, 0x65, 0xc0, 0xca, 0x80,
+]];
 
 /// The recordings' volume label.
 const LABEL: [u8; 11] = *b"CALLS      ";
@@ -344,6 +362,15 @@ fn main() -> ! {
         }
     };
 
+    // An update copied while the phone last had the board: before the
+    // phone's side, which it would only interrupt.
+    if let Some((card, rec)) = recording.as_mut()
+        && install_update(card, rec, &mut uart)
+    {
+        loader::set_slot_boot(true);
+        end();
+    }
+
     // Then the phone's side.
     if let Err(status) = usb::stop_boot_rom_device() {
         writeln!(
@@ -428,8 +455,20 @@ fn main() -> ! {
             }
         };
         if headset.hand_back_requested() {
-            hand_back(&mut phone, &mut headset, || {
+            writeln!(console, "call-bridge: the PC asked for the loader").ok();
+            leave(&mut phone, &mut headset, false, || {
                 finish(&mut recording, &mut console);
+                console.finish(&mut uart);
+            });
+        }
+        // A copy ended: perhaps an update, installed between calls. MTP
+        // waits meanwhile.
+        if let Some((card, rec)) = recording.as_mut()
+            && !rec.busy()
+            && rec.take_copied()
+            && install_update(card, rec, &mut console)
+        {
+            leave(&mut phone, &mut headset, true, || {
                 console.finish(&mut uart);
             });
         }
@@ -988,17 +1027,17 @@ fn setup(r: uac::Request, length: u16) -> Setup {
     }
 }
 
-/// The PC asked for the loader (`usb::hand_back`): finishes the request,
-/// leaves the bus, and goes back to the loader as a program the PC sent,
-/// so it waits for the PC rather than boot a slot again.
-fn hand_back(
+/// Leaves the bus and goes back to the loader: for the PC, which asked
+/// for it (`usb::hand_back`), as a program the PC sent, so that it waits
+/// for the PC; or to boot a slot, as after an update.
+fn leave(
     phone: &mut Device<Dwc3, DmaArea, DeviceTimer>,
     headset: &mut Headset,
+    boot_slot: bool,
     finish: impl FnOnce(),
 ) -> ! {
     let mut uart = Uart2::steal();
-    writeln!(uart, "call-bridge: the PC asked for the loader").ok();
-    // The request's status stage.
+    // A request's status stage.
     let until = timer::now_us() + HAND_BACK_US;
     while timer::now_us() < until {
         phone.on_interrupt(headset).ok();
@@ -1007,8 +1046,69 @@ fn hand_back(
         writeln!(uart, "call-bridge: stopping the phone's side: {e:?}").ok();
     }
     finish();
-    loader::set_slot_boot(false);
+    loader::set_slot_boot(boot_slot);
     end();
+}
+
+/// Installs the card's update, if there is one: whether to boot it now.
+fn install_update(card: &mut Card<sdmmc::Host>, rec: &mut Recorder, log: &mut impl Write) -> bool {
+    // Read through the symbols, so that they stay in the program for
+    // `rockchip-run --update` to find.
+    #[allow(unsafe_code)]
+    // SAFETY: plain statics, never written.
+    let (name, version) = unsafe {
+        (
+            core::ptr::read_volatile(&raw const UPDATE_PRODUCT),
+            core::ptr::read_volatile(&raw const UPDATE_VERSION),
+        )
+    };
+    let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    let product = updates::Product {
+        name: &UPDATE_PRODUCT[..len],
+        keys: UPDATE_KEYS,
+        version,
+        slot: slots::booted_from(),
+    };
+    let mut buf = [0; 16 * 1024];
+    match updates::install(card, rec, &product, &mut buf, wdt::feed) {
+        Ok(Outcome::None) => false,
+        Ok(Outcome::Refused(why)) => {
+            writeln!(log, "call-bridge: {} refused: {why:?}", updates::FILE).ok();
+            false
+        }
+        Ok(Outcome::Installed { version, slot }) => {
+            writeln!(
+                log,
+                "call-bridge: installed {}.{}.{} in slot {slot}; booting it",
+                version >> 48,
+                (version >> 32) & 0xFFFF,
+                version & 0xFFFF_FFFF
+            )
+            .ok();
+            true
+        }
+        Err(e) => {
+            writeln!(
+                log,
+                "call-bridge: installing {} failed: {e:?}",
+                updates::FILE
+            )
+            .ok();
+            false
+        }
+    }
+}
+
+/// A decimal number, at compile time.
+const fn decimal(text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let mut n = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        n = n * 10 + (bytes[i] - b'0') as u64;
+        i += 1;
+    }
+    n
 }
 
 fn fail(uart: &mut Uart2, why: &str) -> ! {

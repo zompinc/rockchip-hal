@@ -45,7 +45,7 @@ Both need the loader on USB. With a slot running, `rockchip-run` gets it back th
 
 ## Locked boards
 
-Anything on USB can run a program through the loader, and the call bridge's hand-back interface brings the loader back while a slot runs. So a board for real use is locked: the `locked` feature (`cargo build --release --features usb,locked --bins`, as the Release workflow builds) makes a loader that boots its slot at once and never starts USB, and a call bridge that ignores the hand-back request. Such a board runs only what is in its slots, and takes new programs only as signed updates.
+Anything on USB can run a program through the loader, and the call bridge's hand-back interface brings the loader back while a slot runs. So a board for real use is locked: the `locked` feature (`cargo build --release --features usb,locked --bins`, as the Release workflow builds) makes a loader that boots its slot at once and never starts USB, and a call bridge that ignores the hand-back request. Such a board runs only what is in its slots, and takes new programs only as signed updates. Its loader falls back only to the confirmed slot, never to an unconfirmed one: the spare may hold an update that failed its check (whose header the bridge wipes) or a dev build.
 
 - **Lock:** with the board on the dev loader, store the locked bridge (`--slot`), then the locked loader (`rockchip-run <locked dram-loader> --sd-boot`).
 - **Unlock:** power the board up with no card, so the boot ROM waits in MaskROM, insert the card, and `rockchip-run <dev dram-loader> --sd-boot`. Or write the card's boot area in a reader.

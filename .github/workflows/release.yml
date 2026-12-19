@@ -16,6 +16,9 @@ jobs:
     if: github.ref == 'refs/heads/master' || github.actor == 'nektos/act'
     # Public repo: GitHub-hosted only.
     runs-on: ubuntu-latest
+    # The signing key is this environment's secret, which only master's
+    # runs can reach, whatever a branch's copy of this file says.
+    environment: release
     permissions:
       contents: write
     steps:
@@ -23,6 +26,8 @@ jobs:
         with:
           # The version comes from git height, which needs the history.
           fetch-depth: 0
+          # The build runs dependencies' build scripts: no token for them.
+          persist-credentials: false
 
       - name: Rust toolchain
         run: |
@@ -51,6 +56,12 @@ jobs:
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.CALL_RECORDER_UPDATE_KEY }}
         run: |
+          if [ -n "$ACT" ] && [ "$GITHUB_REF" != refs/heads/master ]; then
+            # A local run off master tries the steps with a throwaway key:
+            # nothing it makes may install on a board.
+            UPDATE_SIGNING_KEY=$(openssl rand -hex 32)
+            echo "act off master: signing with a throwaway key"
+          fi
           host=$(rustc -vV | sed -n 's/^host: //p')
           programs=target/aarch64-unknown-none-softfloat/release
           mkdir -p dist

@@ -81,11 +81,9 @@ fn card() -> Card {
 fn recorder(card: &mut Card, ring_kib: usize) -> Recorder {
     let (start, _) = partition(card).unwrap().unwrap();
     let mut volume = Volume::open(card, start, b"CALL").unwrap();
-    volume.seek_free(card, || {}).unwrap();
-    Recorder::new(
-        volume,
-        Box::leak(std::vec![[0u8; BLOCK_SIZE]; ring_kib * 2].into_boxed_slice()),
-    )
+    let ring = Box::leak(std::vec![[0u8; BLOCK_SIZE]; ring_kib * 2].into_boxed_slice());
+    volume.seek_free(card, ring, || {}).unwrap();
+    Recorder::new(volume, ring)
 }
 
 /// Frame `i`: a ramp on the left, its negative on the right.

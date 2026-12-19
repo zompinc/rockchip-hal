@@ -437,6 +437,9 @@ impl Recorder {
         }
         if finishing {
             self.recording = None;
+            // The next call's entry, made now rather than during it. A
+            // directory that cannot grow says so at the next file.
+            self.volume.make_room(disk).ok();
             return Ok(Event::Saved {
                 name: r.name,
                 bytes: r.written,
@@ -518,10 +521,12 @@ fn short_name(name: &str) -> Option<[u8; 11]> {
     }
     let numbered = out[..4] == *PREFIX && out[4..8].iter().all(u8::is_ascii_digit);
     let base = out[..8].trim_ascii_end();
-    let device = matches!(base, b"CON" | b"PRN" | b"AUX" | b"NUL")
-        || (base.len() == 4
-            && (base.starts_with(b"COM") || base.starts_with(b"LPT"))
-            && (b'1'..=b'9').contains(&base[3]));
+    let device = matches!(
+        base,
+        b"CON" | b"PRN" | b"AUX" | b"NUL" | b"CONIN$" | b"CONOUT$"
+    ) || (base.len() == 4
+        && (base.starts_with(b"COM") || base.starts_with(b"LPT"))
+        && base[3].is_ascii_digit());
     (!(device || numbered && out[8..] == *EXT)).then_some(out)
 }
 
@@ -608,13 +613,17 @@ impl<D: Disk> Files<'_, D> {
     }
 
     /// Ends the copy `u`: its last bytes, its size and its FAT on the card.
+    /// Should the last bytes not fit, what is on the card is kept, and the
+    /// error said after.
     fn end_upload(&mut self, mut u: Upload) -> Result<(), Error<D::Error>> {
-        self.flush_upload(&mut u)?;
+        let flushed = self.flush_upload(&mut u);
+        u.staged = 0;
         let r = &mut *self.recorder;
         r.kept = None;
         r.volume.sync(self.disk)?;
         r.volume.commit::<D::Error>(&mut u.file, u.written)?;
-        r.volume.sync(self.disk)
+        r.volume.sync(self.disk)?;
+        flushed
     }
 
     fn entry(&mut self, handle: u32) -> Result<Entry, Failure> {

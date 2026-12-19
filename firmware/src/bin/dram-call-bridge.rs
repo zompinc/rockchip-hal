@@ -454,7 +454,9 @@ fn main() -> ! {
                 break;
             }
         };
-        if headset.hand_back_requested() {
+        // A locked board's loader takes nothing over USB: going back to it
+        // would only restart the board.
+        if !cfg!(feature = "locked") && headset.hand_back_requested() {
             writeln!(console, "call-bridge: the PC asked for the loader").ok();
             leave(&mut phone, &mut headset, false, || {
                 finish(&mut recording, &mut console);

@@ -37,3 +37,17 @@ From the PC:
 On 2026-12-14 a PC hibernate powered the board off and on with nothing sending it commands; it booted slot B on its own, and the bridge came up as the PC's headset. The same day the S23 Ultra powered it up: slot B booted under the watchdog, with the hand-back interface on the headset, and carried a call both ways with nothing dropped.
 
 Both need the loader on USB. With a slot running, `rockchip-run` gets it back through the hand-back interface ([`src/usb/hand_back.rs`](../src/usb/hand_back.rs)): the bridge's headset carries a vendor interface that Windows binds to `WinUSB` by itself (Microsoft OS 2.0 descriptors), and a vendor request to it makes the program stop its device and return to the loader as if the PC had sent it, so the loader waits for the PC. `rockchip-run` sends it whenever the loader is not on USB and the board's device has such an interface; on 2026-12-14 the loader was back in time for the command each time. A program without the interface needs a power-up while `rockchip-run` waits for the port, within the loader's 3 s: replugging the board does it, a hibernate does not (Windows enumerates the board after the slot has booted).
+
+## Updates from the card
+
+- `rockchip-run <program> --update FILE` signs the program's slot image as an update (ab-boot's `update`) with the key in `UPDATE_SIGNING_KEY`; the program names its product and version in the symbols `UPDATE_PRODUCT` and `UPDATE_VERSION`. `--public-key` prints the key's public half. The Release workflow signs with the `CALL_RECORDER_UPDATE_KEY` secret.
+- `dram-call-bridge` installs `UPDATE.BIN` from the card ([`src/updates.rs`](../src/updates.rs)) at startup and after each copy over MTP, between calls: one signed by its key, for `call-recorder`, newer than itself and at most one major version on. It writes the spare slot, checks it, sets it on trial and returns to the loader, which boots it; it deletes the file once installed, or if it is not newer. On 2026-12-19 a 227 KB update copied from Windows was installed and booting 3 s later, the loader's wait for a PC.
+
+## Locked boards
+
+Anything on USB can run a program through the loader, and the call bridge's hand-back interface brings the loader back while a slot runs. So a board for real use is locked: the `locked` feature (`cargo build --release --features usb,locked --bins`, as the Release workflow builds) makes a loader that boots its slot at once and never starts USB, and a call bridge that ignores the hand-back request. Such a board runs only what is in its slots, and takes new programs only as signed updates.
+
+- **Lock:** with the board on the dev loader, store the locked bridge (`--slot`), then the locked loader (`rockchip-run <locked dram-loader> --sd-boot`).
+- **Unlock:** power the board up with no card, so the boot ROM waits in MaskROM, insert the card, and `rockchip-run <dev dram-loader> --sd-boot`. Or write the card's boot area in a reader.
+
+The boot ROM's MaskROM mode and the card itself stay open to anyone holding the board: locking guards the USB port, not the hardware.

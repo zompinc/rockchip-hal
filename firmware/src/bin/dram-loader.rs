@@ -147,6 +147,12 @@ fn main() -> ! {
     let from_slot = loader::slot_boot();
     loader::install(_start as unsafe extern "C" fn() as usize);
     loader::set_slot_boot(false);
+    if cfg!(feature = "locked") {
+        // Takes nothing over USB, so no USB host can run a program of its
+        // own: updates come signed, through the program (UPDATE.BIN).
+        writeln!(uart, "loader: locked").ok();
+        boot_slot(&mut uart);
+    }
     // With no PC driving it, the board boots a slot after this.
     let mut boot_at = (!returned || from_slot).then(|| timer::now_us() + PC_WAIT_US);
 
@@ -351,6 +357,13 @@ fn boot_slot(uart: &mut Uart2) -> ! {
         uart.flush();
         loader::set_slot_boot(true);
         run(entry, &written, ab_boot::handoff(slot));
+    }
+    if cfg!(feature = "locked") {
+        writeln!(uart, "loader: no slot boots, and locked: rewrite the card").ok();
+        uart.flush();
+        loop {
+            timer::delay_us(1_000_000);
+        }
     }
     writeln!(uart, "loader: no slot boots; waiting for the PC").ok();
     uart.flush();

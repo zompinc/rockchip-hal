@@ -1,0 +1,104 @@
+name: Release
+
+# A call recorder release, by hand from master: the locked programs, and the
+# call bridge as a signed update (UPDATE.BIN) that boards install from their
+# card.
+on:
+  workflow_dispatch:
+
+env:
+  ACT:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/master'
+    # Public repo: GitHub-hosted only.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The version comes from git height, which needs the history.
+          fetch-depth: 0
+
+      - name: Rust toolchain
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install
+          rustc --version
+
+      # nusb needs libudev on Linux.
+      - name: Host tool dependencies
+        run: |
+          if ! dpkg -s libudev-dev > /dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
+          fi
+
+      - name: Build
+        run: |
+          cargo build --release -p rockchip-hal-firmware --features usb,locked --bins
+          (cd tools/rockchip-run && cargo build --release)
+
+      # The key reaches this step only, and only rockchip-run reads it.
+      - name: Sign
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.CALL_RECORDER_UPDATE_KEY }}
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          programs=target/aarch64-unknown-none-softfloat/release
+          mkdir -p dist
+          tools/rockchip-run/target/$host/release/rockchip-run $programs/dram-call-bridge --update dist/UPDATE.BIN 2> sign.log
+          cat sign.log
+          version=$(sed -n 's/.*call-recorder \([0-9.]*\),.*/\1/p' sign.log)
+          test -n "$version"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          cp $programs/dram-call-bridge dist/dram-call-bridge
+          cp $programs/dram-loader dist/dram-loader-locked
+          cp $programs/dram-sd-boot dist/dram-sd-boot
+          (cd dist && sha256sum * > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: call-recorder-${{ env.VERSION }}
+          path: dist/
+          retention-days: 5
+
+      - name: Notes
+        run: |
+          previous=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          {
+            echo "## What's new"
+            echo
+            git log --format='- %s' ${previous:+$previous..}HEAD | head -50
+            echo
+            echo "## Updating a board"
+            echo
+            echo "Copy \`UPDATE.BIN\` to the board's card from the phone or a PC (it shows as \"Call Recorder\"). Between calls the board checks it, installs it and restarts into it, then deletes the file. A file it refuses (not newer, or not signed for it) stays; one not newer is deleted."
+            echo
+            echo "## Locking a board"
+            echo
+            echo "With the board on a PC through its dev loader: \`rockchip-run dram-call-bridge --slot\`, then \`rockchip-run dram-loader-locked --sd-boot\` (\`dram-sd-boot\` beside it). From then on it takes only signed updates; writing its card in a reader unlocks it."
+            echo
+            echo "<details><summary>Files and checksums</summary>"
+            echo
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+            echo
+            echo "Check with \`sha256sum -c SHA256SUMS\`."
+            echo
+            echo "</details>"
+          } > notes.md
+          cat notes.md
+
+      - name: Publish
+        if: ${{ !env.ACT }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v$VERSION" dist/* --title "Call recorder $VERSION" --notes-file notes.md --target "$GITHUB_SHA"

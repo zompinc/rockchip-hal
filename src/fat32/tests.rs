@@ -508,3 +508,48 @@ fn a_count_with_files_changing_between_steps_is_right() {
     let at = volume.allocate(&mut disk, &mut file).unwrap();
     assert_eq!(at, volume.cluster_start(first.unwrap()));
 }
+
+/// Makes `cluster`'s FAT entry point at itself, as a broken card might.
+fn loop_cluster(disk: &mut Memory, volume: &Volume, cluster: u32) {
+    for copy in 0..u64::from(FATS) {
+        let block =
+            volume.fat_start + copy * u64::from(volume.fat_blocks) + u64::from(cluster / PER_BLOCK);
+        let mut b = [[0; BLOCK_SIZE]];
+        Disk::read(disk, block, &mut b).unwrap();
+        let at = (cluster % PER_BLOCK) as usize * 4;
+        b[0][at..at + 4].copy_from_slice(&cluster.to_le_bytes());
+        Disk::write(disk, block, &b).unwrap();
+    }
+}
+
+#[test]
+fn deleting_a_chain_that_loops_frees_its_clusters_once() {
+    let mut disk = formatted();
+    let mut volume = open(&mut disk);
+    record(&mut disk, &mut volume, 1, 1);
+    record(&mut disk, &mut volume, 1, 1);
+    let files = listed(&mut disk, &volume);
+    for f in &files {
+        loop_cluster(&mut disk, &volume, f.first);
+    }
+    // Mounted after, so that nothing of the FAT is cached.
+    let mut volume = open(&mut disk);
+    let cluster = u64::from(volume.cluster_blocks()) * BLOCK_SIZE as u64;
+    // One while the count is under way, where it has been.
+    assert!(
+        !volume
+            .count_free(&mut disk, &mut [[0; BLOCK_SIZE]; 1])
+            .unwrap()
+    );
+    volume.delete(&mut disk, files[0].index).unwrap();
+    while !volume
+        .count_free(&mut disk, &mut [[0; BLOCK_SIZE]; 8])
+        .unwrap()
+    {}
+    let (free, _) = free_on_card(&mut disk, &volume);
+    assert_eq!(volume.free_bytes(), u64::from(free) * cluster);
+    // One after it.
+    volume.delete(&mut disk, files[1].index).unwrap();
+    let (free, _) = free_on_card(&mut disk, &volume);
+    assert_eq!(volume.free_bytes(), u64::from(free) * cluster);
+}

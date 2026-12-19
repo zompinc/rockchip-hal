@@ -277,3 +277,26 @@ fn a_refused_payload_leaves_no_slot_to_fall_back_to() {
     assert_eq!(log_state(&mut card).trial, None);
     assert!(slot::verify(&mut Blocks::new(&mut card), &LAYOUT, Slot::B).is_err());
 }
+
+#[test]
+fn the_update_is_found_after_many_files_reading_each_block_once() {
+    let (mut card, mut rec) = setup();
+    for n in 0..300 {
+        copy(&mut card, &mut rec, &std::format!("F{n}.TXT"), &[]);
+    }
+    let update = sign(NAME, update::version(0, 1, 81), &image(b"p"), &SEED);
+    copy(&mut card, &mut rec, "UPDATE.BIN", &update);
+    let mut blocks = 0;
+    let found = rec
+        .files(&mut card)
+        .find("update.bin", || blocks += 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.name(), "UPDATE.BIN");
+    // 302 entries, the label's included, 16 a block.
+    assert_eq!(blocks, 302_usize.div_ceil(16));
+    assert!(matches!(
+        run(&mut card, &mut rec, &product()),
+        Outcome::Installed { .. }
+    ));
+}

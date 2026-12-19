@@ -376,11 +376,15 @@ fn load_slot(uart: &mut Uart2) -> Option<(Slot, usize, Written)> {
     let mut log = slots::open()
         .map_err(|e| writeln!(uart, "loader: no boot log: {e}").ok())
         .ok()?;
+    let confirmed = log.state().confirmed;
     let first = log
         .begin_boot()
         .map_err(|e| writeln!(uart, "loader: boot log failed: {e}").ok())
         .ok()?;
-    for slot in [first, first.other()] {
+    // Locked, it falls back only to the confirmed slot: the other may hold
+    // anything, such as an update that failed its check.
+    let fallback = (!cfg!(feature = "locked") || first.other() == confirmed).then(|| first.other());
+    for slot in core::iter::once(first).chain(fallback) {
         let mut written = Written::NONE;
         let loaded = slot::load(&mut Blocks::new(log.storage()), &LAYOUT, slot, |e| {
             let (addr, len) = (e.addr as usize, e.len as usize);

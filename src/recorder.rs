@@ -603,6 +603,27 @@ impl<D: Disk> Disk for Keeping<'_, D> {
 }
 
 impl<D: Disk> Files<'_, D> {
+    /// The file named `name`, if there is one: reads the directory once,
+    /// calling `tick` after each block (for a watchdog).
+    ///
+    /// # Errors
+    ///
+    /// The card's failure.
+    pub fn find(&mut self, name: &str, tick: impl FnMut()) -> Result<Option<Object>, Failure> {
+        let Some(name) = short_name(name) else {
+            return Ok(None);
+        };
+        let r = &mut *self.recorder;
+        let mut disk = Keeping {
+            disk: &mut *self.disk,
+            kept: &mut r.kept,
+        };
+        r.volume
+            .find(&mut disk, &name, tick)
+            .map(|e| e.as_ref().map(object))
+            .map_err(|e| failure(&e))
+    }
+
     /// Whether an entry in the root, a folder's or the label's too, has
     /// `name`.
     fn exists(&mut self, name: &[u8; 11]) -> Result<bool, Failure> {

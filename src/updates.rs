@@ -11,8 +11,8 @@
 
 use crate::{
     fat32::Disk,
-    mtp::{Failure, Store as _},
-    recorder::Recorder,
+    mtp::{Failure, Object, Store as _},
+    recorder::{Files, Recorder},
     sd::Block,
     slots::LAYOUT,
 };
@@ -27,6 +27,9 @@ use core::cell::RefCell;
 
 pub use ab_boot::update::PublicKey;
 
+/// A block's size, as an offset.
+#[expect(clippy::cast_possible_truncation, reason = "512")]
+const BLOCK_BYTES: u32 = BLOCK as u32;
 /// The header's size, as a file offset.
 #[expect(clippy::cast_possible_truncation, reason = "256")]
 const HEADER: u32 = HEADER_SIZE as u32;
@@ -54,7 +57,7 @@ pub struct Product {
 pub enum Outcome {
     /// There is none.
     None,
-    /// It was refused, and left on the card; one not newer is deleted.
+    /// It was refused, and deleted unless [`Refusal::NotNow`].
     Refused(Refusal),
     /// It is in `slot`, which boots next on trial.
     Installed {
@@ -91,13 +94,15 @@ pub enum Problem<E> {
     File(Failure),
 }
 
-/// Installs the card's update, if there is one and it checks out. Reads it
-/// `buf` at a time, calling `tick` after each (for a watchdog).
+/// Installs the card's update, if there is one and it checks out, and
+/// deletes it, unless it must wait ([`Refusal::NotNow`]). Reads it `buf` at
+/// a time, calling `tick` after each piece and each directory block (for a
+/// watchdog). A spare slot it began to write and did not set to boot loses
+/// its header, so that nothing falls back to it.
 ///
 /// # Errors
 ///
-/// [`Problem`] if the card fails, which may leave the spare slot unbootable
-/// but never set to boot.
+/// [`Problem`] if the card fails. No slot is then set to boot.
 ///
 /// # Panics
 ///
@@ -113,9 +118,46 @@ pub fn install<C: Disk + BlockDevice<Error = <C as Disk>::Error>>(
     let cell = RefCell::new(card);
     let mut disk = Shared(&cell);
     let mut files = recorder.files(&mut disk);
-    let Some(found) = find(&mut files)? else {
+    let Some(found) = files.find(FILE, &mut tick).map_err(Problem::File)? else {
         return Ok(Outcome::None);
     };
+    let mut written = None;
+    let result = attempt(
+        &cell,
+        &mut files,
+        &found,
+        product,
+        buf,
+        &mut tick,
+        &mut written,
+    );
+    let installed = matches!(result, Ok(Outcome::Installed { .. }));
+    if let (Some(spare), false) = (written, installed) {
+        // Best effort: the card may be what failed.
+        let start = LAYOUT.offset(spare) / BLOCK_BYTES;
+        BlockDevice::write(&mut Shared(&cell), start, &[[0; BLOCK]]).ok();
+    }
+    if !matches!(result, Ok(Outcome::Refused(Refusal::NotNow)) | Err(_)) {
+        // Installed, or refused: of no more use either way, and one kept
+        // would be checked, and perhaps written, again after every copy.
+        // Best effort: a slot set to boot stays set.
+        files.delete(found.handle).ok();
+    }
+    result
+}
+
+/// Checks the update `found` and writes it to the spare slot, setting
+/// `written` once it begins to; sets the slot to boot only if it checks
+/// out.
+fn attempt<C: Disk + BlockDevice<Error = <C as Disk>::Error>>(
+    cell: &RefCell<&mut C>,
+    files: &mut Files<'_, Shared<'_, '_, C>>,
+    found: &Object,
+    product: &Product,
+    buf: &mut [u8],
+    tick: &mut impl FnMut(),
+    written: &mut Option<Slot>,
+) -> Result<Outcome, Problem<<C as Disk>::Error>> {
     let mut header = [0; HEADER_SIZE];
     if found.size < HEADER
         || files
@@ -135,13 +177,7 @@ pub fn install<C: Disk + BlockDevice<Error = <C as Disk>::Error>>(
         LAYOUT.slot_size,
     ) {
         Ok(u) => u,
-        Err(e) => {
-            if e == update::Error::NotNewer {
-                // Installed already, or older: of no more use.
-                files.delete(found.handle).map_err(Problem::File)?;
-            }
-            return Ok(Outcome::Refused(Refusal::Update(e)));
-        }
+        Err(e) => return Ok(Outcome::Refused(Refusal::Update(e))),
     };
     if update.version >> 48 > (product.version >> 48) + 1 {
         return Ok(Outcome::Refused(Refusal::TooFar));
@@ -150,15 +186,16 @@ pub fn install<C: Disk + BlockDevice<Error = <C as Disk>::Error>>(
         return Ok(Outcome::Refused(Refusal::Size));
     }
     let mut log =
-        BootLog::open(BlockStore::new(Shared(&cell), LAYOUT.log)).map_err(Problem::Card)?;
+        BootLog::open(BlockStore::new(Shared(cell), LAYOUT.log)).map_err(Problem::Card)?;
     let state = log.state();
     let spare = state.confirmed.other();
     if state.trial.is_some() || product.slot == Some(spare) {
         return Ok(Outcome::Refused(Refusal::NotNow));
     }
+    *written = Some(spare);
     let mut writing = Installer::new(
         &update,
-        SlotWriter::new(Blocks::new(Shared(&cell)), &LAYOUT, spare),
+        SlotWriter::new(Blocks::new(Shared(cell)), &LAYOUT, spare),
     );
     let mut at = HEADER;
     while at < found.size {
@@ -195,38 +232,25 @@ pub fn install<C: Disk + BlockDevice<Error = <C as Disk>::Error>>(
         }
     };
     log.try_update(&checked, TRIES).map_err(Problem::Card)?;
-    files.delete(found.handle).map_err(Problem::File)?;
     Ok(Outcome::Installed {
         version: update.version,
         slot: checked.slot(),
     })
 }
 
-/// The update among the files, if any.
-fn find<E>(files: &mut impl crate::mtp::Store) -> Result<Option<crate::mtp::Object>, Problem<E>> {
-    let mut after = 0;
-    while let Some(object) = files.next(after).map_err(Problem::File)? {
-        if object.name().eq_ignore_ascii_case(FILE) {
-            return Ok(Some(object));
-        }
-        after = object.handle;
-    }
-    Ok(None)
-}
-
 /// The card, shared by the file system and the slots: each borrows it for
 /// one call.
-struct Shared<'a, C>(&'a RefCell<&'a mut C>);
+struct Shared<'a, 'c, C>(&'a RefCell<&'c mut C>);
 
-impl<C> Clone for Shared<'_, C> {
+impl<C> Clone for Shared<'_, '_, C> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<C> Copy for Shared<'_, C> {}
+impl<C> Copy for Shared<'_, '_, C> {}
 
-impl<C: Disk> Disk for Shared<'_, C> {
+impl<C: Disk> Disk for Shared<'_, '_, C> {
     type Error = C::Error;
 
     fn blocks(&self) -> u64 {
@@ -242,7 +266,7 @@ impl<C: Disk> Disk for Shared<'_, C> {
     }
 }
 
-impl<C: BlockDevice> BlockDevice for Shared<'_, C> {
+impl<C: BlockDevice> BlockDevice for Shared<'_, '_, C> {
     type Error = C::Error;
 
     fn read(&mut self, first: u32, blocks: &mut [[u8; BLOCK]]) -> Result<(), C::Error> {

@@ -601,6 +601,12 @@ impl Volume {
         })
     }
 
+    /// The next free root entry's place in the root, for tests.
+    #[cfg(test)]
+    pub(crate) fn free_entry_index(&self) -> Option<u32> {
+        self.free_entry.map(|(_, _, index)| index)
+    }
+
     /// Makes sure the root directory has a free entry, adding a zeroed
     /// cluster to it if not; that writes the pending writes and the
     /// cluster now.

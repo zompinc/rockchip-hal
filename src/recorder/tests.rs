@@ -22,6 +22,8 @@ struct Card {
     polls: u32,
     /// Reads so far, however many blocks each.
     reads: u32,
+    /// Blocks written synchronously, not a step at a time.
+    written: u32,
 }
 
 impl Disk for Card {
@@ -39,6 +41,7 @@ impl Disk for Card {
 
     fn write(&mut self, start: u64, buf: &[Block]) -> Result<(), ()> {
         assert!(self.active.is_none(), "a write during a write");
+        self.written += buf.len() as u32;
         self.memory.write(start, buf)
     }
 }
@@ -71,12 +74,14 @@ fn card() -> Card {
         active: None,
         polls: 0,
         reads: 0,
+        written: 0,
     }
 }
 
 fn recorder(card: &mut Card, ring_kib: usize) -> Recorder {
     let (start, _) = partition(card).unwrap().unwrap();
-    let volume = Volume::open(card, start, b"CALL").unwrap();
+    let mut volume = Volume::open(card, start, b"CALL").unwrap();
+    volume.seek_free(card, || {}).unwrap();
     Recorder::new(
         volume,
         Box::leak(std::vec![[0u8; BLOCK_SIZE]; ring_kib * 2].into_boxed_slice()),
@@ -634,9 +639,75 @@ fn names_folders_or_devices_have_are_refused() {
     let mut rec = recorder(&mut card, 1024);
     let mut files = rec.files(&mut card);
     for name in [
-        "SYSTEM~1", "con", "NUL.TXT", "aux.bin", "prn", "com1.txt", "LPT9",
+        "SYSTEM~1",
+        "con",
+        "NUL.TXT",
+        "aux.bin",
+        "prn",
+        "com1.txt",
+        "LPT9",
+        "COM0",
+        "lpt0",
+        "CONIN$",
+        "conout$.txt",
     ] {
         assert_eq!(files.create(name, 1), Err(Failure::Refused), "{name}");
     }
     assert!(files.create("CONSOLE.TXT", 1).is_ok());
+}
+
+#[test]
+fn the_reserve_holds_on_a_card_with_holes() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 1024);
+    let cluster = u64::from(rec.volume.cluster_blocks()) * BLOCK_SIZE as u64;
+    let hole = copy_in(
+        &mut card,
+        &mut rec,
+        "X.BIN",
+        &content(cluster as usize),
+        4096,
+    );
+    let (size, free) = rec.files(&mut card).space();
+    let reserve = size / 8;
+    let fill = (free - reserve - 4 * cluster) as usize;
+    copy_in(&mut card, &mut rec, "Y.BIN", &std::vec![7; fill], 65536);
+    let mut files = rec.files(&mut card);
+    let before = files.space().1;
+    files.delete(hole).unwrap();
+    assert_eq!(files.space().1, before + cluster);
+    let over = (before + cluster - reserve + cluster) as u32;
+    assert_eq!(files.create("Z.BIN", over), Err(Failure::Full));
+}
+
+#[test]
+fn the_root_grows_between_calls() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 1024);
+    let per_cluster = rec.volume.cluster_blocks() * 16;
+    // Empty files until the next call's entry is the last of the root,
+    // which mounting gave a second cluster.
+    let mut n = 0;
+    while rec
+        .volume
+        .free_entry_index()
+        .is_some_and(|i| i != 2 * per_cluster - 1)
+    {
+        let mut files = rec.files(&mut card);
+        let handle = files.create(&std::format!("F{n}.BIN"), 0).unwrap();
+        files.finish(handle).unwrap();
+        n += 1;
+    }
+    record(&mut card, &mut rec, 2 * 48_000, 48);
+    assert!(rec.start());
+    for i in 0..2 * 48_000 {
+        let (l, r) = frame(i);
+        rec.push(l, r);
+        if i % 48 == 0 {
+            let before = card.written;
+            rec.poll(&mut card).unwrap();
+            let wrote = card.written - before;
+            assert!(wrote <= 1, "a poll wrote {wrote} blocks");
+        }
+    }
 }

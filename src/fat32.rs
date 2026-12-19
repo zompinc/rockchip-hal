@@ -1144,6 +1144,11 @@ impl Volume {
                 self.sync(disk)?;
             }
             let next = self.get(disk, cluster)?;
+            if next == FREE {
+                // Freed already: the chain looped back on itself. No
+                // cluster in a chain is free.
+                break;
+            }
             self.set(disk, cluster, FREE)?;
             self.free = self.free.map(|n| n + 1);
             self.counted(cluster, true);

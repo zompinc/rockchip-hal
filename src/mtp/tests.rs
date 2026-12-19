@@ -706,6 +706,17 @@ fn a_file_the_host_abandons_is_ended() {
 }
 
 #[test]
+fn a_file_announced_before_a_reset_is_ended() {
+    let mut r = opened();
+    let mut card = Card::default();
+    let i = info("A.BIN", 1000, UNDEFINED);
+    send_card(&mut r, &mut card, op::SEND_OBJECT_INFO, 2, &[0, 0], &i, 100);
+    r.reset();
+    r.abandon(&mut card);
+    assert_eq!(card.finished, [1]);
+}
+
+#[test]
 fn a_store_that_takes_no_files_refuses_them() {
     struct ReadOnly;
     impl Store for ReadOnly {

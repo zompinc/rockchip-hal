@@ -506,3 +506,137 @@ fn a_copy_the_host_never_finished_is_ended_by_the_next() {
     assert_eq!(contents(&mut card.memory, "A.BIN"), content(3000));
     assert_eq!(contents(&mut card.memory, "B.BIN"), content(10));
 }
+
+#[test]
+fn a_delete_during_a_copy_brings_nothing_back() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 1024);
+    record(&mut card, &mut rec, 2 * 48_000, 48);
+    let mut files = rec.files(&mut card);
+    let call = files.next(0).unwrap().unwrap().handle;
+    // Announced, in the same directory block as the call, and not ended.
+    files.create("A.BIN", 0).unwrap();
+    files.delete(call).unwrap();
+    copy_in(
+        &mut card,
+        &mut rec,
+        "C.BIN",
+        &std::vec![0xAB; 200_000],
+        4096,
+    );
+    assert_eq!(names(&mut card.memory), ["A.BIN", "C.BIN"]);
+}
+
+#[test]
+fn a_delete_during_a_copy_leaves_the_next_call_whole() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 1024);
+    record(&mut card, &mut rec, 2 * 48_000, 48);
+    let mut files = rec.files(&mut card);
+    let call = files.next(0).unwrap().unwrap().handle;
+    files.create("A.BIN", 0).unwrap();
+    files.delete(call).unwrap();
+    record(&mut card, &mut rec, 2 * 48_000, 48);
+    assert_eq!(names(&mut card.memory), ["A.BIN", "CALL0002.WAV"]);
+    copy_in(
+        &mut card,
+        &mut rec,
+        "C.BIN",
+        &std::vec![0xAB; 400_000],
+        4096,
+    );
+    let wav = contents(&mut card.memory, "CALL0002.WAV");
+    assert!(frames(&wav).iter().enumerate().all(|(i, f)| *f == frame(i)));
+}
+
+#[test]
+fn a_copy_of_many_clusters_is_kept_whole() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 1024);
+    let bytes = content(8 << 20);
+    copy_in(&mut card, &mut rec, "BIG.BIN", &bytes, 4096);
+    copy_in(&mut card, &mut rec, "SMALL.BIN", &content(10), 4096);
+    record(&mut card, &mut rec, 2 * 48_000, 48);
+    assert_eq!(
+        names(&mut card.memory),
+        ["BIG.BIN", "SMALL.BIN", "CALL0001.WAV"]
+    );
+    assert_eq!(contents(&mut card.memory, "BIG.BIN"), bytes);
+}
+
+#[test]
+fn a_call_during_a_copy_of_many_clusters_is_recorded() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 1024);
+    let cluster = rec.volume.cluster_blocks() as usize * BLOCK_SIZE;
+    let bytes = content(3 << 20);
+    let mut files = rec.files(&mut card);
+    let handle = files.create("UPDATE.BIN", bytes.len() as u32).unwrap();
+    for chunk in bytes.chunks(4096) {
+        files.write(handle, chunk).unwrap();
+    }
+    record(&mut card, &mut rec, 2 * 48_000, 48);
+    let wav = contents(&mut card.memory, "CALL0001.WAV");
+    assert!(frames(&wav).iter().enumerate().all(|(i, f)| *f == frame(i)));
+    let kept = bytes.len() / cluster * cluster;
+    assert_eq!(contents(&mut card.memory, "UPDATE.BIN"), bytes[..kept]);
+}
+
+#[test]
+fn data_past_the_size_announced_is_refused() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 1024);
+    let mut files = rec.files(&mut card);
+    let handle = files.create("A.BIN", 10).unwrap();
+    files.write(handle, &content(10)).unwrap();
+    assert_eq!(files.write(handle, &[1]), Err(Failure::Refused));
+    assert_eq!(contents(&mut card.memory, "A.BIN"), content(10));
+}
+
+#[test]
+fn copies_leave_room_for_calls() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 1024);
+    let mut files = rec.files(&mut card);
+    let free = files.space().1;
+    let over = u32::try_from(free - free / 16).unwrap();
+    assert_eq!(files.create("A.BIN", over), Err(Failure::Full));
+}
+
+#[test]
+fn empty_files_do_not_fill_the_directory() {
+    let mut card = card();
+    let mut rec = recorder(&mut card, 1024);
+    for n in 0..600 {
+        let mut files = rec.files(&mut card);
+        let handle = files.create(&std::format!("F{n}.BIN"), 0).unwrap();
+        files.finish(handle).unwrap();
+    }
+    record(&mut card, &mut rec, 2 * 48_000, 48);
+    let names = names(&mut card.memory);
+    assert_eq!(names.len(), 601);
+    assert_eq!(names[600], "CALL0001.WAV");
+}
+
+#[test]
+fn names_folders_or_devices_have_are_refused() {
+    let mut card = card();
+    {
+        let fs = fatfs::FileSystem::new(
+            crate::fat32::tests::Partition::new(&mut card.memory),
+            fatfs::FsOptions::new(),
+        )
+        .unwrap();
+        fs.root_dir()
+            .create_dir("System Volume Information")
+            .unwrap();
+    }
+    let mut rec = recorder(&mut card, 1024);
+    let mut files = rec.files(&mut card);
+    for name in [
+        "SYSTEM~1", "con", "NUL.TXT", "aux.bin", "prn", "com1.txt", "LPT9",
+    ] {
+        assert_eq!(files.create(name, 1), Err(Failure::Refused), "{name}");
+    }
+    assert!(files.create("CONSOLE.TXT", 1).is_ok());
+}

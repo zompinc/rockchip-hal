@@ -42,6 +42,9 @@ const ENTRY_MASK: u32 = 0x0FFF_FFFF;
 const PER_BLOCK: u32 = (BLOCK_SIZE / 4) as u32;
 /// Directory entries in a block.
 const DIR_PER_BLOCK: usize = BLOCK_SIZE / 32;
+/// The most entries the root directory grows to, as FAT32 tools expect of
+/// a directory: past it, walking the root would take seconds.
+const MAX_ROOT_ENTRIES: u32 = 65_536;
 /// The date of every entry: 1980-01-01, as there is no clock.
 const DATE: u16 = (1 << 5) | 1;
 const ATTR_ARCHIVE: u8 = 0x20;
@@ -454,6 +457,8 @@ pub struct Volume {
     root: u32,
     /// Where the next free cluster is looked for.
     hint: u32,
+    /// Free clusters, once [`Volume::seek_free`] has counted them.
+    free: Option<u32>,
     cache: Option<Cached>,
     /// The next free directory entry: its block, its index there, and its
     /// place in the root.
@@ -510,6 +515,7 @@ impl Volume {
             max,
             root: u32_at(boot, 44),
             hint: 2,
+            free: None,
             cache: None,
             free_entry: None,
             last_number: 0,
@@ -531,13 +537,16 @@ impl Volume {
         u64::from(self.max - 1) * u64::from(self.per_cluster) * BLOCK_SIZE as u64
     }
 
-    /// The space after the last cluster in use, in bytes: what files can
-    /// grow into without looking back, so free space or a little less.
+    /// The free space in bytes, as [`Volume::seek_free`] counted it and
+    /// files changed it since. Before that, the space after the last
+    /// cluster in use: free space or a little less, or more once files
+    /// were deleted.
     #[must_use]
     pub fn free_bytes(&self) -> u64 {
-        u64::from((self.max + 1).saturating_sub(self.hint))
-            * u64::from(self.per_cluster)
-            * BLOCK_SIZE as u64
+        let clusters = self
+            .free
+            .unwrap_or_else(|| (self.max + 1).saturating_sub(self.hint));
+        u64::from(clusters) * u64::from(self.per_cluster) * BLOCK_SIZE as u64
     }
 
     /// The first block of cluster `cluster`.
@@ -563,19 +572,23 @@ impl Volume {
 
     /// Makes an empty file named `name` (8.3, space padded) in the root
     /// directory; its entry is written at its first [`Volume::commit`].
+    /// The directory grows by a cluster if it has no free entry left.
+    ///
+    /// Nothing else may change the entry's directory block until the file's
+    /// last commit, which writes the whole block.
     ///
     /// # Errors
     ///
-    /// [`Error::DirectoryFull`], or the device's error.
+    /// [`Error::DirectoryFull`] or [`Error::Full`] when the directory
+    /// cannot grow, or the device's error.
     pub fn create<D: Disk>(
         &mut self,
         disk: &mut D,
         name: [u8; 11],
     ) -> Result<File, Error<D::Error>> {
+        self.make_room(disk)?;
         let (block, entry, index) = self.free_entry.ok_or(Error::DirectoryFull)?;
-        let mut b = [[0; BLOCK_SIZE]];
-        disk.read(block, &mut b)?;
-        let mut dir = b[0];
+        let mut dir = self.read_meta(disk, block)?;
         let e = &mut dir[entry * 32..entry * 32 + 32];
         e.fill(0);
         e[..11].copy_from_slice(&name);
@@ -595,6 +608,77 @@ impl Volume {
             first: 0,
             last: 0,
         })
+    }
+
+    /// The next free root entry's place in the root, for tests.
+    #[cfg(test)]
+    pub(crate) fn free_entry_index(&self) -> Option<u32> {
+        self.free_entry.map(|(_, _, index)| index)
+    }
+
+    /// Makes sure the root directory has a free entry, adding a zeroed
+    /// cluster to it if not; that writes the pending writes and the
+    /// cluster now.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Full`], [`Error::DirectoryFull`] at 65,536 entries,
+    /// or the device's error.
+    pub fn make_room<D: Disk>(&mut self, disk: &mut D) -> Result<(), Error<D::Error>> {
+        if self.free_entry.is_some() {
+            return Ok(());
+        }
+        self.sync(disk)?;
+        let mut last = self.root;
+        let mut clusters = 1;
+        // At most every cluster once, should the chain loop.
+        for _ in 0..self.max {
+            let next = self.get(disk, last)?;
+            if !(2..=self.max).contains(&next) {
+                break;
+            }
+            last = next;
+            clusters += 1;
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "16")]
+        let per_block = DIR_PER_BLOCK as u32;
+        let index = clusters * self.per_cluster * per_block;
+        if index >= MAX_ROOT_ENTRIES {
+            return Err(Error::DirectoryFull);
+        }
+        let start = self.grow_root(disk, last)?;
+        self.free_entry = Some((start, 0, index));
+        Ok(())
+    }
+
+    /// Whether an entry in the root directory, of any kind, has `name`
+    /// (8.3, space padded).
+    ///
+    /// # Errors
+    ///
+    /// The device's error, or [`Error::Corrupt`].
+    pub fn name_taken<D: Disk>(
+        &self,
+        disk: &mut D,
+        name: &[u8; 11],
+    ) -> Result<bool, Error<D::Error>> {
+        #[expect(clippy::cast_possible_truncation, reason = "16")]
+        let per_block = DIR_PER_BLOCK as u32;
+        let mut index = 0;
+        while let Some(block) = self.root_block(disk, index)? {
+            let b = self.read_meta(disk, block)?;
+            for e in b.chunks(32) {
+                if e[0] == 0 {
+                    return Ok(false);
+                }
+                let long = e[11] & ATTR_LONG_NAME == ATTR_LONG_NAME;
+                if e[0] != DELETED && !long && e[..11] == *name {
+                    return Ok(true);
+                }
+            }
+            index += per_block;
+        }
+        Ok(false)
     }
 
     /// Adds a cluster to `file`, and returns its first block. Only the FAT
@@ -746,35 +830,64 @@ impl Volume {
         for cluster in self.hint..=self.max {
             if self.get(disk, cluster)? == FREE {
                 self.hint = cluster;
+                // Its caller takes it.
+                self.free = self.free.map(|n| n.saturating_sub(1));
                 return Ok(cluster);
             }
         }
         Err(Error::Full)
     }
 
-    /// Finds the first free cluster from the start, so that growing files
-    /// later reads little of the FAT. A FAT block a call of `progress`, for
-    /// a watchdog: a full 64 GB card's FAT is 15 MB.
+    /// Counts the free clusters, for [`Volume::free_bytes`], and finds the
+    /// first, so that growing files later reads little of the FAT. Reads
+    /// the whole FAT, `buf` at a time (a 64 GB card's FAT is 7.5 MB),
+    /// calling `progress` after each, for a watchdog.
     ///
     /// # Errors
     ///
     /// [`Error::Full`], or the device's error.
+    ///
+    /// # Panics
+    ///
+    /// If `buf` is empty.
     pub fn seek_free<D: Disk>(
         &mut self,
         disk: &mut D,
+        buf: &mut [Block],
         mut progress: impl FnMut(),
     ) -> Result<(), Error<D::Error>> {
-        for cluster in 2..=self.max {
-            if cluster % PER_BLOCK == 0 {
-                progress();
+        assert!(!buf.is_empty(), "a buffer to read the FAT into");
+        // The card's FAT as it stands.
+        self.flush_cache();
+        self.sync(disk)?;
+        let mut first = None;
+        let mut free = 0u32;
+        let blocks = self.max / PER_BLOCK + 1;
+        let mut block = 0;
+        while block < blocks {
+            progress();
+            let n = (blocks - block).min(u32::try_from(buf.len()).unwrap_or(u32::MAX));
+            let chunk = &mut buf[..n as usize];
+            disk.read(self.fat_start + u64::from(block), chunk)?;
+            for (b, data) in chunk.iter().enumerate() {
+                for (i, e) in data.chunks(4).enumerate() {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "a block of the buffer, and 128 a block"
+                    )]
+                    let cluster = (block + b as u32) * PER_BLOCK + i as u32;
+                    let value = u32::from_le_bytes([e[0], e[1], e[2], e[3]]) & ENTRY_MASK;
+                    if (2..=self.max).contains(&cluster) && value == FREE {
+                        free += 1;
+                        first = first.or(Some(cluster));
+                    }
+                }
             }
-            if self.get(disk, cluster)? == FREE {
-                self.hint = cluster;
-                return Ok(());
-            }
+            block += n;
         }
-        self.hint = self.max + 1;
-        Err(Error::Full)
+        self.free = Some(free);
+        self.hint = first.unwrap_or(self.max + 1);
+        first.map(|_| ()).ok_or(Error::Full)
     }
 
     /// A metadata block as it will be: a queued write of it, or the card's.
@@ -961,6 +1074,7 @@ impl Volume {
             }
             let next = self.get(disk, cluster)?;
             self.set(disk, cluster, FREE)?;
+            self.free = self.free.map(|n| n + 1);
             lowest = lowest.min(cluster);
             cluster = next;
         }

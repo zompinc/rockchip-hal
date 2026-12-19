@@ -17,6 +17,10 @@
 //! nothing on the card.
 //!
 //! The WAV format is 48 kHz, 16 bits, two channels.
+//!
+//! Between calls, MTP can also copy files onto the card ([`Files`]): they
+//! go a cluster at a time through the same buffer, idle then. A call that
+//! starts during a copy cuts it short.
 
 use core::fmt;
 
@@ -45,6 +49,9 @@ const MIN_BYTES: usize = HEADER + RATE as usize * FRAME;
 /// The name's prefix and extension.
 const PREFIX: &[u8; 4] = b"CALL";
 const EXT: &[u8; 3] = b"WAV";
+/// Room a copy leaves free for calls: an eighth of the card, at most
+/// 512 MiB, about 45 minutes.
+const RESERVE: u64 = 512 << 20;
 
 /// A [`Disk`] that also writes a step at a time, as [`crate::sd::Card`]
 /// does.
@@ -111,6 +118,17 @@ enum Job {
     Meta,
 }
 
+/// A file MTP is copying onto the card.
+#[derive(Clone, Copy)]
+struct Upload {
+    file: File,
+    /// The size the host announced: no more is taken.
+    size: u32,
+    /// Bytes on the card, and bytes waiting in the buffer's first cluster.
+    written: u32,
+    staged: usize,
+}
+
 /// Where a file's data has got to.
 #[derive(Clone, Copy)]
 struct Recording {
@@ -145,6 +163,8 @@ pub struct Recorder {
     /// The last block MTP read on its own, until a write: listing the
     /// files walks the root directory an entry at a time.
     kept: Option<(u64, Block)>,
+    /// The file MTP is copying onto the card, between calls.
+    upload: Option<Upload>,
 }
 
 impl fmt::Debug for Recorder {
@@ -204,6 +224,7 @@ impl Recorder {
             reading: None,
             cursor: Cursor::default(),
             kept: None,
+            upload: None,
         }
     }
 
@@ -246,6 +267,11 @@ impl Recorder {
     pub fn start(&mut self) -> bool {
         if self.recording.is_some() || self.job.is_some() {
             return false;
+        }
+        // A copy under way stops here, with what is on the card
+        // ([`Recorder::step`] commits it): the buffer is the call's now.
+        if let Some(u) = self.upload.as_mut() {
+            u.staged = 0;
         }
         self.head = 0;
         self.len = 0;
@@ -338,6 +364,10 @@ impl Recorder {
         let Some(mut r) = self.recording else {
             return Ok(Event::None);
         };
+        if let Some(mut u) = self.upload.take() {
+            // A copy cut short by the call: its size so far.
+            self.volume.commit::<D::Error>(&mut u.file, u.written)?;
+        }
         // Metadata first, as the volume queued it.
         if let Some(w) = self.volume.take_write() {
             self.meta = w.data;
@@ -407,6 +437,9 @@ impl Recorder {
         }
         if finishing {
             self.recording = None;
+            // The next call's entry, made now rather than during it. A
+            // directory that cannot grow says so at the next file.
+            self.volume.make_room(disk).ok();
             return Ok(Event::Saved {
                 name: r.name,
                 bytes: r.written,
@@ -420,9 +453,12 @@ impl Recorder {
 /// The card's files as MTP offers them: those in the root directory, each
 /// with its entry's place there, plus one, as its handle. The card is read
 /// only while no write of the recording is under way. While a call is
-/// recorded, files are listed but neither sent nor deleted: a card read
-/// can take milliseconds, and the loop that moves the call's audio would
-/// wait on it.
+/// recorded, files are listed and sent, but neither deleted nor copied in.
+///
+/// A file copied in is written as it comes, a cluster at a time and
+/// without waiting on the recording's queue, as no call is waiting: its
+/// name must be one FAT keeps as it is (8.3, with no long name), and not
+/// one a recording could get.
 pub struct Files<'a, D> {
     recorder: &'a mut Recorder,
     disk: &'a mut D,
@@ -459,8 +495,39 @@ fn object(entry: &Entry) -> Object {
 const fn failure<E>(e: &Error<E>) -> Failure {
     match e {
         fat32::Error::NotFound => Failure::Gone,
+        fat32::Error::Full | fat32::Error::DirectoryFull => Failure::Full,
         _ => Failure::Io,
     }
+}
+
+/// `name` as an 8.3 entry's name, upper case, space padded: `None` when
+/// FAT would need a long name for it, a recording could get it, or it is
+/// a device's on Windows (`CON`, `COM1` and the like), which a PC could
+/// not open.
+fn short_name(name: &str) -> Option<[u8; 11]> {
+    const ALLOWED: &[u8] = b"!#$%&'()-@^_`{}~";
+    let (base, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    let fits = (1..=8).contains(&base.len()) && ext.len() <= 3;
+    let ok = |b: &u8| b.is_ascii_alphanumeric() || ALLOWED.contains(b);
+    if !fits || !base.bytes().chain(ext.bytes()).all(|b| ok(&b)) {
+        return None;
+    }
+    let mut out = [b' '; 11];
+    for (o, b) in out.iter_mut().zip(base.bytes()) {
+        *o = b.to_ascii_uppercase();
+    }
+    for (o, b) in out[8..].iter_mut().zip(ext.bytes()) {
+        *o = b.to_ascii_uppercase();
+    }
+    let numbered = out[..4] == *PREFIX && out[4..8].iter().all(u8::is_ascii_digit);
+    let base = out[..8].trim_ascii_end();
+    let device = matches!(
+        base,
+        b"CON" | b"PRN" | b"AUX" | b"NUL" | b"CONIN$" | b"CONOUT$"
+    ) || (base.len() == 4
+        && (base.starts_with(b"COM") || base.starts_with(b"LPT"))
+        && base[3].is_ascii_digit());
+    (!(device || numbered && out[8..] == *EXT)).then_some(out)
 }
 
 /// The card as MTP reads it: a block read on its own is kept, and given
@@ -498,6 +565,67 @@ impl<D: Disk> Disk for Keeping<'_, D> {
 }
 
 impl<D: Disk> Files<'_, D> {
+    /// Whether an entry in the root, a folder's or the label's too, has
+    /// `name`.
+    fn exists(&mut self, name: &[u8; 11]) -> Result<bool, Failure> {
+        let r = &mut *self.recorder;
+        let mut disk = Keeping {
+            disk: &mut *self.disk,
+            kept: &mut r.kept,
+        };
+        r.volume
+            .name_taken(&mut disk, name)
+            .map_err(|e| failure(&e))
+    }
+
+    /// Writes the copy's staged bytes to a new cluster of its file. The
+    /// volume's queue is empty after, so a commit always has room: the
+    /// one that ends the copy, or the one a call makes as it starts.
+    fn flush_upload(&mut self, u: &mut Upload) -> Result<(), Error<D::Error>> {
+        if u.staged == 0 {
+            return Ok(());
+        }
+        let r = &mut *self.recorder;
+        r.kept = None;
+        let at = r.volume.allocate(self.disk, &mut u.file)?;
+        r.volume.sync(self.disk)?;
+        let flat = r.ring.as_flattened_mut();
+        flat[u.staged..u.staged.next_multiple_of(BLOCK_SIZE)].fill(0);
+        let blocks = u.staged.div_ceil(BLOCK_SIZE);
+        self.disk.write(at, &r.ring[..blocks])?;
+        #[expect(clippy::cast_possible_truncation, reason = "at most 32 KiB")]
+        {
+            u.written += u.staged as u32;
+        }
+        u.staged = 0;
+        Ok(())
+    }
+
+    /// The copy with `handle`, taken out while it is worked on.
+    fn upload(&mut self, handle: u32) -> Result<Upload, Failure> {
+        match self.recorder.upload {
+            Some(u) if u.file.index() + 1 == handle && !self.recorder.busy() => {
+                self.recorder.upload = None;
+                Ok(u)
+            }
+            _ => Err(Failure::Gone),
+        }
+    }
+
+    /// Ends the copy `u`: its last bytes, its size and its FAT on the card.
+    /// Should the last bytes not fit, what is on the card is kept, and the
+    /// error said after.
+    fn end_upload(&mut self, mut u: Upload) -> Result<(), Error<D::Error>> {
+        let flushed = self.flush_upload(&mut u);
+        u.staged = 0;
+        let r = &mut *self.recorder;
+        r.kept = None;
+        r.volume.sync(self.disk)?;
+        r.volume.commit::<D::Error>(&mut u.file, u.written)?;
+        r.volume.sync(self.disk)?;
+        flushed
+    }
+
     fn entry(&mut self, handle: u32) -> Result<Entry, Failure> {
         let index = handle.checked_sub(1).ok_or(Failure::Gone)?;
         let r = &mut *self.recorder;
@@ -567,12 +695,87 @@ impl<D: Disk> Store for Files<'_, D> {
         if self.recorder.busy() {
             return Err(Failure::Busy);
         }
+        if let Some(u) = self.recorder.upload.take() {
+            // Its commit writes its directory block whole: first, so it
+            // does not bring the deleted entry back.
+            self.end_upload(u).map_err(|e| failure(&e))?;
+        }
         self.recorder.reading = None;
         self.recorder.kept = None;
         self.recorder
             .volume
             .delete(self.disk, handle - 1)
             .map_err(|e| failure(&e))
+    }
+
+    fn create(&mut self, name: &str, size: u32) -> Result<u32, Failure> {
+        if self.recorder.busy() || self.recorder.job.is_some() {
+            return Err(Failure::Busy);
+        }
+        if let Some(u) = self.recorder.upload.take() {
+            // One the host never finished.
+            self.end_upload(u).map_err(|e| failure(&e))?;
+        }
+        let name = short_name(name).ok_or(Failure::Refused)?;
+        if self.exists(&name)? {
+            return Err(Failure::Refused);
+        }
+        let volume = &self.recorder.volume;
+        let reserve = RESERVE.min(volume.size_bytes() / 8);
+        if u64::from(size) + reserve > volume.free_bytes() {
+            return Err(Failure::Full);
+        }
+        let r = &mut *self.recorder;
+        r.kept = None;
+        r.reading = None;
+        let made = r.volume.create(self.disk, name).and_then(|mut file| {
+            r.volume.commit::<D::Error>(&mut file, 0)?;
+            r.volume.sync(self.disk)?;
+            // The next call's entry, made now rather than during it.
+            r.volume.make_room(self.disk)?;
+            Ok(file)
+        });
+        let file = made.map_err(|e| failure(&e))?;
+        r.upload = Some(Upload {
+            file,
+            size,
+            written: 0,
+            staged: 0,
+        });
+        Ok(file.index() + 1)
+    }
+
+    fn write(&mut self, handle: u32, mut bytes: &[u8]) -> Result<(), Failure> {
+        let mut u = self.upload(handle)?;
+        let taken = u64::from(u.written) + u.staged as u64;
+        if taken + bytes.len() as u64 > u64::from(u.size) {
+            // More than announced: the free space was checked for that.
+            self.end_upload(u).ok();
+            return Err(Failure::Refused);
+        }
+        let cluster = self.recorder.volume.cluster_blocks() as usize * BLOCK_SIZE;
+        while !bytes.is_empty() {
+            let k = (cluster - u.staged).min(bytes.len());
+            let flat = self.recorder.ring.as_flattened_mut();
+            flat[u.staged..u.staged + k].copy_from_slice(&bytes[..k]);
+            u.staged += k;
+            bytes = &bytes[k..];
+            if u.staged == cluster
+                && let Err(e) = self.flush_upload(&mut u)
+            {
+                // Keep what is on the card; the rest is lost.
+                u.staged = 0;
+                self.end_upload(u).ok();
+                return Err(failure(&e));
+            }
+        }
+        self.recorder.upload = Some(u);
+        Ok(())
+    }
+
+    fn finish(&mut self, handle: u32) -> Result<(), Failure> {
+        let u = self.upload(handle)?;
+        self.end_upload(u).map_err(|e| failure(&e))
     }
 }
 

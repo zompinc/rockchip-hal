@@ -301,7 +301,9 @@ fn space_a_pc_freed_is_found_at_mount() {
     }
     let mut volume = open(&mut disk);
     let mut blocks = 0;
-    volume.seek_free(&mut disk, || blocks += 1).unwrap();
+    volume
+        .seek_free(&mut disk, &mut [[0; BLOCK_SIZE]; 4], || blocks += 1)
+        .unwrap();
     let name = volume.numbered(b"CALL", b"WAV");
     let mut file = volume.create(&mut disk, name).unwrap();
     let at = volume.allocate(&mut disk, &mut file).unwrap();

@@ -137,7 +137,7 @@ fn an_update_is_installed_tried_and_removed() {
 }
 
 #[test]
-fn a_changed_payload_is_not_tried_and_stays() {
+fn a_changed_payload_is_not_tried_and_goes() {
     let (mut card, mut rec) = setup();
     let mut update = sign(NAME, update::version(0, 1, 81), &image(b"program"), &SEED);
     let last = update.len() - 1;
@@ -148,7 +148,7 @@ fn a_changed_payload_is_not_tried_and_stays() {
         Outcome::Refused(Refusal::Update(update::Error::Digest))
     );
     assert_eq!(log_state(&mut card).trial, None);
-    assert_eq!(names(&mut card, &mut rec), ["UPDATE.BIN"]);
+    assert_eq!(names(&mut card, &mut rec), [""; 0]);
 }
 
 #[test]
@@ -179,7 +179,8 @@ fn refusals_leave_the_log_alone() {
             Outcome::Refused(refusal)
         );
         assert_eq!(log_state(&mut card).trial, None, "{refusal:?}");
-        assert_eq!(names(&mut card, &mut rec), ["UPDATE.BIN"]);
+        // Refused for good: checked once, not after every copy.
+        assert_eq!(names(&mut card, &mut rec), [""; 0], "{refusal:?}");
     }
 }
 
@@ -222,6 +223,8 @@ fn nothing_is_written_during_a_trial_or_over_the_running_slot() {
         run(&mut card, &mut rec, &product()),
         Outcome::Refused(Refusal::NotNow)
     );
+    // For later, once the trial ends.
+    assert_eq!(names(&mut card, &mut rec), ["UPDATE.BIN"]);
     let (mut card, mut rec) = setup();
     copy(&mut card, &mut rec, "UPDATE.BIN", &update);
     let running_spare = Product {
@@ -251,4 +254,26 @@ fn other_files_are_left_alone() {
     let handle = files.next(0).unwrap().unwrap().handle;
     assert_eq!(files.read(handle, 0, &mut back), Ok(5000));
     assert_eq!(back, [1; 5000]);
+}
+
+#[test]
+fn a_refused_payload_leaves_no_slot_to_fall_back_to() {
+    // A real header, then a slot of the sender's own, valid in itself: it
+    // fails the signed digest, and must not stay bootable in the spare.
+    // Whole blocks, so that the last is written before the check.
+    let mut release = image(&[1; 4000]);
+    release.resize(release.len().next_multiple_of(512), 0);
+    let signed = sign(NAME, update::version(0, 1, 81), &release, &SEED);
+    let mut own = image(&[2; 4000]);
+    own.resize(release.len(), 0);
+    let mut update = signed[..HEADER_SIZE].to_vec();
+    update.extend_from_slice(&own);
+    let (mut card, mut rec) = setup();
+    copy(&mut card, &mut rec, "UPDATE.BIN", &update);
+    assert_eq!(
+        run(&mut card, &mut rec, &product()),
+        Outcome::Refused(Refusal::Update(update::Error::Digest))
+    );
+    assert_eq!(log_state(&mut card).trial, None);
+    assert!(slot::verify(&mut Blocks::new(&mut card), &LAYOUT, Slot::B).is_err());
 }

@@ -12,7 +12,8 @@ env:
 
 jobs:
   release:
-    if: github.ref == 'refs/heads/master'
+    # Under act (local runs) from any branch.
+    if: github.ref == 'refs/heads/master' || github.actor == 'nektos/act'
     # Public repo: GitHub-hosted only.
     runs-on: ubuntu-latest
     permissions:

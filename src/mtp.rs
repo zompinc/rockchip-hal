@@ -451,14 +451,15 @@ impl Responder {
         self.total = 0;
         self.sent = 0;
         self.incoming = None;
-        self.new_object = None;
     }
 
-    /// Ends the object being written, if the host stopped sending it (a
-    /// cancel or a reset), with what came: the store keeps it.
+    /// Ends the object being written, or announced and not yet sent, if
+    /// the host stopped (a cancel or a reset), with what came: the store
+    /// keeps it.
     pub fn abandon<S: Store>(&mut self, store: &mut S) {
         self.incoming = None;
-        if let Some(handle) = self.writing.take() {
+        let announced = self.new_object.take().map(|(handle, _)| handle);
+        if let Some(handle) = self.writing.take().or(announced) {
             store.finish(handle).ok();
         }
     }

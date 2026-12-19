@@ -49,6 +49,9 @@ const MIN_BYTES: usize = HEADER + RATE as usize * FRAME;
 /// The name's prefix and extension.
 const PREFIX: &[u8; 4] = b"CALL";
 const EXT: &[u8; 3] = b"WAV";
+/// Room a copy leaves free for calls: an eighth of the card, at most
+/// 512 MiB, about 45 minutes.
+const RESERVE: u64 = 512 << 20;
 
 /// A [`Disk`] that also writes a step at a time, as [`crate::sd::Card`]
 /// does.
@@ -119,6 +122,8 @@ enum Job {
 #[derive(Clone, Copy)]
 struct Upload {
     file: File,
+    /// The size the host announced: no more is taken.
+    size: u32,
     /// Bytes on the card, and bytes waiting in the buffer's first cluster.
     written: u32,
     staged: usize,
@@ -493,7 +498,9 @@ const fn failure<E>(e: &Error<E>) -> Failure {
 }
 
 /// `name` as an 8.3 entry's name, upper case, space padded: `None` when
-/// FAT would need a long name for it, or a recording could get it.
+/// FAT would need a long name for it, a recording could get it, or it is
+/// a device's on Windows (`CON`, `COM1` and the like), which a PC could
+/// not open.
 fn short_name(name: &str) -> Option<[u8; 11]> {
     const ALLOWED: &[u8] = b"!#$%&'()-@^_`{}~";
     let (base, ext) = name.rsplit_once('.').unwrap_or((name, ""));
@@ -510,7 +517,12 @@ fn short_name(name: &str) -> Option<[u8; 11]> {
         *o = b.to_ascii_uppercase();
     }
     let numbered = out[..4] == *PREFIX && out[4..8].iter().all(u8::is_ascii_digit);
-    (!(numbered && out[8..] == *EXT)).then_some(out)
+    let base = out[..8].trim_ascii_end();
+    let device = matches!(base, b"CON" | b"PRN" | b"AUX" | b"NUL")
+        || (base.len() == 4
+            && (base.starts_with(b"COM") || base.starts_with(b"LPT"))
+            && (b'1'..=b'9').contains(&base[3]));
+    (!(device || numbered && out[8..] == *EXT)).then_some(out)
 }
 
 /// The card as MTP reads it: a block read on its own is kept, and given
@@ -548,41 +560,30 @@ impl<D: Disk> Disk for Keeping<'_, D> {
 }
 
 impl<D: Disk> Files<'_, D> {
-    /// Whether a file in the root is named `name`.
+    /// Whether an entry in the root, a folder's or the label's too, has
+    /// `name`.
     fn exists(&mut self, name: &[u8; 11]) -> Result<bool, Failure> {
         let r = &mut *self.recorder;
         let mut disk = Keeping {
             disk: &mut *self.disk,
             kept: &mut r.kept,
         };
-        let mut after = 0;
-        while let Some(entry) = r
-            .volume
-            .file_from(&mut disk, after)
-            .map_err(|e| failure(&e))?
-        {
-            if entry.name == *name {
-                return Ok(true);
-            }
-            after = entry.index + 1;
-        }
-        Ok(false)
+        r.volume
+            .name_taken(&mut disk, name)
+            .map_err(|e| failure(&e))
     }
 
-    /// Writes the copy's staged bytes to a new cluster of its file.
+    /// Writes the copy's staged bytes to a new cluster of its file. The
+    /// volume's queue is empty after, so a commit always has room: the
+    /// one that ends the copy, or the one a call makes as it starts.
     fn flush_upload(&mut self, u: &mut Upload) -> Result<(), Error<D::Error>> {
         if u.staged == 0 {
             return Ok(());
         }
         let r = &mut *self.recorder;
         r.kept = None;
-        let at = match r.volume.allocate(self.disk, &mut u.file) {
-            Err(fat32::Error::QueueFull) => {
-                r.volume.sync(self.disk)?;
-                r.volume.allocate(self.disk, &mut u.file)?
-            }
-            other => other?,
-        };
+        let at = r.volume.allocate(self.disk, &mut u.file)?;
+        r.volume.sync(self.disk)?;
         let flat = r.ring.as_flattened_mut();
         flat[u.staged..u.staged.next_multiple_of(BLOCK_SIZE)].fill(0);
         let blocks = u.staged.div_ceil(BLOCK_SIZE);
@@ -611,6 +612,7 @@ impl<D: Disk> Files<'_, D> {
         self.flush_upload(&mut u)?;
         let r = &mut *self.recorder;
         r.kept = None;
+        r.volume.sync(self.disk)?;
         r.volume.commit::<D::Error>(&mut u.file, u.written)?;
         r.volume.sync(self.disk)
     }
@@ -684,6 +686,11 @@ impl<D: Disk> Store for Files<'_, D> {
         if self.recorder.busy() {
             return Err(Failure::Busy);
         }
+        if let Some(u) = self.recorder.upload.take() {
+            // Its commit writes its directory block whole: first, so it
+            // does not bring the deleted entry back.
+            self.end_upload(u).map_err(|e| failure(&e))?;
+        }
         self.recorder.reading = None;
         self.recorder.kept = None;
         self.recorder
@@ -704,7 +711,9 @@ impl<D: Disk> Store for Files<'_, D> {
         if self.exists(&name)? {
             return Err(Failure::Refused);
         }
-        if u64::from(size) > self.recorder.volume.free_bytes() {
+        let volume = &self.recorder.volume;
+        let reserve = RESERVE.min(volume.size_bytes() / 8);
+        if u64::from(size) + reserve > volume.free_bytes() {
             return Err(Failure::Full);
         }
         let r = &mut *self.recorder;
@@ -713,11 +722,14 @@ impl<D: Disk> Store for Files<'_, D> {
         let made = r.volume.create(self.disk, name).and_then(|mut file| {
             r.volume.commit::<D::Error>(&mut file, 0)?;
             r.volume.sync(self.disk)?;
+            // The next call's entry, made now rather than during it.
+            r.volume.make_room(self.disk)?;
             Ok(file)
         });
         let file = made.map_err(|e| failure(&e))?;
         r.upload = Some(Upload {
             file,
+            size,
             written: 0,
             staged: 0,
         });
@@ -726,6 +738,12 @@ impl<D: Disk> Store for Files<'_, D> {
 
     fn write(&mut self, handle: u32, mut bytes: &[u8]) -> Result<(), Failure> {
         let mut u = self.upload(handle)?;
+        let taken = u64::from(u.written) + u.staged as u64;
+        if taken + bytes.len() as u64 > u64::from(u.size) {
+            // More than announced: the free space was checked for that.
+            self.end_upload(u).ok();
+            return Err(Failure::Refused);
+        }
         let cluster = self.recorder.volume.cluster_blocks() as usize * BLOCK_SIZE;
         while !bytes.is_empty() {
             let k = (cluster - u.staged).min(bytes.len());

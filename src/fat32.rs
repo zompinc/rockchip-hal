@@ -563,19 +563,23 @@ impl Volume {
 
     /// Makes an empty file named `name` (8.3, space padded) in the root
     /// directory; its entry is written at its first [`Volume::commit`].
+    /// The directory grows by a cluster if it has no free entry left.
+    ///
+    /// Nothing else may change the entry's directory block until the file's
+    /// last commit, which writes the whole block.
     ///
     /// # Errors
     ///
-    /// [`Error::DirectoryFull`], or the device's error.
+    /// [`Error::DirectoryFull`] or [`Error::Full`] when the directory
+    /// cannot grow, or the device's error.
     pub fn create<D: Disk>(
         &mut self,
         disk: &mut D,
         name: [u8; 11],
     ) -> Result<File, Error<D::Error>> {
+        self.make_room(disk)?;
         let (block, entry, index) = self.free_entry.ok_or(Error::DirectoryFull)?;
-        let mut b = [[0; BLOCK_SIZE]];
-        disk.read(block, &mut b)?;
-        let mut dir = b[0];
+        let mut dir = self.read_meta(disk, block)?;
         let e = &mut dir[entry * 32..entry * 32 + 32];
         e.fill(0);
         e[..11].copy_from_slice(&name);
@@ -595,6 +599,66 @@ impl Volume {
             first: 0,
             last: 0,
         })
+    }
+
+    /// Makes sure the root directory has a free entry, adding a zeroed
+    /// cluster to it if not; that writes the pending writes and the
+    /// cluster now.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Full`], or the device's error.
+    pub fn make_room<D: Disk>(&mut self, disk: &mut D) -> Result<(), Error<D::Error>> {
+        if self.free_entry.is_some() {
+            return Ok(());
+        }
+        self.sync(disk)?;
+        let mut last = self.root;
+        let mut clusters = 1;
+        // At most every cluster once, should the chain loop.
+        for _ in 0..self.max {
+            let next = self.get(disk, last)?;
+            if !(2..=self.max).contains(&next) {
+                break;
+            }
+            last = next;
+            clusters += 1;
+        }
+        let start = self.grow_root(disk, last)?;
+        #[expect(clippy::cast_possible_truncation, reason = "16")]
+        let per_block = DIR_PER_BLOCK as u32;
+        self.free_entry = Some((start, 0, clusters * self.per_cluster * per_block));
+        Ok(())
+    }
+
+    /// Whether an entry in the root directory, of any kind, has `name`
+    /// (8.3, space padded).
+    ///
+    /// # Errors
+    ///
+    /// The device's error, or [`Error::Corrupt`].
+    pub fn name_taken<D: Disk>(
+        &self,
+        disk: &mut D,
+        name: &[u8; 11],
+    ) -> Result<bool, Error<D::Error>> {
+        #[expect(clippy::cast_possible_truncation, reason = "16")]
+        let per_block = DIR_PER_BLOCK as u32;
+        let mut index = 0;
+        while let Some(block) = self.root_block(disk, index)? {
+            let b = self.read_meta(disk, block)?;
+            for e in b.chunks(32) {
+                if e[0] == 0 {
+                    return Ok(false);
+                }
+                let long = e[11] & ATTR_LONG_NAME == ATTR_LONG_NAME;
+                if e[0] != DELETED && !long && e[..11] == *name {
+                    return Ok(true);
+                }
+            }
+            index += per_block;
+        }
+        Ok(false)
     }
 
     /// Adds a cluster to `file`, and returns its first block. Only the FAT

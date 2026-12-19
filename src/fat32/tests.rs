@@ -460,3 +460,51 @@ fn a_new_file_knows_its_place_in_the_listing() {
         .collect();
     assert_eq!(listed, made);
 }
+
+/// The free clusters as the card's FAT has them, and the first.
+fn free_on_card(disk: &mut Memory, volume: &Volume) -> (u32, Option<u32>) {
+    let mut fat = std::vec![[0; BLOCK_SIZE]; (volume.max / PER_BLOCK + 1) as usize];
+    Disk::read(disk, volume.fat_start, &mut fat).unwrap();
+    let free: Vec<u32> = (2..=volume.max)
+        .filter(|&c| {
+            let e = &fat.as_flattened()[c as usize * 4..][..4];
+            u32::from_le_bytes([e[0], e[1], e[2], e[3]]) & ENTRY_MASK == FREE
+        })
+        .collect();
+    (free.len() as u32, free.first().copied())
+}
+
+#[test]
+fn a_count_with_files_changing_between_steps_is_right() {
+    let mut disk = formatted();
+    let mut volume = open(&mut disk);
+    for _ in 0..3 {
+        record(&mut disk, &mut volume, 100, 100);
+    }
+    let mut volume = open(&mut disk);
+    let files = listed(&mut disk, &volume);
+    let buf = &mut [[0; BLOCK_SIZE]; 1];
+    assert!(!volume.count_free(&mut disk, buf).unwrap());
+    assert!(volume.counting());
+    // Taken where the count has yet to go; freed where it has been and
+    // where it has yet to go; then part of that taken where it has been.
+    record(&mut disk, &mut volume, 20, 20);
+    volume.delete(&mut disk, files[0].index).unwrap();
+    volume.delete(&mut disk, files[2].index).unwrap();
+    record(&mut disk, &mut volume, 30, 30);
+    let mut steps = 1;
+    while !volume.count_free(&mut disk, buf).unwrap() {
+        steps += 1;
+    }
+    assert!(!volume.counting());
+    assert!(steps > 2);
+    let (free, first) = free_on_card(&mut disk, &volume);
+    assert_eq!(
+        volume.free_bytes(),
+        u64::from(free) * u64::from(volume.cluster_blocks()) * BLOCK_SIZE as u64
+    );
+    let name = volume.numbered(b"CALL", b"WAV");
+    let mut file = volume.create(&mut disk, name).unwrap();
+    let at = volume.allocate(&mut disk, &mut file).unwrap();
+    assert_eq!(at, volume.cluster_start(first.unwrap()));
+}

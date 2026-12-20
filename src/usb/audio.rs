@@ -555,6 +555,36 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_requests_reach_only_the_audio_endpoints() {
+        let mut headset = configured();
+        for endpoint in [mtp::BULK_OUT, mtp::BULK_IN, mtp::EVENTS_IN] {
+            assert_eq!(
+                headset.setup(&setup(0x82, 0, 0, u16::from(endpoint), 2)),
+                Reply::Stall,
+                "GET_STATUS of {endpoint:#x}"
+            );
+            assert_eq!(
+                headset.setup(&setup(0x02, 3, 0, u16::from(endpoint), 0)),
+                Reply::Stall,
+                "SET_FEATURE(HALT) of {endpoint:#x}"
+            );
+        }
+        assert_eq!(
+            headset.setup(&setup(0x82, 0, 0, u16::from(SPEAKER_OUT), 2)),
+            Reply::In(&[0, 0]),
+            "the downlink's status"
+        );
+    }
+
+    #[test]
+    fn a_configuration_before_any_reset_lists_mtp() {
+        let mut headset = Headset::new("TEST");
+        let _ = headset.setup(&setup(0x00, 5, 7, 0, 0));
+        let _ = headset.setup(&setup(0x00, 9, 1, 0, 0));
+        assert_eq!(headset.endpoints().len(), 3, "MTP's");
+    }
+
+    #[test]
     fn feedback_is_48_samples_a_packet() {
         assert_eq!(
             feedback(Speed::High, NOMINAL_FEEDBACK),

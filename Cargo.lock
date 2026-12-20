@@ -317,8 +317,8 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "dwc3-device"
-version = "0.1.0"
-source = "git+https://github.com/zompinc/usb-drivers?rev=6d74224d4417b38acb2f5051bc90132465684786#6d74224d4417b38acb2f5051bc90132465684786"
+version = "0.2.0"
+source = "git+https://github.com/zompinc/usb-drivers?rev=f593f5dddc72cc55eccde47c61eeb5925a1092ba#f593f5dddc72cc55eccde47c61eeb5925a1092ba"
 dependencies = [
  "usb-function",
 ]
@@ -763,6 +763,8 @@ dependencies = [
  "pbkdf2",
  "sd-card",
  "sha1",
+ "usb-audio",
+ "usb-mtp",
  "xhci-host",
 ]
 
@@ -964,9 +966,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
-name = "usb-function"
+name = "usb-audio"
 version = "0.1.0"
-source = "git+https://github.com/zompinc/usb-drivers?rev=6d74224d4417b38acb2f5051bc90132465684786#6d74224d4417b38acb2f5051bc90132465684786"
+source = "git+https://github.com/zompinc/usb-drivers?rev=f593f5dddc72cc55eccde47c61eeb5925a1092ba#f593f5dddc72cc55eccde47c61eeb5925a1092ba"
+dependencies = [
+ "usb-function",
+]
+
+[[package]]
+name = "usb-function"
+version = "0.1.1"
+source = "git+https://github.com/zompinc/usb-drivers?rev=f593f5dddc72cc55eccde47c61eeb5925a1092ba#f593f5dddc72cc55eccde47c61eeb5925a1092ba"
+
+[[package]]
+name = "usb-mtp"
+version = "0.1.0"
+source = "git+https://github.com/zompinc/usb-drivers?rev=f593f5dddc72cc55eccde47c61eeb5925a1092ba#f593f5dddc72cc55eccde47c61eeb5925a1092ba"
+dependencies = [
+ "usb-function",
+]
 
 [[package]]
 name = "vcpkg"
@@ -1086,7 +1104,7 @@ dependencies = [
 [[package]]
 name = "xhci-host"
 version = "0.1.0"
-source = "git+https://github.com/zompinc/usb-drivers?rev=6d74224d4417b38acb2f5051bc90132465684786#6d74224d4417b38acb2f5051bc90132465684786"
+source = "git+https://github.com/zompinc/usb-drivers?rev=f593f5dddc72cc55eccde47c61eeb5925a1092ba#f593f5dddc72cc55eccde47c61eeb5925a1092ba"
 
 [[package]]
 name = "zmij"

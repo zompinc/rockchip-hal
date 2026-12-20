@@ -33,11 +33,16 @@ ab-boot-loader = { git = "https://github.com/zompinc/ab-boot", rev = "3967391d34
 # The `usb-device` feature: the DWC3 device-mode driver from Zomp's
 # usb-drivers (MIT, taken from ferrix; not on crates.io, so a pinned
 # commit), which `usb` gives the RK3566's registers, memory and timer.
-dwc3-device = { git = "https://github.com/zompinc/usb-drivers", rev = "6d74224d4417b38acb2f5051bc90132465684786", optional = true }
+dwc3-device = { git = "https://github.com/zompinc/usb-drivers", rev = "f593f5dddc72cc55eccde47c61eeb5925a1092ba", optional = true }
+# MTP's responder and its USB interface (`mtp`, `usb::mtp`), and the UAC2
+# headset function `usb::audio` composes: usb-drivers' class crates, at the
+# same commit.
+usb-mtp = { git = "https://github.com/zompinc/usb-drivers", rev = "f593f5dddc72cc55eccde47c61eeb5925a1092ba" }
+usb-audio = { git = "https://github.com/zompinc/usb-drivers", rev = "f593f5dddc72cc55eccde47c61eeb5925a1092ba", optional = true }
 # The `usb-host` feature: the xHCI host logic from usb-drivers (the same
 # commit), which `usb::host` gives the host port's registers, memory and
 # timer.
-xhci-host = { git = "https://github.com/zompinc/usb-drivers", rev = "6d74224d4417b38acb2f5051bc90132465684786", optional = true }
+xhci-host = { git = "https://github.com/zompinc/usb-drivers", rev = "f593f5dddc72cc55eccde47c61eeb5925a1092ba", optional = true }
 
 # SD cards and FAT32, shared with the other boards' HALs. sd-card's
 # ab-boot feature must see the same ab-boot rev as this crate.
@@ -58,7 +63,7 @@ wpa = ["dep:sha1", "dep:hmac", "dep:pbkdf2", "dep:aes"]
 # Program slots on the SD card through ab-boot (`slots`).
 slots = ["dep:ab-boot", "dep:ab-boot-loader", "sd-card/ab-boot"]
 # The OTG port in device mode (`usb`), through usb-drivers' DWC3 driver.
-usb-device = ["dep:dwc3-device"]
+usb-device = ["dep:dwc3-device", "dep:usb-audio"]
 # The host port (`usb::host`), through usb-drivers' xHCI driver.
 usb-host = ["dep:xhci-host"]
 

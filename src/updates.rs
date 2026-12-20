@@ -55,7 +55,9 @@ pub struct Product {
 /// What became of the card's update.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// There is none.
+    /// There is none, or only an empty placeholder: Android's file
+    /// managers create one, then delete it and send the update in its
+    /// place.
     None,
     /// It was refused, and deleted unless [`Refusal::NotNow`].
     Refused(Refusal),
@@ -121,6 +123,9 @@ pub fn install<C: Disk + BlockDevice<Error = <C as Disk>::Error>>(
     let Some(found) = files.find(FILE, &mut tick).map_err(Problem::File)? else {
         return Ok(Outcome::None);
     };
+    if found.size == 0 {
+        return Ok(Outcome::None);
+    }
     let mut written = None;
     let result = attempt(
         &cell,

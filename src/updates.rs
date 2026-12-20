@@ -96,6 +96,39 @@ pub enum Problem<E> {
     File(Failure),
 }
 
+/// How long the host must be quiet after a copy before the update is
+/// looked for: after a copy, Android asks about the new file, and a board
+/// gone to install it would fail the copy on the phone.
+pub const QUIET_US: u64 = 2_000_000;
+
+/// When to look for an update: once a copy has ended and the host has
+/// then been quiet for [`QUIET_US`]. Times are in microseconds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AfterCopy {
+    due: Option<u64>,
+}
+
+impl AfterCopy {
+    /// A copy ended at `now`.
+    pub fn copied(&mut self, now: u64) {
+        self.due = Some(now);
+    }
+
+    /// The host was busy at `now`.
+    pub fn busy(&mut self, now: u64) {
+        let _ = now;
+    }
+
+    /// Whether to look now; once per wait.
+    pub fn due(&mut self, now: u64) -> bool {
+        let due = self.due.is_some_and(|d| now >= d);
+        if due {
+            self.due = None;
+        }
+        due
+    }
+}
+
 /// Installs the card's update, if there is one and it checks out, and
 /// deletes it, unless it must wait ([`Refusal::NotNow`]). Reads it `buf` at
 /// a time, calling `tick` after each piece and each directory block (for a

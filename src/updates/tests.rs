@@ -325,3 +325,19 @@ fn an_empty_placeholder_is_kept_for_the_copy_that_replaces_it() {
         }
     );
 }
+
+#[test]
+fn an_update_waits_for_the_host_to_be_quiet_after_a_copy() {
+    let mut after = AfterCopy::default();
+    assert!(!after.due(0));
+    after.copied(1_000);
+    assert!(!after.due(1_000));
+    // Android asks about the new file.
+    after.busy(1_500);
+    assert!(!after.due(1_000 + QUIET_US));
+    assert!(after.due(1_500 + QUIET_US));
+    assert!(!after.due(1_500 + 2 * QUIET_US));
+    // Busy with no copy: nothing to wait for.
+    after.busy(10 * QUIET_US);
+    assert!(!after.due(20 * QUIET_US));
+}

@@ -171,8 +171,8 @@ static MS_OS_SET: [u8; hand_back::SET_WITH_MTP_BYTES] =
 static BOS: [u8; 40] = hand_back::bos(hand_back::SET_WITH_MTP_BYTES);
 
 /// Every endpoint at a speed: MTP's, then the headset's downlink, its
-/// feedback and the uplink. [`Standard`] checks endpoint requests against
-/// these, and the first three, five or all are what the device enables.
+/// feedback and the uplink. The first three, five or all are what the
+/// device enables.
 const fn all(high_speed: bool) -> [EndpointInfo; 6] {
     let [bulk_out, bulk_in, events] = mtp::endpoints(high_speed);
     let [speaker, feedback, microphone] = usb_audio::endpoints(high_speed);
@@ -188,6 +188,11 @@ const fn microphone_only(high_speed: bool) -> [EndpointInfo; 4] {
 
 static HIGH_SPEED_ENDPOINTS: [EndpointInfo; 6] = all(true);
 static FULL_SPEED_ENDPOINTS: [EndpointInfo; 6] = all(false);
+/// The headset's endpoints, which [`Standard`] answers endpoint requests
+/// for (status, halt). MTP's are left out, as they always were: a host
+/// cannot stall them under `Link`.
+static HIGH_SPEED_AUDIO: [EndpointInfo; 3] = usb_audio::endpoints(true);
+static FULL_SPEED_AUDIO: [EndpointInfo; 3] = usb_audio::endpoints(false);
 static HIGH_SPEED_MICROPHONE_ONLY: [EndpointInfo; 4] = microphone_only(true);
 static FULL_SPEED_MICROPHONE_ONLY: [EndpointInfo; 4] = microphone_only(false);
 
@@ -197,8 +202,8 @@ fn descriptors<'a>(strings: &'a [&'a str]) -> Descriptors<'a> {
         qualifier: &QUALIFIER,
         full_speed: &FULL_SPEED_CONFIGURATION,
         high_speed: &HIGH_SPEED_CONFIGURATION,
-        full_speed_endpoints: &FULL_SPEED_ENDPOINTS,
-        high_speed_endpoints: &HIGH_SPEED_ENDPOINTS,
+        full_speed_endpoints: &FULL_SPEED_AUDIO,
+        high_speed_endpoints: &HIGH_SPEED_AUDIO,
         strings,
     }
 }
@@ -211,8 +216,8 @@ pub struct Headset {
     audio: usb_audio::Headset,
     serial: &'static str,
     speed: Speed,
-    /// Whether the bus has been reset or come up since the device was
-    /// made: until then it lists no endpoints.
+    /// Whether the bus has been reset or come up, or the device
+    /// configured, since it was made: until then it lists no endpoints.
     started: bool,
     /// An MTP Cancel waits for its data stage.
     cancel_expected: bool,
@@ -347,6 +352,7 @@ impl Function for Headset {
                     // A configuration, or none, starts with both streams
                     // closed and no MTP session.
                     self.audio.close();
+                    self.started = true;
                     self.mtp = Request::Reset;
                 }
                 reply

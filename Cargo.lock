@@ -78,12 +78,6 @@ checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
 
 [[package]]
 name = "bitflags"
-version = "1.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a"
-
-[[package]]
-name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
@@ -281,7 +275,6 @@ dependencies = [
  "fiat-crypto",
  "rustc_version",
  "subtle",
- "zeroize",
 ]
 
 [[package]]
@@ -349,7 +342,6 @@ dependencies = [
  "ed25519",
  "sha2",
  "subtle",
- "zeroize",
 ]
 
 [[package]]
@@ -409,20 +401,7 @@ name = "fat32-volume"
 version = "0.1.0"
 source = "git+https://github.com/zompinc/sd-storage?rev=60f094fa75f8f7d1083f556d318d20c5d081256e#60f094fa75f8f7d1083f556d318d20c5d081256e"
 dependencies = [
- "fatfs",
  "sd-card",
-]
-
-[[package]]
-name = "fatfs"
-version = "0.3.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05669f8e7e2d7badc545c513710f0eba09c2fbef683eb859fd79c46c355048e0"
-dependencies = [
- "bitflags 1.3.2",
- "byteorder",
- "chrono",
- "log",
 ]
 
 [[package]]
@@ -504,7 +483,7 @@ version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ddddbf932745a6be37109b6112d3ee09696106f848449069d3a57bba937ab82e"
 dependencies = [
- "bitflags 2.13.2",
+ "bitflags",
  "libc",
  "libgit2-sys",
  "log",
@@ -673,7 +652,7 @@ version = "3.11.206-beta.g71caefc180"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1016d976db8460e5cc722a685c62884715d6243430104ccc93072a127af450a8"
 dependencies = [
- "bitflags 2.13.2",
+ "bitflags",
  "chrono",
  "dunce",
  "fancy-regex",
@@ -780,7 +759,6 @@ dependencies = [
  "embedded-io",
  "embedded-io-async",
  "fat32-volume",
- "fatfs",
  "hmac",
  "pbkdf2",
  "sd-card",
@@ -1109,12 +1087,6 @@ dependencies = [
 name = "xhci-host"
 version = "0.1.0"
 source = "git+https://github.com/zompinc/usb-drivers?rev=6d74224d4417b38acb2f5051bc90132465684786#6d74224d4417b38acb2f5051bc90132465684786"
-
-[[package]]
-name = "zeroize"
-version = "1.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zmij"

@@ -58,7 +58,6 @@ mod mmio;
 pub mod mmu;
 pub mod mtp;
 pub mod net;
-pub mod recorder;
 pub mod rk817;
 pub mod rng;
 #[cfg(feature = "rt")]
@@ -72,8 +71,6 @@ pub mod timer;
 pub mod typec;
 pub mod uac;
 pub mod uart;
-#[cfg(feature = "slots")]
-pub mod updates;
 #[cfg(feature = "usb-device")]
 pub mod usb;
 #[cfg(feature = "usb-host")]

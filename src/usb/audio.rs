@@ -814,6 +814,9 @@ pub fn feedback(speed: Speed, samples_per_packet: u32) -> ([u8; 4], usize) {
 pub const NOMINAL_FEEDBACK: u32 = SAMPLES_PER_MILLISECOND << 16;
 
 #[cfg(test)]
+mod golden;
+
+#[cfg(test)]
 mod tests {
     extern crate std;
 

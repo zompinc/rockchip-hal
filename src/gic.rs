@@ -10,7 +10,6 @@
 //! them in. Register layout from Arm's `GICv3` architecture specification;
 //! addresses from Linux's `rk356x-base.dtsi`.
 
-use core::arch::asm;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::mmio;
@@ -180,7 +179,7 @@ fn cpu_interface_on() {
     // this core, which no other code here relies on; interrupts stay masked
     // in DAIF throughout.
     unsafe {
-        asm!(
+        board_asm!(
             // ICC_SRE_EL3: system register interface (SRE), FIQ and IRQ
             // bypass off (DFB, DIB), lower levels may use it (Enable).
             "mov {t}, #0xF",
@@ -248,14 +247,14 @@ pub fn disable(intid: u32) {
 pub fn unmask() {
     // SAFETY: only unmasks FIQs; the vector table `rt` installs handles
     // them.
-    unsafe { asm!("msr daifclr, #1", options(nomem, nostack)) };
+    unsafe { board_asm!("msr daifclr, #1", options(nomem, nostack)) };
 }
 
 /// Keeps interrupts from this core: sets the FIQ mask in DAIF.
 #[allow(unsafe_code)]
 pub fn mask() {
     // SAFETY: only masks FIQs.
-    unsafe { asm!("msr daifset, #1", options(nomem, nostack)) };
+    unsafe { board_asm!("msr daifset, #1", options(nomem, nostack)) };
 }
 
 /// Waits for an interrupt (`wfi`); returns after it has been handled, or
@@ -263,7 +262,7 @@ pub fn mask() {
 #[allow(unsafe_code)]
 pub fn wait() {
     // SAFETY: `wfi` only pauses the core.
-    unsafe { asm!("wfi", options(nomem, nostack)) };
+    unsafe { board_asm!("wfi", options(nomem, nostack)) };
 }
 
 /// Called by the FIQ vector in [`crate::rt`]: acknowledges each pending
@@ -276,7 +275,7 @@ extern "C" fn __rockchip_hal_fiq() {
         let iar: u64;
         // SAFETY: reading ICC_IAR0_EL1 acknowledges the highest priority
         // pending Group 0 interrupt; it is ended below.
-        unsafe { asm!("mrs {}, icc_iar0_el1", out(reg) iar, options(nomem, nostack)) };
+        unsafe { board_asm!("mrs {}, icc_iar0_el1", out(reg) iar, options(nomem, nostack)) };
         let intid = (iar & 0xFF_FFFF) as u32;
         if intid >= SPECIAL {
             return;
@@ -288,6 +287,6 @@ extern "C" fn __rockchip_hal_fiq() {
             handler(intid);
         }
         // SAFETY: ends the interrupt acknowledged above.
-        unsafe { asm!("msr icc_eoir0_el1, {}", in(reg) iar, options(nomem, nostack)) };
+        unsafe { board_asm!("msr icc_eoir0_el1, {}", in(reg) iar, options(nomem, nostack)) };
     }
 }

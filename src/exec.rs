@@ -6,7 +6,6 @@
 //! keep their task's waker in a [`WakerSlot`] and wake it from their
 //! interrupt handler.
 
-use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::future::Future;
 use core::pin::pin;
@@ -56,7 +55,7 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
                 #[allow(unsafe_code)]
                 // SAFETY: waits for an interrupt; touches no memory.
                 unsafe {
-                    asm!("wfi", options(nomem, nostack));
+                    board_asm!("wfi", options(nomem, nostack));
                 }
             }
         });
@@ -70,13 +69,13 @@ fn with_masked<R>(f: impl FnOnce() -> R) -> R {
     // SAFETY: reads the interrupt mask, then masks IRQ and FIQ; touches no
     // memory.
     unsafe {
-        asm!("mrs {}, daif", "msr daifset, #3", out(reg) daif, options(nomem, nostack));
+        board_asm!("mrs {}, daif", "msr daifset, #3", out(reg) daif, options(nomem, nostack));
     }
     let r = f();
     #[allow(unsafe_code)]
     // SAFETY: restores the mask read above.
     unsafe {
-        asm!("msr daif, {}", in(reg) daif, options(nomem, nostack));
+        board_asm!("msr daif, {}", in(reg) daif, options(nomem, nostack));
     }
     r
 }

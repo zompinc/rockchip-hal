@@ -10,6 +10,36 @@
 //! into DRAM after Rockchip's DDR init blob.
 
 #![no_std]
+// On other targets the assembly panics (`board_asm!`) and drops its operands,
+// so the code after it is unreachable there, and its operands go unused. The
+// board's build still checks both.
+#![cfg_attr(
+    not(target_arch = "aarch64"),
+    allow(unreachable_code, unused_variables, dead_code)
+)]
+
+/// `asm!` on the board. On other targets (the unit tests of crates built on
+/// this one) the code compiles, but panics if it runs.
+macro_rules! board_asm {
+    ($($t:tt)*) => {{
+        #[cfg(target_arch = "aarch64")]
+        {
+            core::arch::asm!($($t)*)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            crate::not_on_the_board()
+        }
+    }};
+}
+
+/// Stands in for the board's assembly on other targets. Unsafe only so that
+/// the `unsafe` block around the assembly it replaces still has a use.
+#[cfg(not(target_arch = "aarch64"))]
+#[allow(unsafe_code)]
+unsafe fn not_on_the_board() -> ! {
+    unreachable!("only the board runs its assembly")
+}
 
 pub mod aic8800;
 pub mod aoa;

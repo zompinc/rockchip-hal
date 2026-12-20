@@ -69,6 +69,8 @@ jobs:
       - name: Test
         run: |
           cargo test -p rockchip-hal --lib --no-default-features --features wpa,usb-device,usb-host,slots --target x86_64-unknown-linux-gnu
+          # As a dependency, for crates that test on the host (call-recorder).
+          cargo build -p rockchip-hal --lib --no-default-features --features wpa,usb-device,usb-host,slots,critical-section,embedded-io --target x86_64-unknown-linux-gnu
           (cd tools/rockchip-run && cargo test)
 
       - name: Docs

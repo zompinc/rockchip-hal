@@ -18,7 +18,6 @@
 //! maintenance. Descriptor layout from the Arm Architecture Reference
 //! Manual (VMSAv8-64).
 
-use core::arch::asm;
 use core::cell::UnsafeCell;
 
 use crate::dram;
@@ -153,7 +152,7 @@ pub fn enable(map_dram: bool) {
     // are invalid out of reset and were off until now, so they hold nothing
     // stale.
     unsafe {
-        asm!(
+        board_asm!(
             "msr mair_el3, {mair}",
             "msr tcr_el3, {tcr}",
             "msr ttbr0_el3, {ttbr}",
@@ -182,17 +181,17 @@ pub fn enable(map_dram: bool) {
 pub fn clean_to_poc(start: usize, len: usize) {
     let ctr: u64;
     // SAFETY: reads a system register.
-    unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
+    unsafe { board_asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
     // CTR_EL0.DminLine, bits 19:16: log2 of the smallest data line in words.
     let line = 4usize << ((ctr >> 16) & 0xF);
     let mut addr = start & !(line - 1);
     while addr < start + len {
         // SAFETY: cache maintenance by address changes no memory contents.
-        unsafe { asm!("dc civac, {}", in(reg) addr, options(nostack)) };
+        unsafe { board_asm!("dc civac, {}", in(reg) addr, options(nostack)) };
         addr += line;
     }
     // SAFETY: a barrier.
-    unsafe { asm!("dsb sy", options(nostack)) };
+    unsafe { board_asm!("dsb sy", options(nostack)) };
 }
 
 /// Turns the MMU and caches off, cleans and invalidates the whole data cache
@@ -215,7 +214,7 @@ pub unsafe fn leave(entry: usize, args: [u64; 4]) -> ! {
     unsafe {
         // No outputs are allowed with `noreturn`, so the scratch register
         // (x6) comes in as an input it overwrites: nothing runs after.
-        asm!(
+        board_asm!(
             "msr daifset, #0xf",
             "dsb sy",
             "mrs x6, sctlr_el3",
@@ -300,6 +299,6 @@ pub unsafe fn leave(entry: usize, args: [u64; 4]) -> ! {
 pub fn is_enabled() -> bool {
     let sctlr: u64;
     // SAFETY: reads a system register.
-    unsafe { asm!("mrs {}, sctlr_el3", out(reg) sctlr, options(nomem, nostack)) };
+    unsafe { board_asm!("mrs {}, sctlr_el3", out(reg) sctlr, options(nomem, nostack)) };
     sctlr & 1 != 0
 }

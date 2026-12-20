@@ -5,8 +5,6 @@
 //! `rockchip_stimer_init`. A program that `rockchip-run` starts is that
 //! firmware, so [`init`] does it, and records the frequency in `CNTFRQ_EL0`.
 
-use core::arch::asm;
-
 use crate::mmio;
 
 /// The system counter's frequency: the 24 MHz oscillator.
@@ -35,7 +33,7 @@ pub fn init() {
     // SAFETY: writes only the frequency register, which changes nothing but
     // what later reads of it return; the program runs at EL3, where it is
     // writable.
-    unsafe { asm!("msr cntfrq_el0, {}", in(reg) COUNTER_HZ, options(nomem, nostack)) };
+    unsafe { board_asm!("msr cntfrq_el0, {}", in(reg) COUNTER_HZ, options(nomem, nostack)) };
 }
 
 /// The counter's value: ticks of [`COUNTER_HZ`] since [`init`] or power-on.
@@ -46,7 +44,7 @@ pub fn ticks() -> u64 {
     // SAFETY: reads a system register, with an `isb` so the read is not
     // taken early.
     unsafe {
-        asm!("isb", "mrs {}, cntpct_el0", out(reg) value, options(nomem, nostack));
+        board_asm!("isb", "mrs {}, cntpct_el0", out(reg) value, options(nomem, nostack));
     }
     value
 }
@@ -69,7 +67,7 @@ pub fn delay_us(us: u64) {
 pub fn current_el() -> u8 {
     let value: u64;
     // SAFETY: reads a system register.
-    unsafe { asm!("mrs {}, currentel", out(reg) value, options(nomem, nostack)) };
+    unsafe { board_asm!("mrs {}, currentel", out(reg) value, options(nomem, nostack)) };
     // CurrentEL keeps the level in bits 3:2.
     ((value >> 2) & 0b11) as u8
 }

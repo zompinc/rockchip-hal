@@ -9,7 +9,7 @@ extern crate std;
 use super::*;
 use crate::fat32::{
     partition,
-    tests::{Memory, contents, formatted, names},
+    testing::{Memory, contents, formatted, names},
 };
 use std::{boxed::Box, vec::Vec};
 
@@ -347,7 +347,7 @@ fn card_with_files(n: usize) -> Card {
     let mut card = card();
     {
         let fs = fatfs::FileSystem::new(
-            crate::fat32::tests::Partition::new(&mut card.memory),
+            fat32::testing::Partition::new(&mut card.memory),
             fatfs::FsOptions::new(),
         )
         .unwrap();
@@ -626,7 +626,7 @@ fn names_folders_or_devices_have_are_refused() {
     let mut card = card();
     {
         let fs = fatfs::FileSystem::new(
-            crate::fat32::tests::Partition::new(&mut card.memory),
+            fat32::testing::Partition::new(&mut card.memory),
             fatfs::FsOptions::new(),
         )
         .unwrap();

@@ -24,13 +24,12 @@ pub use ab_boot_loader;
 
 use crate::{
     dram,
-    sd::{self, Block, Card},
+    sd::{self, Card},
     sdmmc::{self, Host},
 };
 use ab_boot::{
     Layout, LogArea,
     log::{BlockStore, BootLog},
-    storage::{BLOCK, BlockDevice},
 };
 
 const MIB: u32 = 1 << 20;
@@ -64,21 +63,6 @@ pub type Error = sd::Error<sdmmc::Error>;
 
 /// The boot log on the card in the slot.
 pub type Log = BootLog<BlockStore<Card<Host>>>;
-
-impl<B: sd::Bus> BlockDevice for Card<B> {
-    type Error = sd::Error<B::Error>;
-
-    fn read(&mut self, first: u32, blocks: &mut [[u8; BLOCK]]) -> Result<(), Self::Error> {
-        Card::read(self, u64::from(first), blocks)
-    }
-
-    fn write(&mut self, first: u32, blocks: &[[u8; BLOCK]]) -> Result<(), Self::Error> {
-        Card::write(self, u64::from(first), blocks)
-    }
-}
-
-// The two crates agree on a block.
-const _: () = assert!(BLOCK == size_of::<Block>());
 
 /// Brings up the card in the slot (SDMMC0). Call [`crate::timer::init`]
 /// first.

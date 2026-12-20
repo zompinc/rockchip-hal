@@ -465,9 +465,10 @@ fn main() -> ! {
             });
         }
         // A copy ended: perhaps an update, installed between calls once
-        // the host has its answers. MTP waits meanwhile.
+        // the host has its answers. MTP waits meanwhile. The phone's audio
+        // counts as busy: a call, or one ringing.
         let now = timer::now_us();
-        if link.busy() {
+        if link.busy() || headset.speaker_open() || headset.microphone_open() {
             after_copy.busy(now);
         }
         if let Some((_, rec)) = recording.as_mut()
@@ -686,6 +687,8 @@ fn main() -> ! {
                 }) => {
                     writeln!(console, "call-bridge: saved {}, {bytes} bytes", Name(name)).ok();
                     link.notify(event::OBJECT_INFO_CHANGED, handle);
+                    // The host asks about it next.
+                    after_copy.busy(timer::now_us());
                 }
                 Err(e) => {
                     writeln!(console, "call-bridge: recording failed: {e}").ok();

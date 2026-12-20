@@ -20,6 +20,12 @@ fn main() {
             .unwrap_or_else(|| "0.0.0-unknown".to_owned())
     });
     println!("cargo:rustc-env=FIRMWARE_VERSION={version}");
+    // The same as one number, as signed updates carry it (ab-boot's
+    // `update::version`): major, minor and patch. 0 if it is not one.
+    println!(
+        "cargo:rustc-env=FIRMWARE_VERSION_NUMBER={}",
+        number(&version)
+    );
 
     link_scripts();
 
@@ -30,6 +36,19 @@ fn main() {
         if let Some(p) = git(&["rev-parse", "--git-path", path]) {
             println!("cargo:rerun-if-changed={p}");
         }
+    }
+}
+
+/// `major.minor.patch`, with anything after a `+` or `-`, as one number:
+/// major, minor and patch in 16, 16 and 32 bits.
+fn number(version: &str) -> u64 {
+    let core = version.split(['+', '-']).next().unwrap_or("");
+    let parts: Vec<u64> = core.split('.').filter_map(|p| p.parse().ok()).collect();
+    match parts[..] {
+        [major, minor, patch] if major <= 0xFFFF && minor <= 0xFFFF && patch <= 0xFFFF_FFFF => {
+            (major << 48) | (minor << 32) | patch
+        }
+        _ => 0,
     }
 }
 

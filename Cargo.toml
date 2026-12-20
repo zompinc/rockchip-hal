@@ -27,9 +27,9 @@ pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], opti
 aes = { version = "0.8", optional = true }
 # The `slots` feature: A/B program slots on the SD card, a boot log and
 # trial boots (`slots`).
-ab-boot = { git = "https://github.com/zompinc/ab-boot", rev = "0e26c11cb0ee1cd5ee8cffbe248f75fc09cb0d06", optional = true }
+ab-boot = { git = "https://github.com/zompinc/ab-boot", rev = "3967391d34f13738f1e95c1ed2ab870538ad0a33", optional = true }
 # The loader's USB protocol (`loader`, `dram-loader`), shared with the other HALs.
-ab-boot-loader = { git = "https://github.com/zompinc/ab-boot", rev = "0e26c11cb0ee1cd5ee8cffbe248f75fc09cb0d06", optional = true }
+ab-boot-loader = { git = "https://github.com/zompinc/ab-boot", rev = "3967391d34f13738f1e95c1ed2ab870538ad0a33", optional = true }
 # The `usb-device` feature: the DWC3 device-mode driver from Zomp's
 # usb-drivers (MIT, taken from ferrix; not on crates.io, so a pinned
 # commit), which `usb` gives the RK3566's registers, memory and timer.
@@ -42,6 +42,8 @@ xhci-host = { git = "https://github.com/zompinc/usb-drivers", rev = "6d74224d441
 [dev-dependencies]
 # Reads the FAT32 volumes `fat32`'s tests make, as a PC would.
 fatfs = "0.3"
+# Signs the updates `updates`' tests install.
+ab-boot = { git = "https://github.com/zompinc/ab-boot", rev = "3967391d34f13738f1e95c1ed2ab870538ad0a33", features = ["sign"] }
 
 [features]
 default = ["rt"]

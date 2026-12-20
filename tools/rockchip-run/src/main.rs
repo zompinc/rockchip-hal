@@ -9,6 +9,8 @@
 //! rockchip-run <elf> --slot [--until ...] [--timeout ...]
 //! rockchip-run <dram-loader> --sd-boot [--ddr BLOB]
 //! rockchip-run <elf> --sd-image FILE [--ddr BLOB]
+//! rockchip-run <elf> --update FILE
+//! rockchip-run --public-key
 //! rockchip-run --version
 //! ```
 //!
@@ -49,6 +51,13 @@
 //! DDR blob (`sdimage.rs`). The program must run in DRAM; `dram-loader`
 //! goes behind the stub that installs it, so the card boots the resident
 //! loader.
+//!
+//! With `--update`, the runner loads nothing: it writes a signed update
+//! (ab-boot's `update`) of the program's slot image, which the program
+//! installs from the card. The program names its product and version in the
+//! symbols `UPDATE_PRODUCT` and `UPDATE_VERSION`. The signing key is
+//! `UPDATE_SIGNING_KEY`: 32 bytes in hex. `--public-key` prints the key's
+//! public half, to build into the program.
 //!
 //! With `--slot`, the runner sends the program through the loader as a slot
 //! image (`ab-boot`) to the SD card's spare slot, then has the loader boot
@@ -125,6 +134,7 @@ struct Args {
     sd_image: Option<String>,
     slot: bool,
     sd_boot: bool,
+    update: Option<String>,
 }
 
 /// Lines to type into the console, once a line contains `after`.
@@ -148,6 +158,7 @@ fn parse_args() -> Result<Args> {
     let mut sd_image = None;
     let mut slot = false;
     let mut sd_boot = false;
+    let mut update = None;
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
@@ -161,6 +172,11 @@ fn parse_args() -> Result<Args> {
             "--sd-image" => sd_image = Some(value("--sd-image")?),
             "--slot" => slot = true,
             "--sd-boot" => sd_boot = true,
+            "--update" => update = Some(value("--update")?),
+            "--public-key" => {
+                println!("{}", hex(&ab_boot::update::public_key(&signing_key()?)));
+                std::process::exit(0);
+            }
             "--linux" => linux = Some(value("--linux")?),
             "--bl31" => bl31 = Some(value("--bl31")?),
             "--input" => input = Some(value("--input")?),
@@ -200,6 +216,7 @@ fn parse_args() -> Result<Args> {
         sd_image,
         slot,
         sd_boot,
+        update,
     })
 }
 
@@ -573,6 +590,74 @@ fn slot_image(elf: &str) -> Result<Vec<u8>> {
         .map_err(|e| format!("{elf}: not a slot: {e:?}"))
 }
 
+/// Writes the signed update of the program `elf` to `out`.
+fn write_update(elf: &str, out: &str) -> Result<()> {
+    let image = slot_image(elf)?;
+    let product = symbol(elf, "UPDATE_PRODUCT", 16)?;
+    let name: Vec<u8> = product.iter().copied().take_while(|&b| b != 0).collect();
+    let version = symbol(elf, "UPDATE_VERSION", 8)?;
+    let version = u64::from_le_bytes(version.try_into().map_err(|_| "UPDATE_VERSION")?);
+    if version == 0 {
+        return Err(format!("{elf}: no version (UPDATE_VERSION is 0)"));
+    }
+    if name.is_empty() {
+        return Err(format!("{elf}: no product name (UPDATE_PRODUCT)"));
+    }
+    let update = ab_boot::update::sign(&name, version, &image, &signing_key()?);
+    std::fs::write(out, &update).map_err(|e| format!("{out}: {e}"))?;
+    eprintln!(
+        "rockchip-run: {out}: {} {}.{}.{}, {} bytes",
+        String::from_utf8_lossy(&name),
+        version >> 48,
+        (version >> 32) & 0xFFFF,
+        version & 0xFFFF_FFFF,
+        update.len()
+    );
+    Ok(())
+}
+
+/// The update signing key, from `UPDATE_SIGNING_KEY`: 32 bytes in hex.
+fn signing_key() -> Result<[u8; 32]> {
+    let text = env::var("UPDATE_SIGNING_KEY").map_err(|_| "UPDATE_SIGNING_KEY is not set")?;
+    let text = text.trim();
+    let bytes: Option<Vec<u8>> = (0..text.len())
+        .step_by(2)
+        .map(|i| {
+            text.get(i..i + 2)
+                .and_then(|b| u8::from_str_radix(b, 16).ok())
+        })
+        .collect();
+    bytes
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| "UPDATE_SIGNING_KEY is not 32 bytes in hex".into())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        write!(s, "{b:02x}").ok();
+        s
+    })
+}
+
+/// The `len` bytes of the symbol `name` in the program `elf`, as loaded.
+fn symbol(elf: &str, name: &str, len: usize) -> Result<Vec<u8>> {
+    use object::ObjectSymbol as _;
+    let data = std::fs::read(elf).map_err(|e| format!("{elf}: {e}"))?;
+    let file = object::File::parse(&*data).map_err(|e| format!("{elf}: {e}"))?;
+    let address = file
+        .symbols()
+        .find(|s| s.name() == Ok(name))
+        .ok_or_else(|| format!("{elf}: no {name}: not a program that takes updates"))?
+        .address();
+    file.segments()
+        .find_map(|s| {
+            let at = usize::try_from(address.checked_sub(s.address())?).ok()?;
+            s.data().ok()?.get(at..at + len).map(<[u8]>::to_vec)
+        })
+        .ok_or_else(|| format!("{elf}: {name} is not in the program's data"))
+}
+
 /// `dram-sd-boot` beside `loader_elf`, and the idblock of a card that boots
 /// `loader_elf`, as a file: a 32-bit length, then the bytes.
 fn sd_boot_plan(loader_elf: &str, ddr: Option<String>) -> Result<Plan> {
@@ -630,6 +715,10 @@ fn run() -> Result<bool> {
     let args = parse_args()?;
     if let Some(out) = &args.sd_image {
         write_sd_image(&args.elf, args.ddr.clone(), out)?;
+        return Ok(true);
+    }
+    if let Some(out) = &args.update {
+        write_update(&args.elf, out)?;
         return Ok(true);
     }
     let plan = if args.slot {

@@ -147,6 +147,12 @@ fn main() -> ! {
     let from_slot = loader::slot_boot();
     loader::install(_start as unsafe extern "C" fn() as usize);
     loader::set_slot_boot(false);
+    if cfg!(feature = "locked") {
+        // Takes nothing over USB, so no USB host can run a program of its
+        // own: updates come signed, through the program (UPDATE.BIN).
+        writeln!(uart, "loader: locked").ok();
+        boot_slot(&mut uart);
+    }
     // With no PC driving it, the board boots a slot after this.
     let mut boot_at = (!returned || from_slot).then(|| timer::now_us() + PC_WAIT_US);
 
@@ -352,6 +358,13 @@ fn boot_slot(uart: &mut Uart2) -> ! {
         loader::set_slot_boot(true);
         run(entry, &written, ab_boot::handoff(slot));
     }
+    if cfg!(feature = "locked") {
+        writeln!(uart, "loader: no slot boots, and locked: rewrite the card").ok();
+        uart.flush();
+        loop {
+            timer::delay_us(1_000_000);
+        }
+    }
     writeln!(uart, "loader: no slot boots; waiting for the PC").ok();
     uart.flush();
     loader::exit();
@@ -363,11 +376,15 @@ fn load_slot(uart: &mut Uart2) -> Option<(Slot, usize, Written)> {
     let mut log = slots::open()
         .map_err(|e| writeln!(uart, "loader: no boot log: {e}").ok())
         .ok()?;
+    let confirmed = log.state().confirmed;
     let first = log
         .begin_boot()
         .map_err(|e| writeln!(uart, "loader: boot log failed: {e}").ok())
         .ok()?;
-    for slot in [first, first.other()] {
+    // Locked, it falls back only to the confirmed slot: the other may hold
+    // anything, such as an update that failed its check.
+    let fallback = (!cfg!(feature = "locked") || first.other() == confirmed).then(|| first.other());
+    for slot in core::iter::once(first).chain(fallback) {
         let mut written = Written::NONE;
         let loaded = slot::load(&mut Blocks::new(log.storage()), &LAYOUT, slot, |e| {
             let (addr, len) = (e.addr as usize, e.len as usize);

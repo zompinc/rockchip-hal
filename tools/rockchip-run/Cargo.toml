@@ -11,11 +11,12 @@ repository = "https://github.com/zompinc/rockchip-hal"
 publish = false
 
 [dependencies]
-# Slot images for --slot (`alloc` builds them); the same commit as
+# Slot images for --slot (`alloc` builds them) and signed updates for
+# --update (`sign`); the same commit as
 # rockchip-hal's.
-ab-boot = { git = "https://github.com/zompinc/ab-boot", rev = "0e26c11cb0ee1cd5ee8cffbe248f75fc09cb0d06", features = ["alloc"] }
+ab-boot = { git = "https://github.com/zompinc/ab-boot", rev = "3967391d34f13738f1e95c1ed2ab870538ad0a33", features = ["alloc", "sign"] }
 # The loader's USB protocol, the PC's side.
-ab-boot-loader = { git = "https://github.com/zompinc/ab-boot", rev = "0e26c11cb0ee1cd5ee8cffbe248f75fc09cb0d06", features = ["std"] }
+ab-boot-loader = { git = "https://github.com/zompinc/ab-boot", rev = "3967391d34f13738f1e95c1ed2ab870538ad0a33", features = ["std"] }
 # Reads the kernel's header from ramroot's Image.gz, for --linux.
 flate2 = "1.1"
 # USB access to the boot ROM's MaskROM device, in pure Rust (WinUSB on Windows).

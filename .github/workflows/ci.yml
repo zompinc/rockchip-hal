@@ -59,6 +59,7 @@ jobs:
           cargo clippy --release -p rockchip-hal --lib --no-default-features -- -D warnings
           cargo clippy --release -p rockchip-hal --lib --all-features -- -D warnings
           cargo clippy --release -p rockchip-hal-firmware --features usb --bins -- -D warnings
+          cargo clippy --release -p rockchip-hal-firmware --features usb,locked --bins -- -D warnings
           (cd tools/rockchip-run && cargo clippy --all-targets -- -D warnings)
 
       # The host tool's tests, and the library's unit tests (message layouts,

@@ -48,6 +48,10 @@ wpa = ["rockchip-hal/wpa"]
 # Programs that use the USB ports: the OTG port as a device, the host port
 # as a host.
 usb = ["rockchip-hal/usb-device", "rockchip-hal/usb-host", "rockchip-hal/slots"]
+# A release build: the loader boots its slot at once and takes nothing over
+# USB, and the call bridge ignores the PC's hand-back request. Such a board
+# takes only signed updates (UPDATE.BIN); a card reader unlocks it.
+locked = []
 
 [[bin]]
 name = "dram-aic-boot"

@@ -42,6 +42,8 @@ pub mod timer;
 pub mod typec;
 pub mod uac;
 pub mod uart;
+#[cfg(feature = "slots")]
+pub mod updates;
 #[cfg(feature = "usb-device")]
 pub mod usb;
 #[cfg(feature = "usb-host")]

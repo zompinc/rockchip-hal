@@ -56,7 +56,7 @@ pub mod i2c;
 pub mod loader;
 mod mmio;
 pub mod mmu;
-pub mod mtp;
+pub use usb_mtp as mtp;
 pub mod net;
 pub mod rk817;
 pub mod rng;

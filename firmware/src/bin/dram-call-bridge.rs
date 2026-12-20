@@ -434,6 +434,7 @@ fn main() -> ! {
     let mut next_report = timer::now_us() + REPORT_US;
     let mut mtp_longest = 0;
     let mut card_waited = false;
+    let mut after_copy = updates::AfterCopy::default();
     // Sent by the PC, a run ends and returns to the loader; booted from a
     // slot, it runs until power-off.
     let end_at = if loader::installed() && slots::booted_from().is_none() {
@@ -463,11 +464,20 @@ fn main() -> ! {
                 console.finish(&mut uart);
             });
         }
-        // A copy ended: perhaps an update, installed between calls. MTP
-        // waits meanwhile.
+        // A copy ended: perhaps an update, installed between calls once
+        // the host has its answers. MTP waits meanwhile.
+        let now = timer::now_us();
+        if link.busy() {
+            after_copy.busy(now);
+        }
+        if let Some((_, rec)) = recording.as_mut()
+            && rec.take_copied()
+        {
+            after_copy.copied(now);
+        }
         if let Some((card, rec)) = recording.as_mut()
             && !rec.busy()
-            && rec.take_copied()
+            && after_copy.due(now)
             && install_update(card, rec, &mut console)
         {
             leave(&mut phone, &mut headset, true, || {

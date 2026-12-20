@@ -111,12 +111,14 @@ pub struct AfterCopy {
 impl AfterCopy {
     /// A copy ended at `now`.
     pub fn copied(&mut self, now: u64) {
-        self.due = Some(now);
+        self.due = Some(now + QUIET_US);
     }
 
-    /// The host was busy at `now`.
+    /// The host was busy at `now`: a copy's wait starts again.
     pub fn busy(&mut self, now: u64) {
-        let _ = now;
+        if let Some(due) = &mut self.due {
+            *due = now + QUIET_US;
+        }
     }
 
     /// Whether to look now; once per wait.

@@ -300,3 +300,28 @@ fn the_update_is_found_after_many_files_reading_each_block_once() {
         Outcome::Installed { .. }
     ));
 }
+
+#[test]
+fn an_empty_placeholder_is_kept_for_the_copy_that_replaces_it() {
+    // Android's file managers create an empty file first, then delete it
+    // and send the update in its place.
+    let (mut card, mut rec) = setup();
+    copy(&mut card, &mut rec, "UPDATE.BIN", &[]);
+    assert!(rec.take_copied());
+    assert_eq!(run(&mut card, &mut rec, &product()), Outcome::None);
+    assert_eq!(names(&mut card, &mut rec), ["UPDATE.BIN"]);
+    {
+        let mut files = rec.files(&mut card);
+        let placeholder = files.find(FILE, || {}).unwrap().unwrap();
+        files.delete(placeholder.handle).unwrap();
+    }
+    let update = sign(NAME, update::version(0, 1, 81), &image(b"p"), &SEED);
+    copy(&mut card, &mut rec, "UPDATE.BIN", &update);
+    assert_eq!(
+        run(&mut card, &mut rec, &product()),
+        Outcome::Installed {
+            version: update::version(0, 1, 81),
+            slot: Slot::B
+        }
+    );
+}

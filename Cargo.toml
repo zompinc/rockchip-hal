@@ -44,14 +44,6 @@ xhci-host = { git = "https://github.com/zompinc/usb-drivers", rev = "6d74224d441
 sd-card = { git = "https://github.com/zompinc/sd-storage", rev = "60f094fa75f8f7d1083f556d318d20c5d081256e" }
 fat32 = { package = "fat32-volume", git = "https://github.com/zompinc/sd-storage", rev = "60f094fa75f8f7d1083f556d318d20c5d081256e", features = ["sd-card"] }
 
-[dev-dependencies]
-# Reads the FAT32 volumes the recorder's tests make, as a PC would.
-fatfs = "0.3"
-# Signs the updates `updates`' tests install.
-ab-boot = { git = "https://github.com/zompinc/ab-boot", rev = "3967391d34f13738f1e95c1ed2ab870538ad0a33", features = ["sign"] }
-# Its in-memory card and a PC's view of it, for those tests.
-fat32 = { package = "fat32-volume", git = "https://github.com/zompinc/sd-storage", rev = "60f094fa75f8f7d1083f556d318d20c5d081256e", features = ["sd-card", "testing"] }
-
 [features]
 default = ["rt"]
 # Boot code (`_start`), the linker script and the `entry!` macro.

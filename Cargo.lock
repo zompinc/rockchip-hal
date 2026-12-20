@@ -318,7 +318,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 [[package]]
 name = "dwc3-device"
 version = "0.2.0"
-source = "git+https://github.com/zompinc/usb-drivers?rev=769dad69dc79250f69ce4bf4801ee8137f1756ed#769dad69dc79250f69ce4bf4801ee8137f1756ed"
+source = "git+https://github.com/zompinc/usb-drivers?rev=f593f5dddc72cc55eccde47c61eeb5925a1092ba#f593f5dddc72cc55eccde47c61eeb5925a1092ba"
 dependencies = [
  "usb-function",
 ]
@@ -968,7 +968,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "usb-audio"
 version = "0.1.0"
-source = "git+https://github.com/zompinc/usb-drivers?rev=769dad69dc79250f69ce4bf4801ee8137f1756ed#769dad69dc79250f69ce4bf4801ee8137f1756ed"
+source = "git+https://github.com/zompinc/usb-drivers?rev=f593f5dddc72cc55eccde47c61eeb5925a1092ba#f593f5dddc72cc55eccde47c61eeb5925a1092ba"
 dependencies = [
  "usb-function",
 ]
@@ -976,12 +976,12 @@ dependencies = [
 [[package]]
 name = "usb-function"
 version = "0.1.1"
-source = "git+https://github.com/zompinc/usb-drivers?rev=769dad69dc79250f69ce4bf4801ee8137f1756ed#769dad69dc79250f69ce4bf4801ee8137f1756ed"
+source = "git+https://github.com/zompinc/usb-drivers?rev=f593f5dddc72cc55eccde47c61eeb5925a1092ba#f593f5dddc72cc55eccde47c61eeb5925a1092ba"
 
 [[package]]
 name = "usb-mtp"
 version = "0.1.0"
-source = "git+https://github.com/zompinc/usb-drivers?rev=769dad69dc79250f69ce4bf4801ee8137f1756ed#769dad69dc79250f69ce4bf4801ee8137f1756ed"
+source = "git+https://github.com/zompinc/usb-drivers?rev=f593f5dddc72cc55eccde47c61eeb5925a1092ba#f593f5dddc72cc55eccde47c61eeb5925a1092ba"
 dependencies = [
  "usb-function",
 ]
@@ -1104,7 +1104,7 @@ dependencies = [
 [[package]]
 name = "xhci-host"
 version = "0.1.0"
-source = "git+https://github.com/zompinc/usb-drivers?rev=769dad69dc79250f69ce4bf4801ee8137f1756ed#769dad69dc79250f69ce4bf4801ee8137f1756ed"
+source = "git+https://github.com/zompinc/usb-drivers?rev=f593f5dddc72cc55eccde47c61eeb5925a1092ba#f593f5dddc72cc55eccde47c61eeb5925a1092ba"
 
 [[package]]
 name = "zmij"

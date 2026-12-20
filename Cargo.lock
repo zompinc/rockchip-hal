@@ -405,6 +405,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fat32-volume"
+version = "0.1.0"
+source = "git+https://github.com/zompinc/sd-storage?rev=60f094fa75f8f7d1083f556d318d20c5d081256e#60f094fa75f8f7d1083f556d318d20c5d081256e"
+dependencies = [
+ "fatfs",
+ "sd-card",
+]
+
+[[package]]
 name = "fatfs"
 version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -770,9 +779,11 @@ dependencies = [
  "dwc3-device",
  "embedded-io",
  "embedded-io-async",
+ "fat32-volume",
  "fatfs",
  "hmac",
  "pbkdf2",
+ "sd-card",
  "sha1",
  "xhci-host",
 ]
@@ -810,6 +821,14 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "sd-card"
+version = "0.1.0"
+source = "git+https://github.com/zompinc/sd-storage?rev=60f094fa75f8f7d1083f556d318d20c5d081256e#60f094fa75f8f7d1083f556d318d20c5d081256e"
+dependencies = [
+ "ab-boot",
+]
 
 [[package]]
 name = "semver"

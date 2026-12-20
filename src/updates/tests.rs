@@ -5,7 +5,7 @@ extern crate std;
 use super::*;
 use crate::fat32::{
     Volume, partition,
-    tests::{Memory, formatted},
+    testing::{Memory, formatted},
 };
 use crate::mtp::Store;
 use ab_boot::{log::State, slot, update::sign};

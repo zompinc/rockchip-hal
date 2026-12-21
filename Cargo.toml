@@ -33,17 +33,17 @@ ab-boot-loader = { git = "https://github.com/zompinc/ab-boot", rev = "3967391d34
 # The `usb-device` feature: the DWC3 device-mode driver from Zomp's
 # usb-drivers (MIT, taken from ferrix; not on crates.io, so a pinned
 # commit), which `usb` gives the RK3566's registers, memory and timer.
-dwc3-device = { git = "https://github.com/zompinc/usb-drivers", rev = "4a27b4786611080954ced5c0f5e0334100157bb8", optional = true }
+dwc3-device = { git = "https://github.com/zompinc/usb-drivers", rev = "1d886528d0115c52b270ead368a4fd5adf31f0fb", optional = true }
 # MTP's responder and its USB interface (`mtp`, `usb::mtp`): usb-drivers'
 # class crate, at the same commit.
-usb-mtp = { git = "https://github.com/zompinc/usb-drivers", rev = "4a27b4786611080954ced5c0f5e0334100157bb8" }
+usb-mtp = { git = "https://github.com/zompinc/usb-drivers", rev = "1d886528d0115c52b270ead368a4fd5adf31f0fb" }
 # The vendor interface a PC sends a program back to the loader through
 # (`usb::hand_back`), shared with the other boards.
-usb-hand-back = { git = "https://github.com/zompinc/usb-drivers", rev = "4a27b4786611080954ced5c0f5e0334100157bb8", optional = true }
+usb-hand-back = { git = "https://github.com/zompinc/usb-drivers", rev = "1d886528d0115c52b270ead368a4fd5adf31f0fb", optional = true }
 # The `usb-host` feature: the xHCI host logic from usb-drivers (the same
 # commit), which `usb_host` gives the host port's registers, memory and
 # timer.
-usb-host = { git = "https://github.com/zompinc/usb-drivers", rev = "4a27b4786611080954ced5c0f5e0334100157bb8", optional = true }
+usb-host = { git = "https://github.com/zompinc/usb-drivers", rev = "1d886528d0115c52b270ead368a4fd5adf31f0fb", optional = true }
 
 # SD cards and FAT32, shared with the other boards' HALs. sd-card's
 # ab-boot feature must see the same ab-boot rev as this crate.

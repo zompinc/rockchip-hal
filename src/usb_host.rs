@@ -108,6 +108,15 @@ impl Uncached {
         assert!(offset < self.len, "outside the controller's memory");
         dram::UNCACHED + offset
     }
+
+    /// The address of `len` bytes at `offset`, all inside the window.
+    fn span(&self, offset: usize, len: usize) -> usize {
+        assert!(
+            offset.checked_add(len).is_some_and(|end| end <= self.len),
+            "outside the controller's memory"
+        );
+        dram::UNCACHED + offset
+    }
 }
 
 /// A full-system data barrier.
@@ -148,6 +157,28 @@ impl Dma for Uncached {
     fn write8(&mut self, offset: usize, value: u8) {
         // SAFETY: as for `read8`.
         unsafe { core::ptr::write_volatile(self.at(offset) as *mut u8, value) }
+    }
+
+    // The window is Normal non-cacheable memory, not Device memory
+    // ([`crate::mmu`]): a plain copy may use the widest loads and stores,
+    // which is several times faster than a word at a time.
+    #[allow(unsafe_code)]
+    fn read_bytes(&self, offset: usize, bytes: &mut [u8]) {
+        let from = self.span(offset, bytes.len());
+        // SAFETY: inside the window, which `take` gave this value alone; a
+        // caller reads what the controller finished writing, after the
+        // controller said so.
+        unsafe {
+            core::ptr::copy_nonoverlapping(from as *const u8, bytes.as_mut_ptr(), bytes.len());
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn write_bytes(&mut self, offset: usize, bytes: &[u8]) {
+        let to = self.span(offset, bytes.len());
+        // SAFETY: as for `read_bytes`; `barrier` orders the copy before
+        // the controller is told.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, bytes.len()) }
     }
 
     fn device_address(&self, offset: usize) -> Option<u32> {

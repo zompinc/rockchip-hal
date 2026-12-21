@@ -25,7 +25,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 pub use ::usb_host;
 use ::usb_host::{Clock, Dma, Registers};
 
-use crate::{dram, mmio, timer};
+use crate::{dram, mmio, mmu, timer};
 
 /// The controller's registers.
 const BASE: usize = 0xfd00_0000;
@@ -97,11 +97,13 @@ static TAKEN: AtomicBool = AtomicBool::new(false);
 
 impl Uncached {
     /// The window's first `len` bytes, once per program: `None` the second
-    /// time, or if `len` is more than the window. The MMU must be on with
-    /// DRAM mapped ([`crate::mmu::enable`]).
+    /// time, if `len` is more than the window, or while the MMU is off.
+    /// DRAM must be mapped ([`crate::mmu::enable`]): without the MMU the
+    /// window is Device memory, where the full-width copies fault.
     #[must_use]
     pub fn take(len: usize) -> Option<Self> {
-        (len <= dram::UNCACHED_SIZE && !TAKEN.swap(true, Ordering::AcqRel)).then_some(Self { len })
+        (len <= dram::UNCACHED_SIZE && mmu::is_enabled() && !TAKEN.swap(true, Ordering::AcqRel))
+            .then_some(Self { len })
     }
 
     fn at(&self, offset: usize) -> usize {

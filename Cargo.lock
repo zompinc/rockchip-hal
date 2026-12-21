@@ -318,7 +318,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 [[package]]
 name = "dwc3-device"
 version = "0.2.0"
-source = "git+https://github.com/zompinc/usb-drivers?rev=4a27b4786611080954ced5c0f5e0334100157bb8#4a27b4786611080954ced5c0f5e0334100157bb8"
+source = "git+https://github.com/zompinc/usb-drivers?rev=50b161a3f1ed20a84a0a2e2143d5400dc9f1b88f#50b161a3f1ed20a84a0a2e2143d5400dc9f1b88f"
 dependencies = [
  "usb-function",
 ]
@@ -968,12 +968,12 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "usb-function"
 version = "0.1.2"
-source = "git+https://github.com/zompinc/usb-drivers?rev=4a27b4786611080954ced5c0f5e0334100157bb8#4a27b4786611080954ced5c0f5e0334100157bb8"
+source = "git+https://github.com/zompinc/usb-drivers?rev=50b161a3f1ed20a84a0a2e2143d5400dc9f1b88f#50b161a3f1ed20a84a0a2e2143d5400dc9f1b88f"
 
 [[package]]
 name = "usb-hand-back"
 version = "0.1.0"
-source = "git+https://github.com/zompinc/usb-drivers?rev=4a27b4786611080954ced5c0f5e0334100157bb8#4a27b4786611080954ced5c0f5e0334100157bb8"
+source = "git+https://github.com/zompinc/usb-drivers?rev=50b161a3f1ed20a84a0a2e2143d5400dc9f1b88f#50b161a3f1ed20a84a0a2e2143d5400dc9f1b88f"
 dependencies = [
  "usb-function",
 ]
@@ -981,12 +981,12 @@ dependencies = [
 [[package]]
 name = "usb-host"
 version = "0.1.0"
-source = "git+https://github.com/zompinc/usb-drivers?rev=4a27b4786611080954ced5c0f5e0334100157bb8#4a27b4786611080954ced5c0f5e0334100157bb8"
+source = "git+https://github.com/zompinc/usb-drivers?rev=50b161a3f1ed20a84a0a2e2143d5400dc9f1b88f#50b161a3f1ed20a84a0a2e2143d5400dc9f1b88f"
 
 [[package]]
 name = "usb-mtp"
 version = "0.1.0"
-source = "git+https://github.com/zompinc/usb-drivers?rev=4a27b4786611080954ced5c0f5e0334100157bb8#4a27b4786611080954ced5c0f5e0334100157bb8"
+source = "git+https://github.com/zompinc/usb-drivers?rev=50b161a3f1ed20a84a0a2e2143d5400dc9f1b88f#50b161a3f1ed20a84a0a2e2143d5400dc9f1b88f"
 dependencies = [
  "usb-function",
 ]

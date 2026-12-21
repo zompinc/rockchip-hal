@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The identity dram-usb-host sends (src/aoa.rs, IDENTITY). -->
+<!-- The identity dram-usb-host sends (usb-drivers' usb_host::aoa, IDENTITY). -->
 <resources>
   <usb-accessory manufacturer="Zomp" model="rockchip-hal" />
 </resources>

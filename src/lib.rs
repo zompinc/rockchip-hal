@@ -42,7 +42,6 @@ unsafe fn not_on_the_board() -> ! {
 }
 
 pub mod aic8800;
-pub mod aoa;
 #[cfg(feature = "critical-section")]
 mod critical;
 pub mod cru;
@@ -57,6 +56,10 @@ pub mod loader;
 mod mmio;
 pub mod mmu;
 pub use usb_mtp as mtp;
+// Android's accessory mode and USB audio earphones, on the host port:
+// usb-drivers' usb-host, shared with the other boards.
+#[cfg(feature = "usb-host")]
+pub use ::usb_host::{aoa, uac};
 pub mod net;
 pub mod rk817;
 pub mod rng;
@@ -69,7 +72,6 @@ pub mod sdmmc;
 pub mod slots;
 pub mod timer;
 pub mod typec;
-pub mod uac;
 pub mod uart;
 #[cfg(feature = "usb-device")]
 pub mod usb;

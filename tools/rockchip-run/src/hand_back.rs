@@ -1,5 +1,5 @@
-//! Asking a running program for the loader, as rockchip-hal's
-//! `src/usb/hand_back.rs` defines it: a vendor request to a vendor
+//! Asking a running program for the loader, as usb-drivers'
+//! `usb-hand-back` defines it: a vendor request to a vendor
 //! interface on the program's own USB device, which Windows binds to `WinUSB`
 //! through Microsoft OS 2.0 descriptors. The program then stops and goes
 //! back to the loader, which waits for the PC. Copied, since the library

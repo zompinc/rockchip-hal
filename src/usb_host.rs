@@ -1,5 +1,5 @@
 //! The host port's USB controller, through usb-drivers' xHCI logic
-//! ([`xhci_host`]): this module is the RK3566's side of it.
+//! ([`usb_host`]): this module is the RK3566's side of it.
 //!
 //! The ZERO 3W's second USB-C port is `usbhost`: a Synopsys DWC3 at
 //! `0xfd000000` whose xHCI registers start at its base, behind the host port
@@ -22,8 +22,8 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-pub use xhci_host;
-use xhci_host::{Clock, Dma, Registers};
+pub use ::usb_host;
+use ::usb_host::{Clock, Dma, Registers};
 
 use crate::{dram, mmio, timer};
 
@@ -64,7 +64,7 @@ impl Registers for Xhci {
 }
 
 /// Makes the controller a USB 2 host, ready for
-/// [`xhci_host::xhci::Controller::start`]: its USB 3 port off, then a
+/// [`usb_host::xhci::Controller::start`]: its USB 3 port off, then a
 /// core reset into host mode.
 pub fn power_up() {
     // The controller is a non-secure master.

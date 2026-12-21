@@ -318,7 +318,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 [[package]]
 name = "dwc3-device"
 version = "0.2.0"
-source = "git+https://github.com/zompinc/usb-drivers?rev=f593f5dddc72cc55eccde47c61eeb5925a1092ba#f593f5dddc72cc55eccde47c61eeb5925a1092ba"
+source = "git+https://github.com/zompinc/usb-drivers?rev=b7de28cdea07f262c14bc51f30d159344d0a7cbd#b7de28cdea07f262c14bc51f30d159344d0a7cbd"
 dependencies = [
  "usb-function",
 ]
@@ -764,8 +764,9 @@ dependencies = [
  "sd-card",
  "sha1",
  "usb-audio",
+ "usb-hand-back",
+ "usb-host",
  "usb-mtp",
- "xhci-host",
 ]
 
 [[package]]
@@ -968,20 +969,33 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "usb-audio"
 version = "0.1.0"
-source = "git+https://github.com/zompinc/usb-drivers?rev=f593f5dddc72cc55eccde47c61eeb5925a1092ba#f593f5dddc72cc55eccde47c61eeb5925a1092ba"
+source = "git+https://github.com/zompinc/usb-drivers?rev=b7de28cdea07f262c14bc51f30d159344d0a7cbd#b7de28cdea07f262c14bc51f30d159344d0a7cbd"
 dependencies = [
  "usb-function",
 ]
 
 [[package]]
 name = "usb-function"
-version = "0.1.1"
-source = "git+https://github.com/zompinc/usb-drivers?rev=f593f5dddc72cc55eccde47c61eeb5925a1092ba#f593f5dddc72cc55eccde47c61eeb5925a1092ba"
+version = "0.1.2"
+source = "git+https://github.com/zompinc/usb-drivers?rev=b7de28cdea07f262c14bc51f30d159344d0a7cbd#b7de28cdea07f262c14bc51f30d159344d0a7cbd"
+
+[[package]]
+name = "usb-hand-back"
+version = "0.1.0"
+source = "git+https://github.com/zompinc/usb-drivers?rev=b7de28cdea07f262c14bc51f30d159344d0a7cbd#b7de28cdea07f262c14bc51f30d159344d0a7cbd"
+dependencies = [
+ "usb-function",
+]
+
+[[package]]
+name = "usb-host"
+version = "0.1.0"
+source = "git+https://github.com/zompinc/usb-drivers?rev=b7de28cdea07f262c14bc51f30d159344d0a7cbd#b7de28cdea07f262c14bc51f30d159344d0a7cbd"
 
 [[package]]
 name = "usb-mtp"
 version = "0.1.0"
-source = "git+https://github.com/zompinc/usb-drivers?rev=f593f5dddc72cc55eccde47c61eeb5925a1092ba#f593f5dddc72cc55eccde47c61eeb5925a1092ba"
+source = "git+https://github.com/zompinc/usb-drivers?rev=b7de28cdea07f262c14bc51f30d159344d0a7cbd#b7de28cdea07f262c14bc51f30d159344d0a7cbd"
 dependencies = [
  "usb-function",
 ]
@@ -1100,11 +1114,6 @@ checksum = "7837d08f69c77cf6b07689544538e017c1bfcf57e34b4c0ff58e6c2cd3b37091"
 dependencies = [
  "windows-link",
 ]
-
-[[package]]
-name = "xhci-host"
-version = "0.1.0"
-source = "git+https://github.com/zompinc/usb-drivers?rev=f593f5dddc72cc55eccde47c61eeb5925a1092ba#f593f5dddc72cc55eccde47c61eeb5925a1092ba"
 
 [[package]]
 name = "zmij"

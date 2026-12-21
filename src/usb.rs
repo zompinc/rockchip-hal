@@ -23,7 +23,7 @@ use dwc3_device::{Clock, Dma, Registers};
 use crate::{mmio, mmu, timer};
 
 pub mod audio;
-pub mod hand_back;
+pub use usb_hand_back as hand_back;
 pub use usb_mtp::link as mtp;
 pub mod serial;
 

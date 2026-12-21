@@ -24,7 +24,7 @@ use rockchip_hal::{
     uart::{Backlog, CONSOLE_BAUD, Uart2},
     usb_host::{
         self, Timer, Uncached, Xhci,
-        xhci_host::{
+        usb_host::{
             Parts,
             host::{Data, Endpoint, Error, Host, Place, RootReset, Target},
             usb::{

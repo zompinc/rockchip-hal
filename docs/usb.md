@@ -96,12 +96,6 @@ Swapping devices on the host port while the board runs hung the resident loader 
 
 ## A USB audio headset
 
-`usb::audio::Headset` is a USB Audio Class 2.0 function: what a phone sees when it is plugged into the call recorder. One mono 48 kHz 16-bit stream each way, each opened and closed by its interface's alternate setting: the downlink (isochronous OUT, asynchronous, with a feedback endpoint so the host follows the device's clock) and the uplink (isochronous IN). Its layout mirrors the Linux `f_uac2` gadget that worked with an Android phone in the call recorder's Linux prototype, without the feature units, and with headphone and microphone terminal types instead of a speaker, which Android classes as a headset. It needs ferrix's isochronous endpoints (`feature/dwc3-isochronous`), which are not published yet.
+The USB device a phone sees when plugged into the call recorder, a USB Audio Class 2.0 headset with the hand-back and MTP interfaces, is [call-recorder's `app::device`](https://github.com/zompinc/call-recorder/blob/master/app/src/device.rs), on usb-drivers' `usb-audio`, `usb-mtp` and `usb-hand-back`. This crate gives it the controller (`usb`).
 
-```sh
-cargo run --release --features usb --bin dram-usb-audio -- --until "usb-audio: done|usb-audio: failed" --timeout 660
-```
-
-`dram-usb-audio` sends back what it hears: the PC plays into "Call Recorder" and records from it at once, and hears itself about 15 ms late. It prints the packets each way and the intervals missed each second, for ten minutes. A PC that makes the device its default audio input and output when it appears needs them put back afterwards.
-
-On 2026-12-14 a Windows PC played a 1 kHz tone into it for 60 s and recorded it back through WDM-KS: every packet came back, 1000 a second each way at high speed, with nothing missed and no gap in the tone. Record through WDM-KS or exclusive WASAPI: Windows' shared-mode capture runs its voice processing, which faded the steady tone to silence within a second. The console's lines wait in a buffer and go out a byte at a time between USB events, because a line printed in one go took about 15 ms at 115,200 baud, longer than the 12 ms the rings hold, and the uplink lost 4 ms each second.
+On 2026-12-14 a Windows PC played a 1 kHz tone into it for 60 s and recorded it back through WDM-KS: every packet came back, 1000 a second each way at high speed, with nothing missed and no gap in the tone. Record through WDM-KS or exclusive WASAPI: Windows' shared-mode capture runs its voice processing, which faded the steady tone to silence within a second. A line printed to the console in one go took about 15 ms at 115,200 baud, longer than the 12 ms the isochronous rings hold, and the uplink lost 4 ms each second, so programs that stream print through `uart::Backlog`, a byte at a time between USB events.

@@ -34,11 +34,9 @@ ab-boot-loader = { git = "https://github.com/zompinc/ab-boot", rev = "3967391d34
 # usb-drivers (MIT, taken from ferrix; not on crates.io, so a pinned
 # commit), which `usb` gives the RK3566's registers, memory and timer.
 dwc3-device = { git = "https://github.com/zompinc/usb-drivers", rev = "ee4fd0787bd996cd720b441ed0e84b204a200c43", optional = true }
-# MTP's responder and its USB interface (`mtp`, `usb::mtp`), and the UAC2
-# headset function `usb::audio` composes: usb-drivers' class crates, at the
-# same commit.
+# MTP's responder and its USB interface (`mtp`, `usb::mtp`): usb-drivers'
+# class crate, at the same commit.
 usb-mtp = { git = "https://github.com/zompinc/usb-drivers", rev = "ee4fd0787bd996cd720b441ed0e84b204a200c43" }
-usb-audio = { git = "https://github.com/zompinc/usb-drivers", rev = "ee4fd0787bd996cd720b441ed0e84b204a200c43", optional = true }
 # The vendor interface a PC sends a program back to the loader through
 # (`usb::hand_back`), shared with the other boards.
 usb-hand-back = { git = "https://github.com/zompinc/usb-drivers", rev = "ee4fd0787bd996cd720b441ed0e84b204a200c43", optional = true }
@@ -66,7 +64,7 @@ wpa = ["dep:sha1", "dep:hmac", "dep:pbkdf2", "dep:aes"]
 # Program slots on the SD card through ab-boot (`slots`).
 slots = ["dep:ab-boot", "dep:ab-boot-loader", "sd-card/ab-boot"]
 # The OTG port in device mode (`usb`), through usb-drivers' DWC3 driver.
-usb-device = ["dep:dwc3-device", "dep:usb-audio", "dep:usb-hand-back"]
+usb-device = ["dep:dwc3-device", "dep:usb-hand-back"]
 # The host port (`usb::host`), through usb-drivers' xHCI driver.
 usb-host = ["dep:usb-host"]
 

@@ -27,9 +27,9 @@ pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], opti
 aes = { version = "0.8", optional = true }
 # The `slots` feature: A/B program slots on the SD card, a boot log and
 # trial boots (`slots`).
-ab-boot = { git = "https://github.com/zompinc/ab-boot", rev = "3967391d34f13738f1e95c1ed2ab870538ad0a33", optional = true }
+ab-boot = { git = "https://github.com/zompinc/ab-boot", rev = "05a4060fc50ed95b1e5cdfdb885a2e068f39d1d3", optional = true }
 # The loader's USB protocol (`loader`, `dram-loader`), shared with the other HALs.
-ab-boot-loader = { git = "https://github.com/zompinc/ab-boot", rev = "3967391d34f13738f1e95c1ed2ab870538ad0a33", optional = true }
+ab-boot-loader = { git = "https://github.com/zompinc/ab-boot", rev = "05a4060fc50ed95b1e5cdfdb885a2e068f39d1d3", optional = true }
 # The `usb-device` feature: the DWC3 device-mode driver from Zomp's
 # usb-drivers (MIT, taken from ferrix; not on crates.io, so a pinned
 # commit), which `usb` gives the RK3566's registers, memory and timer.
@@ -47,8 +47,8 @@ usb-host = { git = "https://github.com/zompinc/usb-drivers", rev = "50b161a3f1ed
 
 # SD cards and FAT32, shared with the other boards' HALs. sd-card's
 # ab-boot feature must see the same ab-boot rev as this crate.
-sd-card = { git = "https://github.com/zompinc/sd-storage", rev = "60f094fa75f8f7d1083f556d318d20c5d081256e" }
-fat32 = { package = "fat32-volume", git = "https://github.com/zompinc/sd-storage", rev = "60f094fa75f8f7d1083f556d318d20c5d081256e", features = ["sd-card"] }
+sd-card = { git = "https://github.com/zompinc/sd-storage", rev = "6ccdd539c8eccd960cffd866f19945b4de86847b" }
+fat32 = { package = "fat32-volume", git = "https://github.com/zompinc/sd-storage", rev = "6ccdd539c8eccd960cffd866f19945b4de86847b", features = ["sd-card"] }
 
 [features]
 default = ["rt"]

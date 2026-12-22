@@ -50,6 +50,15 @@ jobs:
           cargo fmt --check
           (cd tools/rockchip-run && cargo fmt --check)
 
+      # A library below the applications built on it names none of them
+      # (AGENTS.md). The names in use, outside this file:
+      - name: No application names
+        run: |
+          if git grep -n -i -E 'call.?recorder|call-bridge|callrec' -- ':!.github/workflows/ci.yml'; then
+            echo "::error::an application is named above; describe the feature generically"
+            exit 1
+          fi
+
       # On the board's target (the default in .cargo/config.toml): the
       # library with its default, fewest and all features, and the programs
       # (with those features that need no fetched files).
@@ -69,7 +78,7 @@ jobs:
       - name: Test
         run: |
           cargo test -p rockchip-hal --lib --no-default-features --features wpa,usb-device,usb-host,slots --target x86_64-unknown-linux-gnu
-          # As a dependency, for crates that test on the host (call-recorder).
+          # As a dependency, for crates that test on the host.
           cargo build -p rockchip-hal --lib --no-default-features --features wpa,usb-device,usb-host,slots,critical-section,embedded-io --target x86_64-unknown-linux-gnu
           (cd tools/rockchip-run && cargo test)
 

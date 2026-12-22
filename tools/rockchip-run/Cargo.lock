@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "ab-boot"
 version = "0.1.0"
-source = "git+https://github.com/zompinc/ab-boot?rev=3967391d34f13738f1e95c1ed2ab870538ad0a33#3967391d34f13738f1e95c1ed2ab870538ad0a33"
+source = "git+https://github.com/zompinc/ab-boot?rev=05a4060fc50ed95b1e5cdfdb885a2e068f39d1d3#05a4060fc50ed95b1e5cdfdb885a2e068f39d1d3"
 dependencies = [
  "ed25519-dalek",
  "embedded-storage",
@@ -15,7 +15,7 @@ dependencies = [
 [[package]]
 name = "ab-boot-loader"
 version = "0.1.0"
-source = "git+https://github.com/zompinc/ab-boot?rev=3967391d34f13738f1e95c1ed2ab870538ad0a33#3967391d34f13738f1e95c1ed2ab870538ad0a33"
+source = "git+https://github.com/zompinc/ab-boot?rev=05a4060fc50ed95b1e5cdfdb885a2e068f39d1d3#05a4060fc50ed95b1e5cdfdb885a2e068f39d1d3"
 dependencies = [
  "ab-boot",
 ]

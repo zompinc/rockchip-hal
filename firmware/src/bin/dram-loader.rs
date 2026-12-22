@@ -149,7 +149,7 @@ fn main() -> ! {
     loader::set_slot_boot(false);
     if cfg!(feature = "locked") {
         // Takes nothing over USB, so no USB host can run a program of its
-        // own: updates come signed, through the program (UPDATE.BIN).
+        // own: updates come signed, through the program.
         writeln!(uart, "loader: locked").ok();
         boot_slot(&mut uart);
     }

@@ -1,5 +1,5 @@
-//! USB audio earphones on the host port (the ZERO 3W's second USB-C port):
-//! the call recorder's headset, driven as a USB Audio 2.0 host through
+//! USB audio earphones on the host port (the ZERO 3W's second USB-C port),
+//! driven as a USB Audio 2.0 host through
 //! usb-drivers' xHCI driver and [`rockchip_hal::uac`].
 //!
 //! The program waits for a device on the port, enumerates it, and reads its

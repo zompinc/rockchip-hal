@@ -17,6 +17,6 @@ The resident loader ([loader.md](loader.md)) and `rockchip-run` speak the protoc
 
 ## Hand-back
 
-The call recorder's device ([call-recorder's `app::device`](https://github.com/zompinc/call-recorder/blob/master/app/src/device.rs)) carries the hand-back interface as interface 3. [usb-drivers' `usb-hand-back`](https://github.com/zompinc/usb-drivers/tree/master/crates/usb-hand-back) builds its descriptors (the vendor interface, the BOS and the Microsoft OS 2.0 set) and answers the request; `tools/rockchip-run/src/hand_back.rs` sends it.
+A program's USB device carries the hand-back interface. [usb-drivers' `usb-hand-back`](https://github.com/zompinc/usb-drivers/tree/master/crates/usb-hand-back) builds its descriptors (the vendor interface, the BOS and the Microsoft OS 2.0 set) and answers the request; `tools/rockchip-run/src/hand_back.rs` sends it.
 
 Coming back to the loader is not a chip reset here: core 0 restarts through `RMR_EL3` into a trampoline in the PMU SRAM that jumps to the loader (`loader::exit`). A word in the PMU SRAM (`loader::set_slot_boot`) tells the loader whether the program came from a slot, and so whether to boot a slot after 3 s or wait for the PC.

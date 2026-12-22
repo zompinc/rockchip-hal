@@ -69,17 +69,9 @@ cargo run --release --features usb --bin dram-usb-earphones -- --until "usb-earp
 
 `dram-usb-earphones` waits for a device on the host port, sets both clocks to 48 kHz, unmutes both paths, opens both endpoints and selects their alternate settings. It then plays a 1 kHz tone at -30 dBFS into the earpiece for 20 s and reads the microphone. Each second it prints the packets each way, the intervals missed, and the microphone's peak, RMS and mean in 16-bit counts.
 
-The call recorder's earphones (LUDOS USB-C, `3302:3b77`, high speed): a microphone on interface 1, alternate setting 1 (isochronous IN `0x83`, 24 bytes, stereo 16-bit), and an earpiece on interface 2, alternate settings 1 to 9 (isochronous OUT `0x03`; setting 1 is 16-bit stereo, 48 bytes). Both endpoints are synchronous and run every microframe, so the host's frames pace them, six frames each at 48 kHz, with no feedback. Each path has its own programmable clock source (1 and 2) and a feature unit with mute and volume (4 and 7). A HID interface (3) carries the buttons.
+The earphones tested (LUDOS USB-C, `3302:3b77`, high speed): a microphone on interface 1, alternate setting 1 (isochronous IN `0x83`, 24 bytes, stereo 16-bit), and an earpiece on interface 2, alternate settings 1 to 9 (isochronous OUT `0x03`; setting 1 is 16-bit stereo, 48 bytes). Both endpoints are synchronous and run every microframe, so the host's frames pace them, six frames each at 48 kHz, with no feedback. Each path has its own programmable clock source (1 and 2) and a feature unit with mute and volume (4 and 7). A HID interface (3) carries the buttons.
 
-On 2026-12-14 `dram-usb-earphones` moved 8000 packets a second each way for 20 s: 160031 out with nothing missed, 160024 in with 1 interval missed at the start. Both clocks read back 48000 Hz. The microphone in a quiet room read an RMS of about 73 (-53 dBFS) with a mean of about 63, the DC offset the call recorder's Linux prototype also filters out.
-
-`dram-call-bridge`, since moved to [call-recorder](https://github.com/zompinc/call-recorder), joins the two sides: the board is a USB headset on the OTG port and drives the earphones on the host port, and moves audio between them for two minutes. The microphone is averaged to mono, high-passed and raised by 12 dB. Feedback steers the downlink, and a repeated or skipped sample catches what feedback does not: Windows follows it only part of the way. Each 10 s it prints both buffers' levels, the feedback, and what was dropped, missed and slipped.
-
-```sh
-cargo run --release --features usb --bin dram-call-bridge -- --until "call-bridge: done|call-bridge: failed" --timeout 180
-```
-
-On 2026-12-14, with the PC as the phone, 90 s of a tone went through with neither buffer running dry and nothing dropped or missed.
+On 2026-12-14 `dram-usb-earphones` moved 8000 packets a second each way for 20 s: 160031 out with nothing missed, 160024 in with 1 interval missed at the start. Both clocks read back 48000 Hz. The microphone in a quiet room read an RMS of about 73 (-53 dBFS) with a mean of about 63, a DC offset to filter out.
 
 ## Booting from an SD card
 
@@ -90,12 +82,4 @@ Booted so, the boot ROM never starts its USB, and the OTG port's device needs tw
 - **The DDR firewall.** In MaskROM mode the OTG controller is evidently a secure master; from SD it is not, and with region 0 over the first 1 MiB, where a program's buffers are, its event writes failed: the PC saw a device attach that answered nothing ("USB device not recognized") and the program saw no event at all. Moving region 0 to an unused block fixed it.
 - **The PHY's settings**, which `usb::set_up_phy` writes as the boot ROM leaves them: a 16-bit UTMI, the USB 3 clock domain run from the USB 2 PHY's clock (`GUCTL1` bit 26), the USB 3 port off. Not yet tested without them.
 
-`dram-call-bridge` booted from a card in about a second and bridged the PC to the earphones as it does through the loader.
-
 Swapping devices on the host port while the board runs hung the resident loader once (2026-12-14): its port stayed listed, and would not open. Plug and unplug on the host port with the board off.
-
-## A USB audio headset
-
-The USB device a phone sees when plugged into the call recorder, a USB Audio Class 2.0 headset with the hand-back and MTP interfaces, is [call-recorder's `app::device`](https://github.com/zompinc/call-recorder/blob/master/app/src/device.rs), on usb-drivers' `usb-audio`, `usb-mtp` and `usb-hand-back`. This crate gives it the controller (`usb`).
-
-On 2026-12-14 a Windows PC played a 1 kHz tone into it for 60 s and recorded it back through WDM-KS: every packet came back, 1000 a second each way at high speed, with nothing missed and no gap in the tone. Record through WDM-KS or exclusive WASAPI: Windows' shared-mode capture runs its voice processing, which faded the steady tone to silence within a second. A line printed to the console in one go took about 15 ms at 115,200 baud, longer than the 12 ms the isochronous rings hold, and the uplink lost 4 ms each second, so programs that stream print through `uart::Backlog`, a byte at a time between USB events.

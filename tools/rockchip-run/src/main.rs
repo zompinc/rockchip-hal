@@ -744,8 +744,8 @@ fn run() -> Result<bool> {
     } else if let Some(p) = loader::find() {
         Some(p)
     } else if hand_back::request()? {
-        // A program booted from the SD card, such as the call bridge, is
-        // on USB with its own device: it goes back to the loader.
+        // A program booted from the SD card is on USB with its own
+        // device: it goes back to the loader.
         eprintln!("rockchip-run: asked the running program for the loader");
         Some(loader::wait(LOADER_WAIT).ok_or("the loader did not come back on USB")?)
     } else if let Some(p) = loader::wait(LOADER_RETURN) {

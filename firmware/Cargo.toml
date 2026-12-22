@@ -49,9 +49,8 @@ wpa = ["rockchip-hal/wpa"]
 # as a host.
 usb = ["rockchip-hal/usb-device", "rockchip-hal/usb-host", "rockchip-hal/slots"]
 # A release build: the loader boots its slot at once and takes nothing over
-# USB. With call-recorder's locked bridge, which ignores the PC's hand-back
-# request, such a board takes only signed updates (UPDATE.BIN); a card reader
-# unlocks it.
+# USB. With a program that ignores the PC's hand-back request, such a board
+# takes only signed updates; a card reader unlocks it.
 locked = []
 
 [[bin]]
